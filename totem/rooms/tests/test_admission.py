@@ -398,6 +398,7 @@ class TestAdmissionDomain:
             ("declined", "blocked", "permanently_declined"),
             ("unadmitted", "blocked", "not_admitted"),
             ("full", "blocked", "admission_full"),
+            ("over_capacity_granting", "ready_to_activate", None),
             ("no_sid", "applying_permissions", "connection_required"),
             ("no_receipt", "applying_permissions", "connection_required"),
             ("no_sync", "applying_permissions", "permission_pending"),
@@ -454,6 +455,9 @@ class TestAdmissionDomain:
         elif change == "unadmitted":
             durable.state = AdmissionState.NONE
         elif change == "full":
+            attempt.status = AttemptStatus.PENDING
+            slots_used = 6
+        elif change == "over_capacity_granting":
             slots_used = 6
         elif change == "no_sid":
             attempt.participant_sid = ""
@@ -555,6 +559,18 @@ class TestAdmissionDomain:
         session.attendees.add(keeper, user)
         room = Room.objects.get_or_create_for_session(session)
         return session, room, keeper, user
+
+    def test_admission_reads_do_not_lock_session(self, context):
+        session, _, keeper, user = context
+
+        with patch("totem.rooms.admission.services.get_room_participant_sids", return_value={}):
+            with CaptureQueriesContext(connection) as queries:
+                admission.get_admission(session.slug, user)
+                admission.pending_queue(session.slug, keeper)
+                admission.is_authorized_to_enter(session.slug, user)
+                admission_http.admission_snapshot(session.slug, keeper)
+
+        assert not any("FOR UPDATE" in query["sql"].upper() for query in queries)
 
     @pytest.mark.parametrize("keeper_view", [True, False])
     def test_snapshot_query_count_does_not_grow_with_participants_or_history(self, context, keeper_view):
@@ -896,7 +912,9 @@ class TestAdmissionDomain:
         if terminal == "expired":
             attempt.expires_at = timezone.now() - timedelta(seconds=1)
             attempt.save(update_fields=["expires_at"])
-            admission.pending_queue(session.slug, keeper)
+            assert admission.pending_queue(session.slug, keeper) == []
+            attempt.refresh_from_db()
+            assert attempt.status == AttemptStatus.PENDING
         elif terminal == "cancelled":
             admission.cancel_admission(
                 session.slug,
@@ -908,8 +926,13 @@ class TestAdmissionDomain:
         else:
             domain_request(admission, session, user)
         attempt.refresh_from_db()
-        assert attempt.status == terminal
-        assert_error(admission, "invalid_attempt", lambda: domain_decide(admission, room, keeper, attempt, "approve"))
+        if terminal != "expired":
+            assert attempt.status == terminal
+        assert_error(
+            admission,
+            "stale_version" if terminal == "expired" else "invalid_attempt",
+            lambda: domain_decide(admission, room, keeper, attempt, "approve"),
+        )
         attempt.refresh_from_db()
         assert attempt.status == terminal
         assert not admission.is_authorized_to_enter(session.slug, user)
@@ -1466,6 +1489,29 @@ class TestAdmissionDomain:
             AdmissionAttempt.objects.get(admission__session=session, admission__user=second).status
             == AttemptStatus.PENDING
         )
+
+    @pytest.mark.django_db(transaction=True)
+    def test_admit_all_skips_revoked_members_and_reports_reapproval(self, capacity_context):
+        session, room, keeper = capacity_context
+        (user,) = add_users(session, 1)
+        membership = SessionAdmission.objects.create(session=session, user=user, state=AdmissionState.REVOKED)
+        attempt = capacity_request(session, user)
+
+        results = admission_http._batch(room, keeper)
+
+        assert results == [
+            {
+                "identity": user.slug,
+                "request_id": str(attempt.request_id),
+                "attempt_id": str(attempt.attempt_id),
+                "outcome": "skipped",
+                "error": "requires_reapproval",
+            }
+        ]
+        membership.refresh_from_db()
+        attempt.refresh_from_db()
+        assert membership.state == AdmissionState.REVOKED
+        assert attempt.status == AttemptStatus.PENDING
 
     @pytest.mark.django_db(transaction=True)
     def test_removed_new_request_stays_pending_when_policy_already_off(self, capacity_context):
@@ -3648,6 +3694,23 @@ class TestAdmissionPermissions:
         assert sync.applied_revision == sync.revision
         assert sync.last_error == ""
 
+    def test_periodic_recheck_skips_write_when_permissions_match(self, queued_grant, livekit):
+        admission_permissions.reconcile_admission_permissions(queued_grant.admission_id)
+        get, update, _ = livekit
+        get.reset_mock()
+        update.reset_mock()
+
+        admission_permissions.reconcile_session_permissions()
+
+        assert any(
+            args == (queued_grant.admission.session.slug, queued_grant.admission.user.slug)
+            for args, _ in get.call_args_list
+        )
+        assert not any(
+            args[:2] == (queued_grant.admission.session.slug, queued_grant.admission.user.slug)
+            for args, _ in update.call_args_list
+        )
+
     def test_periodic_rechecks_clean_row_for_replaced_identity(self, queued_grant, livekit):
         admission_permissions.reconcile_admission_permissions(queued_grant.admission_id)
         get, update, _ = livekit
@@ -3668,6 +3731,15 @@ class TestAdmissionPermissions:
         assert sync.participant_sid == "participant-2"
         assert sync.applied_revision == sync.revision
         assert update.call_args.kwargs["expected_sid"] == "participant-2"
+
+    def test_reduced_capacity_does_not_revoke_admitted_permissions(self, room_context, queued_grant):
+        session, room, _, _ = room_context
+        session.seats = 1
+        session.save(update_fields=["seats"])
+        room.refresh_from_db()
+        room.session = session
+
+        assert admission_permissions.desired_permissions(room, queued_grant.admission)
 
     def test_revocation_applies_waiting_permissions(self, room_context, queued_grant, livekit):
         session, _, _, user = room_context

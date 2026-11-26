@@ -92,12 +92,6 @@ def _snapshot_room(session_slug: str) -> Room:
 
 
 @contextmanager
-def _locked_snapshot_session(session_slug: str) -> Iterator[None]:
-    Session.objects.select_for_update().get(slug=session_slug)
-    yield
-
-
-@contextmanager
 def _authorized_snapshot_room(session_slug: str, actor: User, *, keeper: bool) -> Iterator[Room]:
     room = _snapshot_room(session_slug)
     _read_access(room, actor, keeper=keeper)
@@ -219,13 +213,8 @@ def admission_snapshot(
         presence_error = error.code
     observed_at = timezone.now()
     connected = set(participant_sids) if participant_sids is not None else None
-    # All cooperating room/admission writers take this lock. Presence is an
-    # independent observation made before the lock, never a database guarantee.
-    with (
-        transaction.atomic(),
-        _locked_snapshot_session(session_slug),
-        _authorized_snapshot_room(session_slug, actor, keeper=keeper) as room,
-    ):
+    # Presence is an independent observation made before this consistent DB read.
+    with transaction.atomic(), _authorized_snapshot_room(session_slug, actor, keeper=keeper) as room:
         ended = room.status == RoomStatus.ENDED or room.session.cancelled or room.session.ended()
         memberships = list(
             room.session.admissions.select_related("user", "decision_actor", "permission_sync").prefetch_related(
@@ -444,6 +433,9 @@ def _batch(room: Room, actor: User) -> list[dict[str, Any]]:
         .select_related("admission__user")
         .order_by("date_created", "pk")
     ):
+        if attempt.admission.state == AdmissionState.REVOKED:
+            results.append(_result(attempt, "skipped", "requires_reapproval"))
+            continue
         try:
             admission.decide_admission(
                 room.session.slug,
@@ -638,7 +630,7 @@ def project_readiness(
             ReadinessState.REQUIRES_NEW_ATTEMPT, reasons.get(attempt.status, ReadinessReason.INVALID_REQUEST)
         )
 
-    if not keeper and (slots_used > capacity or (attempt.status == AttemptStatus.PENDING and slots_used >= capacity)):
+    if not keeper and attempt.status == AttemptStatus.PENDING and slots_used >= capacity:
         return ReadinessProjection(ReadinessState.BLOCKED, ReadinessReason.ADMISSION_FULL)
     if attempt.status == AttemptStatus.PENDING:
         return ReadinessProjection(ReadinessState.WAITING_FOR_APPROVAL, ReadinessReason.APPROVAL_REQUIRED)

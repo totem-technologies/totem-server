@@ -55,6 +55,19 @@ ACTIVE_STATUSES = [AttemptStatus.PENDING, AttemptStatus.GRANTING]
 
 
 @contextmanager
+def _read_room(session_slug: str) -> Iterator[Room]:
+    with transaction.atomic():
+        session = Session.objects.select_related("space__author").get(slug=session_slug)
+        if session.space.meeting_provider != Space.MeetingProviderChoices.LIVEKIT:
+            raise AdmissionError("not_found", "Session not found")
+        room = Room.objects.filter(session=session).first()
+        if room is None:
+            room = Room(session=session, keeper=session.space.author.slug, talking_order=[])
+        room.session = session
+        yield room
+
+
+@contextmanager
 def _locked_room(session_slug: str) -> Iterator[Room]:
     error: AdmissionError | None = None
     with transaction.atomic():
@@ -507,23 +520,27 @@ def revoke_removed_user(session: Session, actor: User, user: User, *, prune: boo
 
 
 def get_admission(session_slug: str, user: User) -> SessionAdmission | None:
-    with _locked_room(session_slug) as room:
+    with _read_room(session_slug) as room:
         return SessionAdmission.objects.filter(session=room.session, user=user).first()
 
 
 def pending_queue(session_slug: str, actor: User) -> list[AdmissionAttempt]:
-    with _locked_room(session_slug) as room:
+    with _read_room(session_slug) as room:
         if not actor.is_active or actor.slug != room.keeper:
             raise AdmissionError("not_keeper", "Only the current Keeper may read the queue")
+        if room.status == RoomStatus.ENDED or room.session.cancelled or room.session.ended():
+            return []
         return list(
-            AdmissionAttempt.objects.filter(admission__session=room.session, status=AttemptStatus.PENDING).order_by(
-                "date_created", "pk"
-            )
+            AdmissionAttempt.objects.filter(
+                admission__session=room.session,
+                status=AttemptStatus.PENDING,
+                expires_at__gt=timezone.now(),
+            ).order_by("date_created", "pk")
         )
 
 
 def is_authorized_to_enter(session_slug: str, user: User) -> bool:
-    with _locked_room(session_slug) as room:
+    with _read_room(session_slug) as room:
         if (
             room.status == RoomStatus.ENDED
             or room.session.cancelled

@@ -1853,7 +1853,7 @@ def test_reconcile_excludes_pending_and_preserves_disconnected_activated_order(r
 
 
 @pytest.mark.django_db
-def test_over_capacity_excludes_members_from_turns_but_retains_order(room_context):
+def test_over_capacity_does_not_disconnect_admitted_members(room_context):
     session, room, keeper, member, pending = room_context
     activate(session, keeper, AdmissionState.NONE)
     activate(session, member)
@@ -1863,21 +1863,7 @@ def test_over_capacity_excludes_members_from_turns_but_retains_order(room_contex
     sids = {keeper.slug: f"sid-{keeper.slug}", member.slug: f"sid-{member.slug}"}
     projection = participant_projection(room, set(sids), sids)
     assert projection.retained == {keeper.slug, member.slug}
-    assert projection.connected == {keeper.slug}
-    with pytest.raises(TransitionError) as error:
-        apply_room_event(
-            session.slug,
-            member.slug,
-            PassStickEvent(prompt=None, session_prompt_id=None),
-            None,
-            set(sids),
-            participant_sids=sids,
-        )
-    assert error.value.code == ErrorCode.NOT_IN_ROOM
-    session.seats = 2
-    session.save(update_fields=["seats"])
-    room.session.seats = 2
-    assert participant_projection(room, set(sids), sids).connected == set(sids)
+    assert projection.connected == {keeper.slug, member.slug}
 
 
 @pytest.mark.parametrize("condition", ["inactive", "not_attendee"])
@@ -1965,6 +1951,23 @@ def test_projection_requires_matching_current_permission_proof(room_context):
     projection = participant_projection(room, {member.slug})
     assert projection.retained == {member.slug}
     assert projection.connected == set()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("sync_change", ["operation", "error"])
+def test_projection_keeps_observed_admitted_participant_connected_during_sync(room_context, sync_change):
+    session, room, keeper, member, pending = room_context
+    admission, attempt = activate(session, member)
+    sync = AdmissionPermissionSync.objects.get(admission=admission)
+    if sync_change == "operation":
+        sync.operation_id = uuid4()
+    else:
+        sync.last_error = "timeout"
+    sync.save(update_fields=["operation_id", "last_error"])
+
+    projection = participant_projection(room, {member.slug}, {member.slug: attempt.participant_sid})
+
+    assert member.slug in projection.connected
 
 
 @pytest.mark.django_db

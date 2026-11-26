@@ -24,7 +24,6 @@ from ..livekit import (
 from ..models import AdmissionPermissionSync, AdmissionState, AttemptStatus, Room, SessionAdmission
 from ..schemas import RoomStatus
 from . import services
-from .capacity import has_admission_capacity
 
 logger = logging.getLogger(__name__)
 PERMISSION_LEASE_SECONDS = 30
@@ -46,8 +45,6 @@ def desired_permissions(room: Room, admission: SessionAdmission) -> bool:
     if admission.state != AdmissionState.ADMITTED:
         return False
 
-    if not has_admission_capacity(room, admission.user):
-        return False
     attempt = admission.attempts.order_by("-date_created", "-pk").first()
     return attempt is None or (
         attempt.status in [AttemptStatus.GRANTING, AttemptStatus.ADMITTED]
@@ -214,15 +211,40 @@ def _reconcile(admission_id: int, *, force: bool = False) -> None:
             raise LiveKitPermissionError("identity_replaced", "Activated connection changed; request a new attempt")
         if not _current(admission_id, operation_id, revision):
             raise LiveKitPermissionError("stale_operation", "Admission changed before permission update")
-        after = update_participant_permissions(
-            room_name,
-            identity,
-            admitted=desired,
-            expected_sid=participant.sid,
-            attributes={
-                "totem.admission": "admitted" if desired else "waiting",
-                "totem.admission_revision": str(revision),
-            },
+        already_applied = (
+            sync.applied_revision == revision
+            and not sync.last_error
+            and sync.participant_sid == participant.sid
+            and participant.HasField("permission")
+            and all(
+                getattr(participant.permission, field) == expected
+                for field, expected in (
+                    ("can_publish", desired),
+                    ("can_subscribe", desired),
+                    ("can_publish_data", desired),
+                    ("can_update_metadata", False),
+                    ("hidden", False),
+                    ("recorder", False),
+                    ("agent", False),
+                    ("can_subscribe_metrics", False),
+                    ("can_manage_agent_session", False),
+                )
+            )
+            and (desired or not participant.permission.can_publish_sources)
+        )
+        after = (
+            participant
+            if already_applied
+            else update_participant_permissions(
+                room_name,
+                identity,
+                admitted=desired,
+                expected_sid=participant.sid,
+                attributes={
+                    "totem.admission": "admitted" if desired else "waiting",
+                    "totem.admission_revision": str(revision),
+                },
+            )
         )
         participant_sid = after.sid
         if disconnect:

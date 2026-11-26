@@ -5,7 +5,6 @@ Callers that mutate room state must hold the session lock.
 
 from dataclasses import dataclass
 
-from .admission.capacity import admission_limit, admission_slots_used
 from .models import AdmissionAttempt, AdmissionState, AttemptStatus, Room
 from .schemas import RoomStatus
 
@@ -22,7 +21,7 @@ def participant_projection(
     retained: set[str] = set()
     connected: set[str] = set()
     attendees = set(room.session.attendees.filter(is_active=True).values_list("slug", flat=True))
-    over_capacity = admission_slots_used(room) > admission_limit(room)
+
     admissions = room.session.admissions.select_related("user", "permission_sync").prefetch_related("attempts")
     for admission in admissions:
         slug = admission.user.slug
@@ -37,20 +36,13 @@ def participant_projection(
         if not any(attempt.status == AttemptStatus.ADMITTED for attempt in attempts):
             continue
         retained.add(slug)
-        if (over_capacity and not keeper) or attempts[0].status != AttemptStatus.ADMITTED:
+        if attempts[0].status != AttemptStatus.ADMITTED:
             continue
-        sync = getattr(admission, "permission_sync", None)
         if (
             slug in raw_connected
-            and sync is not None
             and attempts[0].participant_sid
-            and attempts[0].participant_sid == sync.participant_sid
             and observed_sids is not None
             and observed_sids.get(slug) == attempts[0].participant_sid
-            and sync.desired_admitted
-            and sync.applied_revision == sync.revision
-            and not sync.last_error
-            and sync.operation_id is None
         ):
             connected.add(slug)
     if room.status == RoomStatus.ENDED or room.session.cancelled or room.session.ended():
