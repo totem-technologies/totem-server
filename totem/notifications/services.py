@@ -45,90 +45,31 @@ def initialize_firebase() -> bool:
 def send_notification_to_user(
     user: User, title: str, body: str, data: SessionNotificationPayload | None = None
 ) -> bool:
-    """
-    Send notification to all active devices of a specific user
-
-    Args:
-        user: The user to send notification to
-        title: Notification title
-        body: Notification body
-        data: Additional data payload
-
-    Returns:
-        bool: True if notification was sent to at least one device
-    """
-
-    return send_notification_to_devices(FCMDevice.objects.filter(user=user, active=True), title, body, data)
+    """Send a notification to all active devices of a user. Returns True if at least one device received it."""
+    return send_notification_to_devices(FCMDevice.objects.filter(user=user), title, body, data)
 
 
 def send_notification_to_devices(
     devices: QuerySet[FCMDevice], title: str, body: str, data: SessionNotificationPayload | None = None
 ) -> bool:
+    """Send a notification to the active devices in the queryset. Returns True if at least one device received it."""
     active_devices = list(devices.filter(active=True))
-    if not active_devices:
-        return False
-    return send_notification([device.fid for device in active_devices], title, body, data, devices=active_devices)
-
-
-def send_notification(
-    fids: list[str],
-    title: str,
-    body: str,
-    data: SessionNotificationPayload | None = None,
-    *,
-    devices: list[FCMDevice] | None = None,
-) -> bool:
-    """
-    Send notification to specific Firebase Installation IDs
-
-    Args:
-        fids: list of Firebase Installation IDs
-        title: Notification title
-        body: Notification body
-        data: Additional data payload
-
-    Returns:
-        bool: True if notification was sent to at least one device
-    """
-    if not fids:
+    if not active_devices or not initialize_firebase():
         return False
 
-    try:
-        data_payload = data.model_dump(mode="json", exclude_none=True) if data is not None else {}
-        if not isinstance(data_payload, dict) or any(
-            not isinstance(key, str)
-            or not isinstance(value, str)
-            or key in {"from", "message_type", "collapse_key"}
-            or key.startswith(("google.", "gcm."))
-            for key, value in data_payload.items()
-        ):
-            raise ValueError("Invalid FCM data")
-        size = sum(len(key.encode("utf-8")) + len(value.encode("utf-8")) for key, value in data_payload.items())
-        size += len("title") + len(title.encode("utf-8")) + len("body") + len(body.encode("utf-8"))
-        if size > 4096:
-            raise ValueError("FCM payload exceeds size limit")
-    except Exception as e:
-        logger.error("Invalid FCM notification data (%s)", type(e).__name__)
-        return False
+    data_payload = data.model_dump(mode="json") if data is not None else {}
+    delivered: list[int] = []
+    unregistered: list[int] = []
 
-    if not initialize_firebase():
-        return False
-
-    if devices is None:
-        devices = list(FCMDevice.objects.filter(fid__in=fids, active=True))
-
-    successful_fids: set[str] = set()
-    invalid_fids: set[str] = set()
-
-    for fid in fids:
+    for device in active_devices:
         try:
             message = messaging.Message(
-                notification=messaging.Notification(title=title, body=body), data=data_payload, fid=fid
+                notification=messaging.Notification(title=title, body=body), data=data_payload, fid=device.fid
             )
             messaging.send(message)
-            successful_fids.add(fid)
+            delivered.append(device.pk)
         except messaging.UnregisteredError:
-            invalid_fids.add(fid)
+            unregistered.append(device.pk)
             logger.info("Unregistered FCM device marked inactive")
         except messaging.SenderIdMismatchError:
             logger.error("FCM sender ID mismatch; check Firebase project credentials")
@@ -139,18 +80,9 @@ def send_notification(
             # Do not deactivate devices for server-side errors.
             logger.error("Failed to send FCM notification (%s)", type(e).__name__)
 
-    for device in devices:
-        # Registration may have changed while the network request was in flight.
-        current = FCMDevice.objects.filter(
-            pk=device.pk,
-            user_id=device.user_id,
-            fid=device.fid,
-            updated_at=device.updated_at,
-            active=True,
-        )
-        if device.fid in successful_fids:
-            current.update(last_used=timezone.now())
-        elif device.fid in invalid_fids:
-            current.update(active=False)
+    if delivered:
+        FCMDevice.objects.filter(pk__in=delivered).update(last_used=timezone.now())
+    if unregistered:
+        FCMDevice.objects.filter(pk__in=unregistered).update(active=False)
 
-    return bool(successful_fids)
+    return bool(delivered)

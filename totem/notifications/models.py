@@ -18,4 +18,5 @@ class FCMDevice(models.Model):
         verbose_name_plural = "FCM Devices"
 
     def __str__(self) -> str:
+        # Keep the FID out of logs and admin pages.
         return f"FCM device {self.pk}"

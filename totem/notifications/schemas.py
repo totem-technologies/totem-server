@@ -1,12 +1,11 @@
 from datetime import datetime
 from enum import Enum
 
-from ninja import Schema
-from pydantic import Field
+from ninja import Field, Schema
 
 
 class FCMFIDRegisterSchema(Schema):
-    fid: str
+    fid: str = Field(min_length=1, max_length=512)
 
 
 class FCMFIDResponseSchema(Schema):
@@ -23,5 +22,5 @@ class NotificationType(str, Enum):
 
 class SessionNotificationPayload(Schema):
     type: NotificationType
-    space_slug: str = Field(min_length=1, max_length=50, pattern=r"^[-a-zA-Z0-9_]+$")
-    session_slug: str = Field(min_length=1, max_length=50, pattern=r"^[-a-zA-Z0-9_]+$")
+    space_slug: str
+    session_slug: str

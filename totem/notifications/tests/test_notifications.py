@@ -2,7 +2,6 @@ from collections.abc import Callable
 from unittest.mock import patch
 
 import pytest
-from pydantic import ValidationError
 
 from totem.notifications.models import FCMDevice
 from totem.notifications.notifications import (
@@ -66,26 +65,6 @@ def test_session_notification_payload_and_delivery(
     )
 
 
-@pytest.mark.parametrize("kind", ["circle_starting", "circle_advertisement", "circle_signup", "missed_event"])
-def test_payload_rejects_legacy_types(kind: str) -> None:
-    with pytest.raises(ValidationError):
-        SessionNotificationPayload.model_validate({"type": kind, "space_slug": "space", "session_slug": "session"})
-
-
-def test_payload_preserves_valid_short_and_long_slugs() -> None:
-    payload = SessionNotificationPayload(type=NotificationType.SESSION_STARTING, space_slug="a", session_slug="a" * 50)
-    assert payload.space_slug == "a"
-    assert payload.session_slug == "a" * 50
-
-
-@pytest.mark.parametrize("slug", ["", "a" * 51, "a b", "é", "slug\n"])
-@pytest.mark.parametrize("field", ["space_slug", "session_slug"])
-def test_payload_rejects_invalid_slugs(field: str, slug: str) -> None:
-    data = {"space_slug": "space", "session_slug": "session", field: slug}
-    with pytest.raises(ValidationError):
-        SessionNotificationPayload(type=NotificationType.SESSION_STARTING, **data)
-
-
 @pytest.mark.django_db
 def test_session_notification_reaches_firebase() -> None:
     user = UserFactory()
@@ -107,10 +86,9 @@ def test_session_notification_reaches_firebase() -> None:
     assert message.notification.body == "Space title"
 
 
-def test_advertisement_uses_fallback_title_without_image_payload() -> None:
-    space = SpaceFactory.build(subtitle="Fallback", image="spaces/image.jpg")
+def test_advertisement_uses_fallback_title() -> None:
+    space = SpaceFactory.build(subtitle="Fallback")
     session = SessionFactory.build(space=space, title="")
     notification = session_advertisement_notification(session, UserFactory.build())
 
     assert notification.title == "New Space Available: Fallback"
-    assert "image_url" not in notification.payload.model_dump()

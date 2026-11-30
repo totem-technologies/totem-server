@@ -1,6 +1,5 @@
 from django import forms
 from django.contrib import admin, messages
-from django.db import models
 from django.db.models import QuerySet
 from django.http import HttpResponseRedirect
 from django.shortcuts import render
@@ -24,7 +23,6 @@ class FCMDeviceAdmin(admin.ModelAdmin):
     list_filter = ("active", "created_at", "updated_at", "last_used")
     search_fields = ("user__name", "user__email", "fid")
     readonly_fields = ("identifier_display", "created_at", "updated_at")
-    formfield_overrides = {models.TextField: {"widget": forms.PasswordInput}}
     raw_id_fields = ("user",)
     actions = ["send_fcm_message_action"]
 
