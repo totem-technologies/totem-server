@@ -2,7 +2,7 @@ import json
 from unittest.mock import patch
 
 import pytest
-from firebase_admin import messaging
+from firebase_admin import exceptions, messaging
 from firebase_admin._messaging_encoder import MessageEncoder
 
 from totem.notifications.models import FCMDevice
@@ -59,6 +59,15 @@ class TestNotificationServices:
         assert not inactive.active and inactive.last_used is None
         assert other.active and other.last_used is None
         assert "private-invalid" not in caplog.text and "private-success" not in caplog.text
+
+    @pytest.mark.parametrize("error", [messaging.UnregisteredError, exceptions.InvalidArgumentError])
+    @patch("totem.notifications.services.messaging.send")
+    def test_rejected_device_is_deactivated(self, mock_send, error, mock_firebase_initialized):
+        device = FCMDevice.objects.create(user=UserFactory(), fid="rejected")
+        mock_send.side_effect = error("rejected")
+        assert not send_notification_to_user(device.user, "title", "body")
+        device.refresh_from_db()
+        assert not device.active and device.last_used is None
 
     @pytest.mark.parametrize(
         "error",

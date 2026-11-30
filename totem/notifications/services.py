@@ -6,7 +6,7 @@ import firebase_admin
 from django.conf import settings
 from django.db.models import QuerySet
 from django.utils import timezone
-from firebase_admin import credentials, messaging
+from firebase_admin import credentials, exceptions, messaging
 
 from totem.notifications.models import FCMDevice
 from totem.notifications.schemas import SessionNotificationPayload
@@ -68,9 +68,11 @@ def send_notification_to_devices(
             )
             messaging.send(message)
             delivered.append(device.pk)
-        except messaging.UnregisteredError:
+        except (messaging.UnregisteredError, exceptions.InvalidArgumentError) as e:
+            # Firebase rejects an ID it does not recognise as an invalid argument, and retrying it never succeeds.
+            # The app reactivates the device the next time it registers.
             unregistered.append(device.pk)
-            logger.info("Unregistered FCM device marked inactive")
+            logger.info("FCM device marked inactive (%s)", type(e).__name__)
         except messaging.SenderIdMismatchError:
             logger.error("FCM sender ID mismatch; check Firebase project credentials")
         except messaging.ThirdPartyAuthError:
