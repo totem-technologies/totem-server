@@ -1,66 +1,34 @@
-"""Admission-backed projection of room membership and LiveKit presence.
-
-Callers that mutate room state must hold the session lock.
-"""
+"""Projection of durable room membership and a single LiveKit presence snapshot."""
 
 from dataclasses import dataclass
 
-from .models import AdmissionAttempt, AdmissionState, AttemptStatus, Room
-from .schemas import RoomStatus
+from livekit import api
+
+from .admission.policy import eligibility_reason, is_admitted, room_closed
+from .livekit import participant_has_access
+from .models import AdmissionDecision, Room
 
 
-@dataclass
+@dataclass(frozen=True)
 class ParticipantProjection:
     retained: set[str]
     connected: set[str]
 
 
-def participant_projection(
-    room: Room, raw_connected: set[str], observed_sids: dict[str, str] | None = None
-) -> ParticipantProjection:
-    retained: set[str] = set()
-    connected: set[str] = set()
-    attendees = set(room.session.attendees.filter(is_active=True).values_list("slug", flat=True))
-
-    admissions = room.session.admissions.select_related("user", "permission_sync").prefetch_related("attempts")
-    for admission in admissions:
-        slug = admission.user.slug
-        keeper = slug == room.keeper
-        if slug in room.banned_participants:
-            continue
-        if slug not in attendees or (not keeper and admission.state != AdmissionState.ADMITTED):
-            continue
-        attempts = sorted(
-            admission.attempts.all(), key=lambda attempt: (attempt.date_created, attempt.pk), reverse=True
-        )
-        if not any(attempt.status == AttemptStatus.ADMITTED for attempt in attempts):
-            continue
-        retained.add(slug)
-        if attempts[0].status != AttemptStatus.ADMITTED:
-            continue
-        if (
-            slug in raw_connected
-            and attempts[0].participant_sid
-            and observed_sids is not None
-            and observed_sids.get(slug) == attempts[0].participant_sid
+def participant_projection(room: Room, connected: dict[str, api.ParticipantInfo]) -> ParticipantProjection:
+    """Compute durable membership and verified speaking presence from one snapshot."""
+    if room_closed(room):
+        return ParticipantProjection(set(), set())
+    attendees = set(room.session.attendees.all())
+    decisions = dict(room.session.admissions.values_list("user_id", "decision"))
+    retained = set()
+    for user in attendees:
+        decision = decisions.get(user.pk, AdmissionDecision.NONE)
+        if is_admitted(room, user, decision) and not eligibility_reason(
+            room, user, decision, attendees=attendees, check_closed=False
         ):
-            connected.add(slug)
-    if room.status == RoomStatus.ENDED or room.session.cancelled or room.session.ended():
-        connected.clear()
-    return ParticipantProjection(retained=retained, connected=connected)
-
-
-def is_activated_participant(room: Room, user_slug: str) -> bool:
-    """Check the persisted activation checkpoint, not current LiveKit presence.
-
-    Only use this under the Session lock after the caller has verified a fresh
-    permission receipt. Live presence requires participant_projection with an
-    independently observed SID snapshot.
-    """
-    attempt = (
-        AdmissionAttempt.objects.filter(admission__session_id=room.session_id, admission__user__slug=user_slug)
-        .order_by("-date_created", "-pk")
-        .first()
+            retained.add(user.slug)
+    return ParticipantProjection(
+        retained=retained,
+        connected={identity for identity in retained & connected.keys() if participant_has_access(connected[identity])},
     )
-    observed_sids = {user_slug: attempt.participant_sid} if attempt else {}
-    return user_slug in participant_projection(room, {user_slug}, observed_sids).connected

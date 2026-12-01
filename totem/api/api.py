@@ -1,10 +1,12 @@
 import os
 
-from django.http import HttpRequest
+from django.http import HttpRequest, HttpResponse
 from django.middleware.csrf import get_token
 from ninja import File, NinjaAPI, Router, Schema, Status
 from ninja.files import UploadedFile
 
+from totem.rooms.admission.schemas import AdmissionError, ErrorSchema
+from totem.rooms.livekit import LiveKitConfigurationError, LiveKitPermissionError
 from totem.spaces.api import router as spaces_router
 from totem.users.models import User
 from totem.users.schemas import ProfileAvatarTypeEnum, PublicUserSchema
@@ -19,6 +21,27 @@ api.add_router("/spaces/", spaces_router)
 mobile_api = NinjaAPI(title="Totem Mobile API", version="1", urls_namespace="mobile-api")
 mobile_api.add_router("/protected/", mobile_router)
 mobile_api.add_router("/auth/", auth_router)
+
+
+@mobile_api.exception_handler(AdmissionError)
+def handle_admission_error(request: HttpRequest, error: AdmissionError) -> HttpResponse:
+    return mobile_api.create_response(
+        request, ErrorSchema(code=error.code, message=str(error)).model_dump(), status=error.status
+    )
+
+
+@mobile_api.exception_handler(LiveKitConfigurationError)
+@mobile_api.exception_handler(LiveKitPermissionError)
+def handle_livekit_error(
+    request: HttpRequest, error: LiveKitPermissionError | LiveKitConfigurationError
+) -> HttpResponse:
+    timeout = isinstance(error, LiveKitPermissionError) and error.code == "timeout"
+    body = ErrorSchema(
+        code="timeout" if timeout else "unavailable",
+        message="LiveKit did not confirm the operation; refresh admission and retry",
+        retryable=True,
+    )
+    return mobile_api.create_response(request, body.model_dump(), status=504 if timeout else 503)
 
 
 class InvalidToken(Exception):

@@ -4,11 +4,13 @@ import pytest
 from django.core import mail
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from PIL import Image, ImageOps
 
-from totem.rooms.models import AdmissionState, Room, SessionAdmission
+from totem.rooms.models import AdmissionDecision, Room, SessionAdmission
 from totem.users.models import User
 from totem.users.tests.factories import UserFactory
 from totem.utils.testing import email_text
@@ -450,9 +452,29 @@ class TestSessionModel:
         session.space.save()
         Room.objects.get_or_create_for_session(session)
         assert session.join_window(user)[1] == session.start + timezone.timedelta(minutes=10)
-        SessionAdmission.objects.create(session=session, user=user, state=AdmissionState.ADMITTED)
+        SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
         opens, closes = session.join_window(user)
         assert closes is None
+
+    def test_explicit_livekit_join_inputs_do_not_query_admission(self, db):
+        user = UserFactory()
+        session = SessionFactory(space__meeting_provider=Space.MeetingProviderChoices.LIVEKIT)
+        room = Room(session=session, keeper=session.space.author.slug)
+
+        with CaptureQueriesContext(connection) as queries:
+            session.join_window(user, room=room, decision=AdmissionDecision.NONE, pending_deadline=None)
+        assert len(queries) == 0
+
+    def test_livekit_blocked_admission_cannot_join(self, db):
+        user = UserFactory()
+        session = SessionFactory(
+            space__meeting_provider=Space.MeetingProviderChoices.LIVEKIT,
+            start=timezone.now() + timezone.timedelta(minutes=5),
+        )
+        session.attendees.add(user)
+        SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.BLOCKED)
+
+        assert session.can_join(user) is False
 
     def test_can_join_matches_join_window(self, db):
         user = UserFactory()
@@ -514,7 +536,7 @@ class TestSessionModel:
             duration_minutes=60,
         )
         session.attendees.add(user)
-        SessionAdmission.objects.create(session=session, user=user, state=AdmissionState.ADMITTED)
+        SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
         room = Room.objects.get_or_create_for_session(session)
         room.date_created = session.start
         room.save(update_fields=["date_created"])

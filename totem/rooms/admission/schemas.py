@@ -2,178 +2,95 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from ninja import Schema
-from pydantic import Field
+from ninja import ModelSchema, Schema
+from pydantic import ConfigDict
 
-from totem.rooms.schemas import (
-    AdmissionBlockReason,
-    AdmissionReadiness,
-    AdmissionStateValue,
-    AttemptStatusValue,
-    RoomState,
-    RoomStatus,
-)
-from totem.users.schemas import PublicUserSchema
+from totem.users.models import User
+from totem.users.schemas import ProfileAvatarTypeEnum
 
-AdmissionErrorCode = Literal[
-    "not_keeper",
-    "not_eligible",
-    "permanently_declined",
-    "ended",
-    "not_found",
-    "feature_disabled",
-    "stale_version",
-    "invalid_attempt",
-    "permission_pending",
-    "connection_required",
-    "command_conflict",
-    "admission_full",
-    "waiting_full",
-    "room_full",
-    "presence_unavailable",
-    "room_missing",
-    "participant_missing",
-    "missing",
-    "disconnected",
-    "identity_replaced",
-    "permission_mismatch",
-    "unavailable",
-    "timeout",
-]
+from ..schemas import RemoveParticipantPayload
+from .policy import AdmissionState
 
 
 class AdmissionError(Exception):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, status: int = 409) -> None:
         self.code = code
+        self.status = status
         super().__init__(message)
 
 
-class AdmissionRequestInput(Schema):
-    request_id: UUID
-    attempt_id: UUID
-    connected: bool = False
+class ErrorSchema(Schema):
+    code: str
+    message: str
+    retryable: bool = False
 
 
-class AttemptReceiptInput(Schema):
-    request_id: UUID
-    attempt_id: UUID
-    expected_version: int = Field(ge=0)
-
-
-class KeeperDecisionInput(Schema):
-    command_id: UUID
-    request_id: UUID
-    attempt_id: UUID
-    expected_version: int = Field(ge=0)
-    expected_room_version: int = Field(ge=0)
-
-
-class DeclineInput(KeeperDecisionInput):
-    permanent: bool = False
-
-
-class MembershipCommandInput(Schema):
-    command_id: UUID
-    expected_version: int = Field(ge=0)
-    expected_room_version: int = Field(ge=0)
-
-
-class SettingsCommandInput(Schema):
-    command_id: UUID
-    approval_required: bool
-    expected_revision: int = Field(ge=0)
-    expected_room_version: int = Field(ge=0)
-
-
-class BatchCommandInput(Schema):
-    command_id: UUID
-    expected_room_version: int = Field(ge=0)
-
-
-class Participant(Schema):
-    identity: str
-    user: PublicUserSchema
-    admission_state: AdmissionStateValue
-    admission_version: int
+class AdmissionView(Schema):
+    state: AdmissionState
+    reason: str | None = None
     request_id: UUID | None = None
-    attempt_id: UUID | None = None
-    attempt_version: int | None = None
-    status: Literal[AttemptStatusValue, "no_request", "approved", "activated"]
+    expires_at: datetime | None = None
+
+
+class AdmissionUser(ModelSchema):
+    profile_avatar_type: ProfileAvatarTypeEnum
+
+    class Meta:
+        model = User
+        fields = ["slug", "name", "profile_avatar_seed", "profile_image"]
+
+
+class Entry(Schema):
+    user: AdmissionUser
+    request_id: UUID
+    reason: Literal["requires_reapproval"] | None = None
     requested_at: datetime | None = None
     expires_at: datetime | None = None
-    approved_at: datetime | None = None
-    activated_at: datetime | None = None
-    connected_at: datetime | None = None
-    connected: bool | None = None
-    connection_state: Literal["connected", "disconnected", "unknown"]
-    eligible: bool
-    returning: bool
-    session_started: bool
-    late_arrival: bool
-    permission_status: Literal["pending", "in_progress", "error", "applied"]
-    permission_revision: int
-    applied_permission_revision: int | None = None
-    last_error: str | None = None
-    next_retry_at: datetime | None = None
-    decision_actor: str | None = None
-    admission_block_reason: AdmissionBlockReason | None = None
-    readiness: AdmissionReadiness | None = None
 
 
-class AdmissionHeader(Schema):
-    session_slug: str
-    keeper: str
-    room_version: int
-    room_state: RoomState
-    room_status: RoomStatus
+class AdmissionSnapshot(Schema):
     approval_required: bool
-    settings_revision: int
-    version: int
-    observed_at: datetime
-    presence_error: str | None = None
-    admitted_recipients: list[str] | None = None
-    connected_count: int | None = None
-    admitted_count: int
-    activated_count: int
-    pending_count: int
-    admission_capacity: int = 0
-    admission_slots_used: int = 0
-    waiting_connection_limit: int = 5
-    livekit_connection_limit: int = 15
-    waiting_slots_used: int | None = None
-    connection_slots_used: int | None = None
+    waiting: list[Entry]
+    permanently_declined: list[Entry]
+    admitted: list[str]
+    capacity: int
 
 
-class AdmissionMeSnapshot(AdmissionHeader):
-    me: Participant | None = None
-    readiness: AdmissionReadiness
+class AdmissionJoinRequest(Schema):
+    model_config = ConfigDict(extra="forbid")
+
+    restart_after: UUID | None = None
 
 
-class AdmissionSnapshot(AdmissionHeader):
-    participants: list[Participant]
-    waiting: list[Participant]
-    requests: list[Participant]
-    history_truncated: bool
+class JoinResponse(Schema):
+    token: str
+    is_already_present: bool
+    admission: AdmissionView
 
 
-class CommandResult(Schema):
+class DecisionInput(Schema):
+    decision: Literal["approve", "decline", "permanently_decline"]
+
+
+class SettingsInput(Schema):
+    approval_required: bool
+
+
+class AllowInput(Schema):
+    request_id: UUID
+
+
+class SyncInput(Schema):
     identity: str | None = None
-    request_id: UUID | None = None
-    attempt_id: UUID | None = None
-    outcome: Literal["approved", "declined", "permanently_declined", "allowed", "revoked", "skipped"]
-    error: Literal[AdmissionErrorCode, "requires_reapproval", "approval_required"] | None = None
-    participant: Participant | None = None
 
 
-class AdmissionCommandResponse(Schema):
-    command_id: UUID
-    replayed: bool
-    results: list[CommandResult]
-    partial_failure: bool
-    snapshot: AdmissionSnapshot
+class KeeperInput(Schema):
+    identity: str
 
 
-class ErrorSchema(Schema):
-    code: AdmissionErrorCode
-    message: str
-    detail: str | None = None
+class EnforcementResult(Schema):
+    enforcement: Literal["applied", "not_connected"]
+
+
+class RemovalResponse(RemoveParticipantPayload, EnforcementResult):
+    pass

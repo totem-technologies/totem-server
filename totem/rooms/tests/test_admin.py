@@ -28,6 +28,22 @@ class TestRoomAdmin:
 
         assert admin_client.get(url).status_code == 200
 
+    @pytest.mark.django_db
+    def test_status_save_preserves_approval_required(self):
+        session = SessionFactory()
+        room = Room.objects.get_or_create_for_session(session)
+        room.approval_required = True
+        room.save(update_fields=["approval_required"])
+        obj = Room.objects.get(pk=room.pk)
+        obj.approval_required = False
+        request = RequestFactory().post("/")
+        request.user = session.space.author
+
+        RoomAdmin(Room, AdminSite()).save_model(request, obj, None, True)
+
+        room.refresh_from_db()
+        assert room.approval_required is True
+
     @pytest.mark.django_db(transaction=True)
     def test_admin_can_save_while_room_event_holds_session_lock(self) -> None:
         session = SessionFactory()
@@ -40,7 +56,7 @@ class TestRoomAdmin:
                 execute: Callable[..., Any], sql: str, params: Any, many: bool, context: dict[str, Any]
             ) -> Any:
                 result = execute(sql, params, many, context)
-                if '"spaces_session"' in sql and "FOR UPDATE" in sql:
+                if '"spaces_session"' in sql and ("FOR UPDATE" in sql or "FOR NO KEY UPDATE" in sql):
                     # The event holds Session; let the admin reach its own Session lock.
                     session_locked.set()
                     assert admin_lock_requested.wait(10), "Admin did not request the Session lock"
@@ -48,7 +64,7 @@ class TestRoomAdmin:
 
             try:
                 with connection.execute_wrapper(coordinate_event):
-                    apply_event(session.slug, room.keeper, EmptyRoomEvent(), None, set(), participant_sids={})
+                    apply_event(session.slug, room.keeper, EmptyRoomEvent(), None, {})
             finally:
                 connections.close_all()
 
@@ -56,7 +72,7 @@ class TestRoomAdmin:
             def coordinate_admin(
                 execute: Callable[..., Any], sql: str, params: Any, many: bool, context: dict[str, Any]
             ) -> Any:
-                if '"spaces_session"' in sql and "FOR UPDATE" in sql:
+                if '"spaces_session"' in sql and ("FOR UPDATE" in sql or "FOR NO KEY UPDATE" in sql):
                     admin_lock_requested.set()
                 return execute(sql, params, many, context)
 

@@ -60,9 +60,6 @@ def _prefetch_session_detail_relations(sessions: list[Session], user: User) -> N
         "space__subscribed",
         Prefetch("space__sessions", queryset=upcoming_sessions, to_attr="upcoming_sessions"),
     )
-    for session in sessions:
-        session._join_listing = True
-        session._join_admissions_user_id = user.pk
 
 
 def _session_conflict_schema(conflicting_sessions: list[Session], user: User) -> SessionConflictSchema:

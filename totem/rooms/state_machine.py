@@ -13,15 +13,22 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING
 
 from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
+from livekit import api
 
+from totem.spaces.models import Session, SessionPrompt, SessionRound, SessionRoundState
+from totem.users import analytics
+from totem.users.models import User
+
+from .admission.policy import closure_reason, eligibility_reason, is_keeper
 from .livekit import publish_state
-from .models import Room, RoomEventLog
+from .models import Room, RoomEventLog, SessionAdmission
+from .room_participants import ParticipantProjection, participant_projection
 from .schemas import (
     AcceptStickEvent,
     BanParticipantEvent,
@@ -42,20 +49,30 @@ from .schemas import (
     UnbanParticipantEvent,
 )
 
-if TYPE_CHECKING:
-    from totem.spaces.models import Session
-    from totem.users.models import User
+
+@dataclass(frozen=True)
+class RoomEventResult:
+    state: RoomState
+    participants: "ParticipantProjection"
 
 
 def apply_event(
     session_slug: str,
-    actor: str,  # user slug
+    actor: str,
     event: RoomEvent | EmptyRoomEvent,
     last_seen_version: int | None,
-    connected: set[str] | None,  # user slugs currently in the LiveKit room
-    *,
-    participant_sids: dict[str, str] | None = None,
+    connected: dict[str, api.ParticipantInfo] | None,
 ) -> RoomState:
+    return apply_event_with_presence(session_slug, actor, event, last_seen_version, connected).state
+
+
+def apply_event_with_presence(
+    session_slug: str,
+    actor: str,
+    event: RoomEvent | EmptyRoomEvent,
+    last_seen_version: int | None,
+    connected: dict[str, api.ParticipantInfo] | None,
+) -> RoomEventResult:
     """
     The state machine entry point. Acquires the Session row lock,
     validates the transition, applies it, and appends to the event log.
@@ -64,9 +81,7 @@ def apply_event(
     Raises TransitionError on any invalid transition.
     """
     with transaction.atomic():
-        from totem.spaces.models import Session
-
-        session = Session.objects.select_for_update().filter(slug=session_slug).first()
+        session = Session.objects.select_for_update(no_key=True).filter(slug=session_slug).first()
         room = _get_room(session) if session else None
         if not room:
             raise TransitionError(
@@ -74,108 +89,102 @@ def apply_event(
                 message="Room not found",
             )
 
-        _require_attendee(room, actor)
-
-        if isinstance(event, EmptyRoomEvent):
+        if isinstance(event, EmptyRoomEvent | BanParticipantEvent | EndRoomEvent):
             _require_keeper(room, actor)
 
-        if last_seen_version is not None and room.state_version != last_seen_version:
+        retrying_enforcement = (
+            isinstance(event, BanParticipantEvent) and event.participant_slug in room.banned_participants
+        ) or (isinstance(event, EndRoomEvent) and room.status == RoomStatus.ENDED and event.reason == room.end_reason)
+        if last_seen_version is not None and room.state_version != last_seen_version and not retrying_enforcement:
             raise TransitionError(
                 code=ErrorCode.STALE_VERSION,
                 message="State has changed since your last read. Re-fetch state and try again.",
                 detail=f"expected {last_seen_version}, current {room.state_version}",
             )
 
-        state_before = room.to_state()
+        if not isinstance(event, EndRoomEvent) and not retrying_enforcement and (reason := closure_reason(room)):
+            raise TransitionError(code=ErrorCode.ROOM_ALREADY_ENDED, message=f"This session is {reason}")
 
-        from .room_participants import participant_projection
+        state_before = room.to_state()
+        if retrying_enforcement:
+            return RoomEventResult(state=state_before, participants=ParticipantProjection(set(), set()))
 
         offline_moderation = isinstance(event, EndRoomEvent | BanParticipantEvent | UnbanParticipantEvent)
-        if (connected is None or participant_sids is None) and not offline_moderation:
+        if connected is None and not offline_moderation:
             raise TransitionError(code=ErrorCode.LIVEKIT_ERROR, message="LiveKit presence is unavailable")
-        projection = participant_projection(room, connected or set(), participant_sids)
-        if actor != room.keeper and actor not in projection.connected:
-            raise TransitionError(code=ErrorCode.NOT_IN_ROOM, message="Participant is not activated and connected")
+        projection = participant_projection(room, connected or {})
+        if not is_keeper(room, actor) and actor not in projection.connected:
+            raise TransitionError(code=ErrorCode.NOT_IN_ROOM, message="Participant is not admitted and connected")
         if isinstance(event, StartRoomEvent | PassStickEvent | AcceptStickEvent | ForcePassStickEvent):
             if room.keeper not in projection.connected:
                 raise TransitionError(
-                    code=ErrorCode.KEEPER_NOT_IN_ROOM, message="Keeper must be activated and connected"
+                    code=ErrorCode.KEEPER_NOT_IN_ROOM, message="Keeper must be admitted and connected"
                 )
-        unverified_connected = (connected or set()) - projection.connected
-        _reconcile_talking_order(room, connected if participant_sids is not None else None, participant_sids)
-        connected = projection.connected
+        _reconcile_talking_order(room, projection)
+        connected_slugs = projection.connected
 
         match event:
             case EmptyRoomEvent():
                 # reconciliation already happened above
                 pass
             case StartRoomEvent(prompt=prompt):
-                _handle_start(room, actor, connected, prompt)
+                _handle_start(room, actor, connected_slugs, prompt)
             case PassStickEvent(prompt=prompt, session_prompt_id=session_prompt_id):
-                _handle_pass(room, actor, connected, prompt, session_prompt_id)
+                _handle_pass(room, actor, connected_slugs, prompt, session_prompt_id)
             case AcceptStickEvent():
-                _handle_accept(room, actor, connected)
+                _handle_accept(room, actor, connected_slugs)
             case ForcePassStickEvent():
-                _handle_force_pass(room, actor, connected)
+                _handle_force_pass(room, actor, connected_slugs)
             case ReorderEvent(talking_order=new_order):
-                _handle_reorder(room, actor, new_order, connected, participant_sids, unverified_connected)
+                _handle_reorder(room, actor, new_order, connected_slugs)
             case SetPromptEvent(prompt=prompt, session_prompt_id=session_prompt_id):
                 _handle_set_prompt(room, actor, prompt, session_prompt_id)
             case EndRoomEvent(reason=reason):
-                _handle_end(room, actor, reason)
+                end_room(room, reason)
             case BanParticipantEvent(participant_slug=slug):
-                _handle_ban(room, actor, slug, connected, participant_sids)
+                _handle_ban(room, actor, slug, connected_slugs)
             case UnbanParticipantEvent(participant_slug=slug):
                 _handle_unban(room, actor, slug)
             case _:
                 raise AssertionError(f"Unhandled event type: {type(event).__name__}")
 
         state = persist_room_state_change(room, state_before, event.type, actor)
+        if isinstance(event, BanParticipantEvent):
+            projection.retained.discard(event.participant_slug)
+            projection.connected.discard(event.participant_slug)
 
-    return state
-
-
-def record_join(session: Session, user: User) -> None:
-    """Record a join and update the talking order under the session lock."""
-    from totem.spaces.models import Session
-
-    with transaction.atomic():
-        session = Session.objects.select_for_update().get(pk=session.pk)
-        room = _get_room(session)
-        if not room:
-            raise TransitionError(code=ErrorCode.NOT_FOUND, message="Room not found")
-        if room.status == RoomStatus.ENDED:
-            raise TransitionError(code=ErrorCode.ROOM_ALREADY_ENDED, message="This session has ended")
-        if user.slug in room.banned_participants:
-            raise TransitionError(code=ErrorCode.BANNED, message="You have been banned from this session")
-
-        from .room_participants import is_activated_participant
-
-        if not is_activated_participant(room, user.slug):
-            raise TransitionError(code=ErrorCode.NOT_JOINABLE, message="Server admission is required")
-
-        already_joined = session.joined.filter(pk=user.pk).exists()
-        state_before = room.to_state()
-        if room.status == RoomStatus.WAITING_ROOM:
-            if user.slug not in room.talking_order:
-                room.talking_order.append(user.slug)
-            # A keeper's explicit order takes precedence over automatic sorting.
-            manually_ordered = RoomEventLog.objects.filter(room=room, event_type="reorder").exists()
-            if not manually_ordered:
-                _sort_by_experience(room, session)
-        elif not already_joined:
-            room.talking_order = [slug for slug in room.talking_order if slug != user.slug] + [user.slug]
-        session.joined.add(user)
-        if not already_joined:
-            from totem.users import analytics
-
-            transaction.on_commit(partial(analytics.event_joined, user, session))
-        persist_room_state_change(room, state_before, "join", user.slug, publish=True)
+    return RoomEventResult(state=state, participants=projection)
 
 
-def prune_participant(room: Room, identity: str, *, actor: str) -> None:
-    """Remove an explicitly revoked participant while holding the Session lock."""
+def record_join(room: Room, user: User) -> None:
+    """Record a verified admitted join while the caller holds the Session lock."""
+    session = room.session
+    if reason := eligibility_reason(room, user):
+        code = {
+            "ended": ErrorCode.ROOM_ALREADY_ENDED,
+            "banned": ErrorCode.BANNED,
+        }.get(reason, ErrorCode.NOT_JOINABLE)
+        raise TransitionError(code=code, message="Participant is no longer eligible")
+    if session.joined.filter(pk=user.pk).exists():
+        return
     state_before = room.to_state()
+    if room.status == RoomStatus.WAITING_ROOM:
+        if user.slug not in room.talking_order:
+            room.talking_order.append(user.slug)
+        manually_ordered = RoomEventLog.objects.filter(room=room, event_type="reorder").exists()
+        if not manually_ordered:
+            _sort_by_experience(room, session)
+    else:
+        room.talking_order = [slug for slug in room.talking_order if slug != user.slug]
+        room.talking_order.append(user.slug)
+    session.joined.add(user)
+    transaction.on_commit(partial(analytics.event_joined, user, session))
+    persist_room_state_change(room, state_before, "join", user.slug, publish=True)
+
+
+def prune_participant(room: Room, identity: str, *, actor: str, state_before: RoomState | None = None) -> None:
+    """Remove an explicitly revoked participant while the caller holds the Session lock."""
+    state_before = state_before or room.to_state()
     room.talking_order = [slug for slug in room.talking_order if slug != identity]
     if room.current_speaker == identity:
         room.current_speaker = None
@@ -187,8 +196,6 @@ def prune_participant(room: Room, identity: str, *, actor: str) -> None:
 
 
 def _sort_by_experience(room: Room, session: Session) -> None:
-    from totem.users.models import User
-
     counts = dict(
         User.objects.filter(slug__in=room.talking_order)
         .annotate(
@@ -219,8 +226,6 @@ def syncing_session_prompts(session: Session, actor: str) -> Iterator[None]:
     prompt was deleted), prompts_revision is bumped if anything changed, and
     the new room state is published after commit.
     """
-    from totem.spaces.models import SessionRound, SessionRoundState
-
     room = _get_room(session)
     state_before = room.to_state() if room else None
     prompts_before = list(session.discussion_prompts.values_list("pk", "prompt", "position"))  # pyright: ignore[reportAttributeAccessIssue]
@@ -237,7 +242,7 @@ def syncing_session_prompts(session: Session, actor: str) -> Iterator[None]:
     prompt_text = {pk: prompt for pk, prompt, _ in prompts_after}
     changed_rounds = []
     for round in active_rounds:
-        text = prompt_text.get(round.prepared_prompt_id, "")  # pyright: ignore[reportAttributeAccessIssue]
+        text = prompt_text.get(round.prepared_prompt_id, "") if round.prepared_prompt_id is not None else ""  # pyright: ignore[reportAttributeAccessIssue]
         if round.prompt != text:
             round.prompt = text
             round.date_modified = timezone.now()
@@ -268,7 +273,6 @@ def persist_room_state_change(
         return state
 
     room.state_version += 1
-    # Admission writers can update their own revision within this Session lock.
     room.save(
         update_fields=[
             "status",
@@ -303,7 +307,7 @@ def persist_room_state_change(
 
 
 def _require_keeper(room: Room, actor: str) -> None:
-    if actor != room.keeper:
+    if not is_keeper(room, actor):
         raise TransitionError(
             code=ErrorCode.NOT_KEEPER,
             message="Only the keeper can perform this action",
@@ -336,19 +340,6 @@ def _require_not_ended(room: Room) -> None:
         )
 
 
-def _require_attendee(room: Room, actor: str) -> None:
-    if actor == room.keeper:
-        # keeper is always authorized in their own room
-        # This check is required because background tasks acting on behalf
-        # of the keeper may not be in the attendees list
-        return
-    if not room.session.attendees.filter(slug=actor).exists():
-        raise TransitionError(
-            code=ErrorCode.NOT_IN_ROOM,
-            message="You are not an attendee of this session",
-        )
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -359,8 +350,6 @@ def _normalize_prompt(prompt: str | None) -> str | None:
 
 
 def _set_round_prompt(room: Room, prompt: str | None, session_prompt_id: int | None = None) -> None:
-    from totem.spaces.models import SessionPrompt, SessionRound, SessionRoundState
-
     prompt = _normalize_prompt(prompt)
     prepared_prompt = None
     if session_prompt_id is not None:
@@ -397,8 +386,6 @@ def _set_round_prompt(room: Room, prompt: str | None, session_prompt_id: int | N
 
 
 def _complete_current_round(room: Room) -> None:
-    from totem.spaces.models import SessionRound, SessionRoundState
-
     SessionRound.objects.filter(
         session=room.session,
         number=room.round_number,
@@ -408,7 +395,7 @@ def _complete_current_round(room: Room) -> None:
 
 def _next_in_order(
     talking_order: list[str],
-    after: str,
+    after: str | None,
     connected: set[str],
 ) -> str | None:
     """
@@ -416,7 +403,7 @@ def _next_in_order(
     Skips anyone not in `connected`. Returns `after` itself if they're
     the only connected participant. Returns None if nobody is connected.
     """
-    if after not in talking_order:
+    if after is None or after not in talking_order:
         return None
 
     start = talking_order.index(after) + 1
@@ -434,9 +421,7 @@ def _next_in_order(
     return None
 
 
-def _reconcile_talking_order(
-    room: Room, connected: set[str] | None, participant_sids: dict[str, str] | None = None
-) -> None:
+def _reconcile_talking_order(room: Room, projection: "ParticipantProjection") -> None:
     """
     Reconcile talking_order with connected participants.
     - Keeps disconnected participants in the order (they may reconnect)
@@ -446,15 +431,14 @@ def _reconcile_talking_order(
       speaker disconnects
     - Repairs missing speaker assignments
     """
-    from .room_participants import participant_projection
 
-    projection = participant_projection(room, connected or set(), participant_sids)
     room.talking_order = [slug for slug in room.talking_order if slug in projection.retained]
     if room.current_speaker not in projection.retained:
         room.current_speaker = None
     if room.next_speaker not in projection.retained:
         room.next_speaker = None
-    if connected is None:
+    connected = projection.connected
+    if not connected:
         if room.status == RoomStatus.ACTIVE and room.current_speaker is None:
             room.turn_state = TurnState.IDLE
         return
@@ -547,20 +531,20 @@ def _handle_pass(
     prompt = _normalize_prompt(prompt)
     sets_prompt = prompt is not None or session_prompt_id is not None
 
-    if actor != room.current_speaker and actor != room.keeper:
+    if actor != room.current_speaker and not is_keeper(room, actor):
         raise TransitionError(
             code=ErrorCode.NOT_CURRENT_SPEAKER,
             message="Only the current speaker or keeper can pass the stick",
         )
 
-    if sets_prompt and actor != room.keeper:
+    if sets_prompt and not is_keeper(room, actor):
         raise TransitionError(
             code=ErrorCode.NOT_KEEPER,
             message="Only the keeper can set a round prompt",
         )
 
     keeper_passes_from_turn = (
-        actor == room.keeper and room.current_speaker == room.keeper and room.turn_state == TurnState.SPEAKING
+        is_keeper(room, actor) and room.current_speaker == room.keeper and room.turn_state == TurnState.SPEAKING
     )
 
     if sets_prompt and not keeper_passes_from_turn:
@@ -569,7 +553,7 @@ def _handle_pass(
             message="Round prompt can only be set when keeper passes from their own turn",
         )
 
-    if room.turn_state == TurnState.PASSING and actor == room.keeper:
+    if room.turn_state == TurnState.PASSING and is_keeper(room, actor):
         # Keeper passes again while already passing — skip current next_speaker
         skipped = room.next_speaker
         candidates = connected - {skipped}
@@ -604,7 +588,7 @@ def _handle_accept(room: Room, actor: str, connected: set[str]) -> None:
             message="You are not the next speaker",
         )
 
-    if actor == room.keeper and room.current_speaker != room.keeper:
+    if is_keeper(room, actor) and room.current_speaker != room.keeper:
         # The stick returned to the keeper from another participant, so a
         # full lap completed and a new round begins. A solo keeper passing
         # to themselves is not a lap.
@@ -648,8 +632,6 @@ def _handle_reorder(
     actor: str,
     new_order: list[str],
     connected: set[str],
-    participant_sids: dict[str, str] | None = None,
-    unverified_connected: set[str] | None = None,
 ) -> None:
     _require_keeper(room, actor)
 
@@ -665,7 +647,7 @@ def _handle_reorder(
     # The client may not know about newly-connected participants (added by
     # _reconcile_talking_order), so we allow the new_order to be a subset
     # and append the remaining slugs at the end.
-    unknown = (new_set - set(room.talking_order)) | (new_set & (unverified_connected or set()))
+    unknown = new_set - set(room.talking_order)
     if unknown:
         raise TransitionError(
             code=ErrorCode.INVALID_PARTICIPANT_ORDER,
@@ -677,14 +659,14 @@ def _handle_reorder(
     room.talking_order = [*new_order, *remaining]
 
     # Re-establish the keeper-first invariant via the canonical helper.
-    _reconcile_talking_order(room, connected, participant_sids)
+    _reconcile_talking_order(room, ParticipantProjection(set(room.talking_order), connected))
 
     if room.current_speaker:
         room.next_speaker = _next_in_order(room.talking_order, room.current_speaker, connected)
 
 
-def _handle_end(room: Room, actor: str, reason: EndReason) -> None:
-    _require_keeper(room, actor)
+def end_room(room: Room, reason: EndReason) -> None:
+    """End the round and session while the caller holds the Session lock."""
     _require_not_ended(room)
 
     _complete_current_round(room)
@@ -698,17 +680,12 @@ def _handle_end(room: Room, actor: str, reason: EndReason) -> None:
         room.session.ended_at = timezone.now()
         room.session.save(update_fields=["ended_at"])
 
-    from .admission import invalidate_pending_admission
-
-    invalidate_pending_admission(room.session)
-
 
 def _handle_ban(
     room: Room,
     actor: str,
     participant_slug: str,
     connected: set[str],
-    participant_sids: dict[str, str] | None = None,
 ) -> None:
     _require_keeper(room, actor)
     _require_not_ended(room)
@@ -725,19 +702,14 @@ def _handle_ban(
             message="Participant is already banned",
         )
 
-    from totem.users.models import User
-
-    from .admission import revoke_removed_user
-
     participant = User.objects.filter(slug=participant_slug).first()
     if participant is None or not (
         room.session.attendees.filter(pk=participant.pk).exists()
-        or room.session.admissions.filter(user=participant).exists()
+        or SessionAdmission.objects.filter(session=room.session, user=participant).exists()
     ):
         raise TransitionError(code=ErrorCode.NOT_IN_ROOM, message="Participant is not associated with this session")
-    keeper = User.objects.get(slug=actor)
-    if participant:
-        revoke_removed_user(room.session, keeper, participant, prune=False)
+    admission, _ = SessionAdmission.objects.get_or_create(session=room.session, user=participant)
+    admission.revoke()
 
     room.banned_participants = [*room.banned_participants, participant_slug]
     room.talking_order = [s for s in room.talking_order if s != participant_slug]
@@ -750,11 +722,7 @@ def _handle_ban(
         room.turn_state = TurnState.SPEAKING
 
     remaining = connected - {participant_slug}
-    _reconcile_talking_order(
-        room,
-        remaining if participant_sids is not None else None,
-        participant_sids,
-    )
+    _reconcile_talking_order(room, ParticipantProjection(set(room.talking_order) | remaining, remaining))
 
 
 def _handle_unban(room: Room, actor: str, participant_slug: str) -> None:
