@@ -1,3 +1,4 @@
+import logging
 import os
 
 from django.http import HttpRequest, HttpResponse
@@ -14,6 +15,8 @@ from totem.users.schemas import ProfileAvatarTypeEnum, PublicUserSchema
 
 from .auth import router as auth_router
 from .mobile_api import router as mobile_router
+
+logger = logging.getLogger(__name__)
 
 api = NinjaAPI(title="Totem API", version="1")
 dev_api = Router()
@@ -39,13 +42,15 @@ def handle_livekit_error(
     request: HttpRequest, error: LiveKitConfigurationError | LiveKitPermissionError
 ) -> HttpResponse:
     if isinstance(error, LiveKitConfigurationError):
+        logger.error("LiveKit is not configured; request cannot be completed")
         body = RoomErrorResponse(code=ErrorCode.LIVEKIT_ERROR, message="LiveKit service is not properly configured")
         status = 500
     else:
+        logger.warning("LiveKit operation failed (code=%s)", error.code)
         body = RoomErrorResponse(
             code=ErrorCode.LIVEKIT_ERROR,
             detail=error.code,
-            message="LiveKit did not confirm the operation; refresh admission and retry",
+            message="LiveKit could not complete this operation; please retry",
         )
         status = 504 if error.code == "timeout" else 503
     return mobile_api.create_response(request, body.model_dump(), status=status)

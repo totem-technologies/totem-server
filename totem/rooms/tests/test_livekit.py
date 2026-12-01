@@ -1,3 +1,4 @@
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,6 +17,7 @@ from totem.rooms.livekit import (
     get_room_participants,
     mute_all_participants,
     mute_participant,
+    publish_admission_change,
     remove_participant,
 )
 from totem.users.models import User
@@ -176,6 +178,35 @@ def test_room_participants_does_not_turn_outages_into_empty_snapshots():
         patch("totem.rooms.livekit._get_api", return_value=mock_lkapi),
         pytest.raises(livekit.LiveKitPermissionError, match="offline"),
     ):
+        get_room_participants("room-1")
+
+
+def test_room_participant_lookup_classifies_timeout_and_network_errors():
+    import aiohttp
+
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.side_effect = TimeoutError
+    with (
+        patch("totem.rooms.livekit._get_api", return_value=mock_lkapi),
+        patch("totem.rooms.livekit.PERMISSION_UPDATE_TIMEOUT_SECONDS", 0.01),
+        pytest.raises(livekit.LiveKitPermissionError) as timeout_error,
+    ):
+        get_room_participants("room-timeout")
+    assert timeout_error.value.code == "timeout"
+
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.side_effect = aiohttp.ClientError("offline")
+    with (
+        patch("totem.rooms.livekit._get_api", return_value=mock_lkapi),
+        pytest.raises(livekit.LiveKitPermissionError) as network_error,
+    ):
+        get_room_participants("room-network")
+    assert network_error.value.code == "unavailable"
+
+
+@override_settings(LIVEKIT_API_KEY=None, LIVEKIT_API_SECRET=None)
+def test_room_participant_lookup_preserves_configuration_error():
+    with pytest.raises(LiveKitConfigurationError):
         get_room_participants("room-1")
 
 
@@ -407,6 +438,33 @@ class TestDisableCameraParticipant:
             disable_camera_participant("room-1", "user-1")
 
         mock_lkapi.room.mute_published_track.assert_not_called()
+
+
+class TestPublishAdmissionChange:
+    def test_broadcasts_reliable_invalidation_to_the_whole_room(self):
+        mock_lkapi = _make_mock_lkapi()
+
+        with patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi):
+            publish_admission_change("room-1")
+
+        request = mock_lkapi.room.send_data.call_args.args[0]
+        assert request.room == "room-1"
+        assert request.topic == "totem.admission.v2"
+        assert request.data == b'{"type":"admission_changed"}'
+        assert request.kind == api.DataPacket.Kind.RELIABLE
+        assert not request.destination_identities
+
+    def test_notification_failure_is_logged(self, caplog):
+        mock_lkapi = _make_mock_lkapi()
+        mock_lkapi.room.send_data.side_effect = Exception("private infrastructure detail")
+
+        with (
+            patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi),
+            caplog.at_level(logging.ERROR, logger="totem.rooms.livekit"),
+        ):
+            publish_admission_change("room-1")
+
+        assert "Failed to publish admission change for session room-1" in caplog.text
 
 
 # ---------------------------------------------------------------------------

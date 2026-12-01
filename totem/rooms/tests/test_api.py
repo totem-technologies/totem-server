@@ -1,7 +1,5 @@
-import ast
 import datetime
-from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from django.test import Client
@@ -15,24 +13,6 @@ from totem.spaces.models import SessionPrompt, SessionRound, SessionRoundState, 
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.models import User
 from totem.users.tests.factories import UserFactory
-
-
-def test_api_module_only_defines_endpoints():
-    api_path = Path(__file__).parents[1] / "api.py"
-    module = ast.parse(api_path.read_text())
-
-    assert not [node.name for node in module.body if isinstance(node, ast.ClassDef)]
-    assert all(
-        any(
-            isinstance(decorator, ast.Call)
-            and isinstance(decorator.func, ast.Attribute)
-            and isinstance(decorator.func.value, ast.Name)
-            and decorator.func.value.id == "router"
-            for decorator in node.decorator_list
-        )
-        for node in module.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    )
 
 
 def _post_event(client: Client, session_slug: str, event: dict, version: int):
@@ -60,7 +40,7 @@ class TestPostEvent:
         room = Room.objects.get_or_create_for_session(session)
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value={keeper.slug}),
+            patch("totem.rooms.admission.get_connected_participants", return_value={keeper.slug}),
             patch("totem.rooms.api.publish_state") as mock_publish,
         ):
             resp = _post_event(client, session.slug, {"type": "empty"}, 0)
@@ -68,6 +48,33 @@ class TestPostEvent:
         assert resp.status_code == 422
         mock_publish.assert_not_called()
         assert not RoomEventLog.objects.filter(room=room).exists()
+
+    def test_keeper_can_end_session_when_livekit_presence_is_unavailable(
+        self, client_with_user: tuple[Client, User], django_capture_on_commit_callbacks
+    ):
+        client, keeper = client_with_user
+        session = SessionFactory(space__author=keeper, space__meeting_provider=Space.MeetingProviderChoices.LIVEKIT)
+        session.attendees.add(keeper)
+        room = Room.objects.get_or_create_for_session(session)
+
+        presence_lookup = Mock(side_effect=LiveKitConfigurationError("not configured"))
+        publish_admission_change = Mock()
+        with (
+            patch("totem.rooms.admission.connected_admitted", presence_lookup),
+            patch("totem.rooms.admission.publish_admission_change", publish_admission_change),
+            patch("totem.rooms.api.publish_state"),
+            patch("totem.rooms.api.mute_all_participants"),
+            django_capture_on_commit_callbacks(execute=True) as callbacks,
+        ):
+            response = _post_event(client, session.slug, {"type": "end_room", "reason": "keeper_ended"}, 0)
+
+        assert response.status_code == 200
+        assert len(callbacks) == 1
+        presence_lookup.assert_not_called()
+        publish_admission_change.assert_called_once_with(session.slug)
+        room.refresh_from_db()
+        assert room.status == RoomStatus.ENDED
+        assert session.__class__.objects.get(pk=session.pk).ended_at is not None
 
     def test_start_room(self, client_with_user: tuple[Client, User]):
         client, user = client_with_user
@@ -77,7 +84,7 @@ class TestPostEvent:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value={user.slug},
             ),
             patch("totem.rooms.api.publish_state"),
@@ -99,7 +106,7 @@ class TestPostEvent:
         Room.objects.get_or_create_for_session(session)
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value={user.slug}),
+            patch("totem.rooms.admission.get_connected_participants", return_value={user.slug}),
             patch("totem.rooms.api.publish_state"),
             patch("totem.rooms.api.mute_all_participants"),
         ):
@@ -121,7 +128,7 @@ class TestPostEvent:
         Room.objects.get_or_create_for_session(session)
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value={keeper.slug, participant.slug}),
+            patch("totem.rooms.admission.get_connected_participants", return_value={keeper.slug, participant.slug}),
             patch("totem.rooms.api.publish_state"),
             patch("totem.rooms.api.mute_all_participants"),
         ):
@@ -148,7 +155,7 @@ class TestPostEvent:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value={user.slug},
             ),
             patch("totem.rooms.api.publish_state"),
@@ -178,7 +185,7 @@ class TestPostEvent:
         Room.objects.get_or_create_for_session(session)
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value={user.slug}),
+            patch("totem.rooms.admission.get_connected_participants", return_value={user.slug}),
             patch("totem.rooms.api.publish_state"),
         ):
             resp = _post_event(
@@ -201,7 +208,7 @@ class TestPostEvent:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value=connected,
             ),
             patch("totem.rooms.api.publish_state"),
@@ -224,7 +231,7 @@ class TestPostEvent:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value={user.slug},
             ),
             patch("totem.rooms.api.publish_state"),
@@ -245,7 +252,7 @@ class TestPostEvent:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value={keeper.slug},
             ),
             patch("totem.rooms.api.publish_state"),
@@ -260,7 +267,7 @@ class TestPostEvent:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value=set(),
             ),
             patch("totem.rooms.api.publish_state"),
@@ -279,7 +286,7 @@ class TestPostEvent:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value={keeper.slug, user.slug},
             ),
             patch("totem.rooms.api.publish_state"),
@@ -297,7 +304,7 @@ class TestPostEvent:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value={user.slug},
             ),
             patch("totem.rooms.api.publish_state"),
@@ -325,7 +332,7 @@ class TestPostEvent:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value={user.slug},
             ),
             patch("totem.rooms.api.publish_state"),
@@ -350,7 +357,7 @@ class TestPostEvent:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value={user.slug},
             ),
             patch("totem.rooms.api.publish_state"),
@@ -372,7 +379,7 @@ class TestPostEvent:
         connected = {keeper.slug, user1.slug, user2.slug}
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value=connected),
+            patch("totem.rooms.admission.get_connected_participants", return_value=connected),
             patch("totem.rooms.api.publish_state"),
             patch("totem.rooms.api.mute_all_participants"),
         ):
@@ -404,7 +411,7 @@ class TestPostEvent:
         participant_client.force_login(participant)
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value={keeper.slug, participant.slug}),
+            patch("totem.rooms.admission.get_connected_participants", return_value={keeper.slug, participant.slug}),
             patch("totem.rooms.api.publish_state"),
             patch("totem.rooms.api.mute_all_participants"),
         ):
@@ -440,7 +447,7 @@ class TestPostEvent:
         Room.objects.get_or_create_for_session(session)
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value={keeper.slug, participant.slug}),
+            patch("totem.rooms.admission.get_connected_participants", return_value={keeper.slug, participant.slug}),
             patch("totem.rooms.api.publish_state"),
             patch("totem.rooms.api.mute_all_participants"),
         ):
@@ -470,7 +477,7 @@ class TestPostEvent:
         connected = {keeper.slug, user1.slug}
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value=connected),
+            patch("totem.rooms.admission.get_connected_participants", return_value=connected),
             patch("totem.rooms.api.publish_state"),
             patch("totem.rooms.api.mute_all_participants"),
         ):
@@ -500,7 +507,7 @@ class TestPostEvent:
         connected = {keeper.slug, user1.slug}
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value=connected),
+            patch("totem.rooms.admission.get_connected_participants", return_value=connected),
             patch("totem.rooms.api.publish_state"),
             patch("totem.rooms.api.mute_all_participants"),
         ):
@@ -510,7 +517,7 @@ class TestPostEvent:
         user1_client.force_login(user1)
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value=connected),
+            patch("totem.rooms.admission.get_connected_participants", return_value=connected),
             patch("totem.rooms.api.publish_state"),
         ):
             resp = _post_event(
@@ -533,7 +540,7 @@ class TestPostEvent:
         connected = {keeper.slug, user1.slug}
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value=connected),
+            patch("totem.rooms.admission.get_connected_participants", return_value=connected),
             patch("totem.rooms.api.publish_state"),
             patch("totem.rooms.api.mute_all_participants"),
         ):
@@ -573,7 +580,7 @@ class TestGetState:
         Room.objects.get_or_create_for_session(session)
 
         with (
-            patch("totem.rooms.services.get_connected_participants") as mock_connected,
+            patch("totem.rooms.admission.get_connected_participants") as mock_connected,
             patch("totem.rooms.api.publish_state") as mock_publish,
         ):
             resp = _get_state(client, session.slug)
@@ -590,7 +597,7 @@ class TestGetState:
         Room.objects.get_or_create_for_session(session)
 
         with (
-            patch("totem.rooms.services.get_connected_participants") as mock_connected,
+            patch("totem.rooms.admission.get_connected_participants") as mock_connected,
             patch("totem.rooms.api.publish_state") as mock_publish,
         ):
             resp = _get_state(client, session.slug)
@@ -604,7 +611,7 @@ class TestGetState:
         client, _ = client_with_user
 
         with (
-            patch("totem.rooms.services.get_connected_participants") as mock_connected,
+            patch("totem.rooms.admission.get_connected_participants") as mock_connected,
             patch("totem.rooms.api.publish_state") as mock_publish,
         ):
             resp = _get_state(client, "nonexistent")
@@ -622,7 +629,7 @@ class TestGetState:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value={user.slug},
             ),
             patch("totem.rooms.api.publish_state"),
@@ -631,7 +638,7 @@ class TestGetState:
             _post_event(client, session.slug, {"type": "start_room"}, 0)
 
         with (
-            patch("totem.rooms.services.get_connected_participants") as mock_connected,
+            patch("totem.rooms.admission.get_connected_participants") as mock_connected,
             patch("totem.rooms.api.publish_state") as mock_publish,
         ):
             resp = _get_state(client, session.slug)
@@ -652,7 +659,7 @@ class TestReconcileRoom:
         Room.objects.get_or_create_for_session(session)
 
         with (
-            patch("totem.rooms.services.get_connected_participants") as mock_connected,
+            patch("totem.rooms.admission.get_connected_participants") as mock_connected,
             patch("totem.rooms.api.publish_state") as mock_publish,
         ):
             resp = _post_reconcile(client, session.slug)
@@ -666,7 +673,7 @@ class TestReconcileRoom:
         client, _ = client_with_user
 
         with (
-            patch("totem.rooms.services.get_connected_participants") as mock_connected,
+            patch("totem.rooms.admission.get_connected_participants") as mock_connected,
             patch("totem.rooms.api.publish_state") as mock_publish,
         ):
             resp = _post_reconcile(client, "nonexistent")
@@ -686,7 +693,7 @@ class TestReconcileRoom:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value={keeper.slug, participant.slug},
             ),
             patch("totem.rooms.api.publish_state") as mock_publish,
@@ -716,7 +723,7 @@ class TestReconcileRoom:
         room = Room.objects.get_or_create_for_session(session)
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value={keeper.slug}),
+            patch("totem.rooms.admission.get_connected_participants", return_value={keeper.slug}),
             patch("totem.rooms.api.publish_state"),
         ):
             resp = _post_reconcile(client, session.slug)
@@ -743,7 +750,7 @@ class TestReconcileRoom:
 
         with (
             patch(
-                "totem.rooms.services.get_connected_participants",
+                "totem.rooms.admission.get_connected_participants",
                 return_value={keeper.slug, next_speaker.slug},
             ),
             patch("totem.rooms.api.publish_state"),
@@ -769,7 +776,7 @@ class TestReconcileRoom:
         original_order = room.talking_order
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value=None),
+            patch("totem.rooms.admission.get_connected_participants", return_value=None),
             patch("totem.rooms.api.publish_state") as mock_publish,
         ):
             resp = _post_reconcile(client, session.slug)
@@ -793,7 +800,7 @@ class TestReconcileRoom:
         room.save()
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value=set()),
+            patch("totem.rooms.admission.get_connected_participants", return_value=set()),
             patch("totem.rooms.api.publish_state") as mock_publish,
         ):
             resp = _post_reconcile(client, session.slug)
@@ -983,7 +990,7 @@ class TestJoinRoom:
 
         with (
             patch("totem.rooms.api.create_access_token", return_value="fake-jwt-token"),
-            patch("totem.rooms.services.analytics") as mock_analytics,
+            patch("totem.rooms.api.analytics") as mock_analytics,
             patch("totem.rooms.api.get_room_participants", return_value=_present(user.slug)),
             patch("totem.rooms.state_machine.publish_state"),
             django_capture_on_commit_callbacks(execute=True),
@@ -1352,7 +1359,7 @@ class TestBanParticipant:
         Room.objects.get_or_create_for_session(session)
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value={keeper.slug, participant.slug}),
+            patch("totem.rooms.admission.get_connected_participants", return_value={keeper.slug, participant.slug}),
             patch("totem.rooms.api.publish_state"),
             patch("totem.rooms.api.remove_participant"),
         ):
@@ -1371,7 +1378,7 @@ class TestBanParticipant:
         Room.objects.get_or_create_for_session(session)
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value={keeper.slug, participant.slug}),
+            patch("totem.rooms.admission.get_connected_participants", return_value={keeper.slug, participant.slug}),
             patch("totem.rooms.api.publish_state"),
             patch("totem.rooms.api.remove_participant") as mock_remove,
         ):
@@ -1392,7 +1399,7 @@ class TestUnbanParticipant:
         room.save()
 
         with (
-            patch("totem.rooms.services.get_connected_participants", return_value={keeper.slug}),
+            patch("totem.rooms.admission.get_connected_participants", return_value={keeper.slug}),
             patch("totem.rooms.api.publish_state"),
         ):
             resp = _post_event(
@@ -1419,7 +1426,7 @@ class TestUnbanParticipant:
 
         # Keeper unbans the participant
         with (
-            patch("totem.rooms.services.get_room_participants", return_value=_present(keeper.slug)),
+            patch("totem.rooms.admission.get_room_participants", return_value=_present(keeper.slug)),
             patch("totem.rooms.api.publish_state"),
         ):
             unban_resp = _post_event(

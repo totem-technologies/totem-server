@@ -2,6 +2,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from django.contrib.admin.sites import AdminSite
@@ -43,6 +44,24 @@ class TestRoomAdmin:
 
         room.refresh_from_db()
         assert room.approval_required is True
+
+    @pytest.mark.django_db
+    def test_room_closure_broadcasts_admission_change(self, django_capture_on_commit_callbacks):
+        session = SessionFactory()
+        room = Room.objects.get_or_create_for_session(session)
+        room.status = RoomStatus.ENDED
+        room.end_reason = EndReason.KEEPER_ENDED
+        request = RequestFactory().post("/")
+        request.user = session.space.author
+
+        with (
+            patch("totem.rooms.admission.publish_admission_change") as publish,
+            django_capture_on_commit_callbacks(execute=True) as callbacks,
+        ):
+            RoomAdmin(Room, AdminSite()).save_model(request, room, None, True)
+
+        assert len(callbacks) == 1
+        publish.assert_called_once_with(session.slug)
 
     @pytest.mark.django_db(transaction=True)
     def test_admin_can_save_while_room_event_holds_session_lock(self) -> None:

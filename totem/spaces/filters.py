@@ -6,7 +6,6 @@ from django.urls import reverse
 from django.utils import timezone
 
 from totem.onboard.models import OnboardModel
-from totem.rooms.models import SessionAdmission
 from totem.spaces.schemas import (
     NextSessionSchema,
     SessionConflictSchema,
@@ -26,12 +25,6 @@ def author_circle_count_prefetch(author_path: str = "author") -> Prefetch:
     return Prefetch(f"{author_path}__sessions_joined", queryset=Session.objects.only("id"))
 
 
-def admission_prefetch(user: User | None) -> list[Prefetch]:
-    if user is None or not user.is_authenticated:
-        return []
-    return [Prefetch("admissions", queryset=SessionAdmission.objects.filter(user=user), to_attr="join_admissions")]
-
-
 def upcoming_sessions_queryset(user: User | None = None) -> SessionQuerySet:
     """A space's upcoming sessions as shown to this user, soonest first.
 
@@ -39,10 +32,7 @@ def upcoming_sessions_queryset(user: User | None = None) -> SessionQuerySet:
     find them.
     """
     return (
-        Session.objects.visible_to(user)
-        .not_ended()
-        .order_by("start")
-        .prefetch_related("attendees", "joined", "room", *admission_prefetch(user))
+        Session.objects.visible_to(user).not_ended().order_by("start").prefetch_related("attendees", "joined", "room")
     )
 
 
@@ -160,7 +150,6 @@ def spaces_summary_data(user: User) -> SpacesSummary:
             "space__categories",
             "attendees",
             "joined",
-            *admission_prefetch(user),
             "space__subscribed",
         )
         .order_by("start")
@@ -272,7 +261,6 @@ def prefetch_session_detail_relations(
         "attendees",
         "joined",
         "room",
-        *admission_prefetch(user),
         author_circle_count_prefetch("space__author"),
         "space__categories",
         "space__subscribed",

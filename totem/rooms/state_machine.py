@@ -20,7 +20,7 @@ from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
-from .admission import admitted_slugs, closure_reason, is_keeper, revoke
+from .admission import admitted_slugs, closure_reason, is_keeper, notify_changed, revoke
 from .livekit import publish_state
 from .models import Room, RoomEventLog
 from .schemas import (
@@ -141,6 +141,8 @@ def apply_event(
                 raise AssertionError(f"Unhandled event type: {type(event).__name__}")
 
         state = persist_room_state_change(room, state_before, event.type, actor)
+        if isinstance(event, (EndRoomEvent, BanParticipantEvent, UnbanParticipantEvent)) and state != state_before:
+            notify_changed(session)
 
     return state
 
@@ -178,14 +180,19 @@ def record_join(session: Session, user: User) -> bool:
         return not already_joined
 
 
-def prune_participant(room: Room, identity: str, *, actor: str, state_before: RoomState | None = None) -> None:
-    """Remove a revoked participant while the caller holds the Session lock."""
-    state_before = state_before or room.to_state()
+def _remove_from_talking_order(room: Room, identity: str, *, turn_state: TurnState | None = None) -> None:
     room.talking_order = [slug for slug in room.talking_order if slug != identity]
     if room.current_speaker == identity:
         room.current_speaker = None
-        if room.status == RoomStatus.ACTIVE:
-            room.turn_state = TurnState.IDLE
+        if turn_state is not None:
+            room.turn_state = turn_state
+
+
+def prune_participant(room: Room, identity: str, *, actor: str, state_before: RoomState | None = None) -> None:
+    """Remove a revoked participant while the caller holds the Session lock."""
+    state_before = state_before or room.to_state()
+    turn_state = TurnState.IDLE if room.status == RoomStatus.ACTIVE else None
+    _remove_from_talking_order(room, identity, turn_state=turn_state)
     if room.next_speaker == identity:
         room.next_speaker = None
     persist_room_state_change(room, state_before, "participant_revoked", actor, publish=True)
@@ -680,15 +687,9 @@ def _handle_ban(room: Room, actor: str, participant_slug: str, connected: set[st
         )
 
     room.banned_participants = [*room.banned_participants, participant_slug]
-    room.talking_order = [s for s in room.talking_order if s != participant_slug]
-
-    # A ban is an explicit removal, not a transient disconnect. Remove the
-    # banned speaker assignment so reconciliation recovers from a connected
-    # participant instead of retaining them as the source of a handoff.
-    if room.current_speaker == participant_slug:
-        room.current_speaker = None
-        room.turn_state = TurnState.SPEAKING
-
+    # A ban is an explicit removal, so reconciliation should recover from the
+    # remaining connected participants rather than retaining the banned turn.
+    _remove_from_talking_order(room, participant_slug, turn_state=TurnState.SPEAKING)
     _reconcile_talking_order(room, connected - {participant_slug})
 
 

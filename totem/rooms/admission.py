@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Iterator
 from datetime import datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
+from django.db import transaction
 from django.utils import timezone
 
 from .livekit import (
@@ -16,9 +18,20 @@ from .livekit import (
     MAX_PARTICIPANTS,
     WAITING_CONNECTION_LIMIT,
     apply_participant_permissions,
+    get_connected_participants,
+    get_room_participants,
+    participant_has_access,
+    publish_admission_change,
+    remove_participant,
 )
 from .models import AdmissionDecision, Room, SessionAdmission
-from .schemas import ErrorCode, RoomStatus, TransitionError
+from .schemas import (
+    AdmissionView,
+    ErrorCode,
+    RemoveReason,
+    RoomStatus,
+    TransitionError,
+)
 
 if TYPE_CHECKING:
     from django.contrib.auth.models import AnonymousUser
@@ -33,6 +46,35 @@ class EligibilityReason(StrEnum):
     NOT_ELIGIBLE = "not_eligible"
     BANNED = "banned"
     PERMANENTLY_DECLINED = "permanently_declined"
+
+
+def get_session(session_slug: str, *, lock: bool = False) -> Session:
+    from totem.spaces.models import Session
+
+    sessions = Session.objects.select_related("space__author", "room")
+    if lock:
+        sessions = sessions.select_for_update(of=("self",), no_key=True)
+    session = sessions.filter(slug=session_slug).first()
+    if session is None:
+        raise TransitionError(ErrorCode.NOT_FOUND, "Session not found")
+    if session.space.meeting_provider != session.space.MeetingProviderChoices.LIVEKIT:
+        raise TransitionError(ErrorCode.NOT_JOINABLE, "Session is not joinable at this time")
+    return session
+
+
+def notify_changed(session: Session) -> None:
+    transaction.on_commit(partial(publish_admission_change, session.slug))
+
+
+def connected_admitted(session: Session) -> set[str]:
+    if session.space.meeting_provider != session.space.MeetingProviderChoices.LIVEKIT:
+        return get_connected_participants(session.slug) or set()
+    authorized = admitted_slugs(session)
+    return {
+        slug
+        for slug, participant in get_room_participants(session.slug).items()
+        if slug in authorized and participant_has_access(participant)
+    }
 
 
 def closure_reason(session: Session) -> EligibilityReason | None:
@@ -92,6 +134,15 @@ def require_eligible(
         raise TransitionError(code, message, detail=reason.value)
 
 
+def require_room_keeper(session_slug: str, user: User) -> Room:
+    room = Room.objects.for_session(session_slug).first()
+    if room is None:
+        raise TransitionError(ErrorCode.NOT_FOUND, "Room not found")
+    if not is_keeper(room.session, user.slug):
+        raise TransitionError(ErrorCode.NOT_KEEPER, "Only the keeper can perform this action")
+    return room
+
+
 def require_keeper(session: Session, user: User, *, check_closed: bool = True) -> None:
     if not is_keeper(session, user.slug):
         raise TransitionError(ErrorCode.NOT_KEEPER, "Only the current Keeper may perform this action")
@@ -101,9 +152,7 @@ def require_keeper(session: Session, user: User, *, check_closed: bool = True) -
 def admission_for(session: Session, user: User | AnonymousUser) -> SessionAdmission | None:
     if not user.is_authenticated:
         return None
-    prefetched: list[SessionAdmission] | None = getattr(session, "join_admissions", None)
-    if prefetched is not None:
-        return next((entry for entry in prefetched if entry.user_id == user.pk), None)
+
     return session.admissions.filter(user=user).first()
 
 
@@ -184,6 +233,64 @@ def waiting_entries(session: Session, now: datetime) -> Iterator[tuple[SessionAd
             yield entry, deadline
 
 
+def view(session: Session, user: User, entry: SessionAdmission | None) -> AdmissionView:
+    decision = entry.decision if entry else AdmissionDecision.NONE
+    result = AdmissionView(state="not_waiting", request_id=entry.request_id if entry else None)
+    if reason := eligibility_reason(session, user, decision):
+        result.state = "closed" if reason in {EligibilityReason.CANCELLED, EligibilityReason.ENDED} else "blocked"
+        result.reason = reason.value
+    elif is_admitted(session, user, decision):
+        result.state = "admitted"
+    elif entry:
+        result.expires_at = waiting_deadline(session, entry, timezone.now())
+        if result.expires_at:
+            result.state = "waiting"
+            result.reason = "requires_reapproval" if decision == AdmissionDecision.REVOKED else None
+        else:
+            result.reason = entry.request_outcome or (
+                "expired" if entry.requested_at else "revoked" if decision == AdmissionDecision.REVOKED else None
+            )
+    return result
+
+
+def remove_revoked(
+    session_slug: str,
+    keeper: User,
+    identity: str,
+    reason: RemoveReason,
+    request_id: UUID | None = None,
+) -> None:
+    with transaction.atomic():
+        session = get_session(session_slug, lock=True)
+        require_keeper(session, keeper, check_closed=False)
+        if request_id is not None:
+            current_request(session, request_id)
+        if reason == RemoveReason.BAN and identity not in session.room.banned_participants:
+            raise TransitionError(ErrorCode.STALE_VERSION, "The ban has changed")
+        if is_keeper(session, identity) or identity in admitted_slugs(session):
+            raise TransitionError(ErrorCode.STALE_REQUEST, "The admission decision has changed")
+        remove_participant(session_slug, identity, reason=reason)
+
+
+def selected_requests(session: Session, ids: set[UUID]) -> list[SessionAdmission]:
+    entries = list(session.admissions.filter(request_id__in=ids).select_related("user").order_by("requested_at", "pk"))
+    if len(entries) != len(ids):
+        raise TransitionError(ErrorCode.STALE_REQUEST, "A selected request is no longer current")
+    return entries
+
+
+def enforce_decisions(session_slug: str, keeper: User, ids: set[UUID], decision: str) -> None:
+    if not ids:
+        return
+    with transaction.atomic():
+        session = get_session(session_slug, lock=True)
+        require_keeper(session, keeper)
+        entries = selected_requests(session, ids)
+        if any(entry.decision != decision for entry in entries):
+            raise TransitionError(ErrorCode.STALE_REQUEST, "The admission decision has changed")
+        enforce_permissions(session, entries)
+
+
 def current_request(session: Session, request_id: UUID, user: User | None = None) -> SessionAdmission:
     entries = session.admissions.filter(request_id=request_id)
     if user is not None:
@@ -223,11 +330,15 @@ def enforce_permissions(session: Session, entries: Iterable[SessionAdmission]) -
     return apply_participant_permissions(session.slug, permissions)
 
 
-def revoke(room: Room, user: User) -> None:
-    entry, _ = room.session.admissions.get_or_create(user=user)
+def revoke(room: Room, user: User) -> bool:
+    entry, created = room.session.admissions.get_or_create(user=user)
+    previous = (entry.decision, entry.request_id, entry.requested_at, entry.request_outcome)
     if entry.decision != AdmissionDecision.BLOCKED:
         entry.decision = AdmissionDecision.REVOKED
     entry.request_id = entry.request_id or uuid4()
     entry.requested_at = None
     entry.request_outcome = ""
-    entry.save(update_fields=["decision", "request_id", "requested_at", "request_outcome", "date_modified"])
+    changed = created or previous != (entry.decision, entry.request_id, entry.requested_at, entry.request_outcome)
+    if changed:
+        entry.save(update_fields=["decision", "request_id", "requested_at", "request_outcome", "date_modified"])
+    return changed

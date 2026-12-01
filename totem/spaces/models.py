@@ -33,8 +33,6 @@ from totem.notifications.notifications import (
     session_advertisement_notification,
     session_starting_notification,
 )
-from totem.rooms.admission import admission_for, eligibility_reason, is_keeper, waiting_deadline
-from totem.rooms.models import AdmissionDecision
 from totem.rooms.schemas import MAX_PROMPT_LENGTH
 from totem.spaces import jsonld
 from totem.utils.fields import MaxLengthTextField
@@ -473,35 +471,20 @@ class Session(AdminURLMixin, MarkdownMixin, SluggedModel):
         truth for join timing. A None close means the room stays open for
         rejoining until the session ends, including the overrun backstop."""
         is_joined = user in self.joined.all()
-        returning = False
-        deadline = None
-        if self.space.meeting_provider == Space.MeetingProviderChoices.LIVEKIT:
-            entry = admission_for(self, user)
-            returning = (entry is not None and entry.decision == AdmissionDecision.ADMITTED) or (
-                is_joined
-                and user.is_authenticated
-                and is_keeper(self, user.slug)
-                and self._livekit_room_opened_in_time()
-            )
-            deadline = waiting_deadline(self, entry, timezone.now())
-        wide = user.is_staff or is_joined or returning
+        wide = user.is_staff or is_joined
         opens = self.start - datetime.timedelta(minutes=60 if wide else 15)
-        if returning:
+        if is_joined and self._livekit_room_opened_in_time():
             return opens, None
         grace_after = datetime.timedelta(minutes=self.duration_minutes) if wide else _default_grace_period
-        closes = self.start + grace_after
-        return opens, max(closes, deadline) if deadline is not None else closes
+        return opens, self.start + grace_after
 
     def can_join(self, user: "User | AnonymousUser"):
-        if self.space.meeting_provider == Space.MeetingProviderChoices.LIVEKIT:
-            entry = admission_for(self, user)
-            decision = entry.decision if entry else AdmissionDecision.NONE
-            if eligibility_reason(self, user, decision) is not None:
-                return False
-        elif self.cancelled or self.ended() or user not in self.attendees.all():
+        if self.cancelled or user not in self.attendees.all():
             return False
         opens, closes = self.join_window(user)
         now = timezone.now()
+        if self.ended():
+            return False
         if closes is None:
             return opens < now
         return opens < now < closes

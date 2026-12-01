@@ -8,7 +8,7 @@ from django.test import TestCase
 from django.utils import timezone
 from PIL import Image, ImageOps
 
-from totem.rooms.models import AdmissionDecision, Room, SessionAdmission
+from totem.rooms.models import Room
 from totem.users.models import User
 from totem.users.tests.factories import UserFactory
 from totem.utils.testing import email_text
@@ -445,25 +445,12 @@ class TestSessionModel:
         assert opens == session.start - timezone.timedelta(minutes=60)
         assert closes == session.start + timezone.timedelta(minutes=60)
 
-        # LiveKit's open-ended rejoin window requires durable admission.
+        # LiveKit rooms stay open for rejoiners until explicitly ended.
         session.space.meeting_provider = Space.MeetingProviderChoices.LIVEKIT
         session.space.save()
         Room.objects.get_or_create_for_session(session)
-        assert session.join_window(user)[1] == session.end()
-        SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
         opens, closes = session.join_window(user)
         assert closes is None
-
-    def test_livekit_blocked_admission_cannot_join(self, db):
-        user = UserFactory()
-        session = SessionFactory(
-            space__meeting_provider=Space.MeetingProviderChoices.LIVEKIT,
-            start=timezone.now() + timezone.timedelta(minutes=5),
-        )
-        session.attendees.add(user)
-        SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.BLOCKED)
-
-        assert session.can_join(user) is False
 
     def test_can_join_matches_join_window(self, db):
         user = UserFactory()
@@ -508,7 +495,6 @@ class TestSessionModel:
         session.attendees.add(user)
         session.space.meeting_provider = Space.MeetingProviderChoices.LIVEKIT
         session.space.save()
-        SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
 
         assert not session.ended()
         assert session.can_join(user)
@@ -525,7 +511,7 @@ class TestSessionModel:
             duration_minutes=60,
         )
         session.attendees.add(user)
-        SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
+        session.joined.add(user)
         room = Room.objects.get_or_create_for_session(session)
         room.date_created = session.start
         room.save(update_fields=["date_created"])

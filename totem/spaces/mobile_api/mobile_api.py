@@ -9,7 +9,6 @@ from ninja.pagination import paginate
 
 from totem.rooms.state_machine import syncing_session_prompts
 from totem.spaces.filters import (
-    admission_prefetch,
     author_circle_count_prefetch,
     get_upcoming_spaces_list,
     spaces_summary_data,
@@ -54,7 +53,6 @@ def _prefetch_session_detail_relations(sessions: list[Session], user: User) -> N
         "attendees",
         "joined",
         "room",
-        *admission_prefetch(user),
         author_circle_count_prefetch("space__author"),
         "space__categories",
         "space__subscribed",
@@ -221,9 +219,7 @@ def post_session_feedback(request: HttpRequest, event_slug: str, payload: Sessio
 def get_sessions_history(request: HttpRequest):
     user: User = request.user  # type: ignore
 
-    session_history = Session.objects.history_for(user).prefetch_related(
-        "attendees", "joined", "room", *admission_prefetch(user)
-    )[0:10]
+    session_history = Session.objects.history_for(user).prefetch_related("attendees", "joined", "room")[0:10]
     return [session_detail_schema(session, user) for session in session_history]
 
 

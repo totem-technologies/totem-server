@@ -52,6 +52,18 @@ async def _publish_state(room_name: str, state: RoomState) -> None:
         )
 
 
+async def _publish_admission_change(room_name: str) -> None:
+    async with _get_api() as lkapi:
+        await lkapi.room.send_data(
+            api.SendDataRequest(
+                room=room_name,
+                topic="totem.admission.v2",
+                data=b'{"type":"admission_changed"}',
+                kind=api.DataPacket.Kind.RELIABLE,
+            )
+        )
+
+
 @async_to_sync
 async def get_connected_participants(room_name: str) -> set[str] | None:
     """
@@ -64,6 +76,15 @@ async def get_connected_participants(room_name: str) -> set[str] | None:
     except (api.TwirpError, LiveKitPermissionError):
         logger.debug("Could not fetch participants for room %s", room_name, exc_info=True)
         return None
+
+
+@async_to_sync
+async def publish_admission_change(room_name: str) -> None:
+    """Broadcast an admission invalidation to every participant in the room."""
+    try:
+        await _publish_admission_change(room_name)
+    except Exception:
+        logger.exception("Failed to publish admission change for session %s", room_name)
 
 
 @async_to_sync
@@ -249,7 +270,7 @@ async def _mute_track_for_participant(room_name: str, identity: str, track_sourc
     Matching on source, not type, so screen-share tracks (also AUDIO/VIDEO
     typed) are left alone.
     """
-    async with _get_api() as lkapi:
+    async with _bounded_api() as lkapi:
         participant = await lkapi.room.get_participant(api.RoomParticipantIdentity(room=room_name, identity=identity))
         if not participant:
             return
@@ -278,7 +299,7 @@ async def _mute_track_for_all_participants(
 ) -> None:
     """Mute tracks of a given source for all participants in a room. Uses asyncio.gather for concurrency."""
     label = api.TrackSource.Name(track_source).lower()
-    async with _get_api() as lkapi:
+    async with _bounded_api() as lkapi:
         resp = await _raw_list_participants(room_name, lkapi)
         tasks = []
         for participant in resp.participants:

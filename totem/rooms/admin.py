@@ -6,6 +6,7 @@ from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 from django.utils.safestring import mark_safe
 
+from totem.rooms.admission import notify_changed
 from totem.rooms.models import Room, RoomEventLog
 from totem.rooms.schemas import RoomStatus
 from totem.spaces.models import Session
@@ -116,8 +117,13 @@ class RoomAdmin(StaleDataCheckAdminMixin, admin.ModelAdmin):
         with transaction.atomic():
             # The Session lock serializes this save with room events and prompt edits.
             session = Session.objects.select_for_update().get(pk=obj.session_id)
+            original_status = Room.objects.values_list("status", flat=True).get(pk=obj.pk) if change else None
             obj.approval_required = Room.objects.values_list("approval_required", flat=True).get(pk=obj.pk)
             super().save_model(request, obj, form, change)
+            if original_status != obj.status and (
+                original_status == RoomStatus.ENDED or obj.status == RoomStatus.ENDED
+            ):
+                notify_changed(session)
             # Sync session.ended_at when room status changes
             if obj.status == RoomStatus.ENDED and session.ended_at is None:
                 session.ended_at = timezone.now()
