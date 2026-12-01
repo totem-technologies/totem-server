@@ -1,8 +1,6 @@
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import aiohttp
 import jwt
 import pytest
 from django.test import override_settings
@@ -13,17 +11,16 @@ from totem.rooms.livekit import (
     LiveKitConfigurationError,
     create_access_token,
     disable_camera_participant,
+    get_connected_participants,
     get_room_participants,
     mute_all_participants,
     mute_participant,
     remove_participant,
 )
-from totem.rooms.schemas import RemoveReason
 from totem.users.models import User
 from totem.users.tests.factories import UserFactory
 
 LK_SETTINGS = {
-    "LIVEKIT_URL": "ws://localhost:7880",
     "LIVEKIT_API_KEY": "test-key-test-key-test-key-test-key-test-key",
     "LIVEKIT_API_SECRET": "test-secret-test-secret-test-secret-test-secret-test-secret",
 }
@@ -67,6 +64,7 @@ def _make_mock_lkapi() -> MagicMock:
     mock.room.mute_published_track = AsyncMock()
     mock.room.list_participants = AsyncMock()
     mock.room.remove_participant = AsyncMock()
+    mock.room.update_participant = AsyncMock()
     mock.room.send_data = AsyncMock()
     # Support async context manager: async with _get_api() as lkapi
     mock.__aenter__ = AsyncMock(return_value=mock)
@@ -105,12 +103,65 @@ class TestCreateAccessToken:
 
 
 # ---------------------------------------------------------------------------
+# Permission and participant snapshot helpers
+# ---------------------------------------------------------------------------
+
+
+@override_settings(**LK_SETTINGS)
+def test_access_token_has_admission_profile_and_short_ttl():
+    user = User(slug="user-1", name="User")
+    token = create_access_token(user, "room-1", admitted=False)
+    claims = jwt.decode(token, LK_SETTINGS["LIVEKIT_API_SECRET"], algorithms=["HS256"])
+    assert claims["exp"] - claims["nbf"] == 60
+    assert claims["video"]["canPublish"] is False
+    assert claims["video"]["canSubscribe"] is False
+    assert claims["video"]["canPublishData"] is False
+
+
+def test_participant_has_access_requires_active_and_effective_permissions():
+    info = api.ParticipantInfo(
+        identity="user-1",
+        state=api.ParticipantInfo.State.ACTIVE,
+        permission=livekit.desired_permissions(True),
+    )
+    assert livekit.participant_has_access(info)
+    info.permission.can_publish_data = False
+    assert not livekit.participant_has_access(info)
+
+
+def test_update_permissions_uses_precomputed_profile_without_reading_participant():
+    mock_lkapi = _make_mock_lkapi()
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        assert livekit.update_participant_permissions("room-1", "user-1", admitted=False)
+    mock_lkapi.room.get_participant.assert_not_awaited()
+    assert mock_lkapi.room.update_participant.await_args.args[0].permission == livekit.desired_permissions(False)
+
+
+def test_room_participants_returns_snapshot_and_only_missing_room_is_empty():
+    info = api.ParticipantInfo(identity="user-1", state=api.ParticipantInfo.State.ACTIVE)
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.return_value = SimpleNamespace(participants=[info])
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        assert get_room_participants("room-1") == {"user-1": info}
+
+
+def test_room_participants_does_not_turn_outages_into_empty_snapshots():
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.side_effect = api.TwirpError(code="unavailable", msg="offline", status=503)
+    with (
+        patch("totem.rooms.livekit._get_api", return_value=mock_lkapi),
+        pytest.raises(livekit.LiveKitPermissionError, match="offline"),
+    ):
+        get_room_participants("room-1")
+
+
+# ---------------------------------------------------------------------------
 # get_connected_participants
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.enable_socket
-class TestGetRoomParticipants:
+class TestGetConnectedParticipants:
     @override_settings(**LK_SETTINGS)
     def test_excludes_disconnected_participants(self):
         connected = _make_participant("user-1")
@@ -126,12 +177,12 @@ class TestGetRoomParticipants:
         mock_lkapi.room.list_participants.return_value = mock_resp
 
         with patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi):
-            participants = get_room_participants("room-1")
+            identities = get_connected_participants("room-1")
 
-        assert participants == {"user-1": connected}
+        assert identities == {"user-1"}
 
     @override_settings(**LK_SETTINGS)
-    def test_returns_empty_snapshot_when_all_disconnected(self):
+    def test_returns_empty_set_when_all_disconnected(self):
         disconnected_1 = _make_participant("user-1")
         disconnected_1.state = api.ParticipantInfo.State.DISCONNECTED
 
@@ -145,22 +196,19 @@ class TestGetRoomParticipants:
         mock_lkapi.room.list_participants.return_value = mock_resp
 
         with patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi):
-            participants = get_room_participants("room-1")
+            identities = get_connected_participants("room-1")
 
-        assert participants == {}
+        assert identities == set()
 
     @override_settings(**LK_SETTINGS)
-    def test_presence_errors_are_not_empty_snapshots(self):
-        mock_lkapi = _make_mock_lkapi()
-        mock_lkapi.room.list_participants.side_effect = api.TwirpError(
-            code="unavailable", status=503, msg="livekit unavailable"
-        )
-        with (
-            patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi),
-            pytest.raises(livekit.LiveKitPermissionError) as exc,
+    def test_returns_none_when_livekit_unreachable(self):
+        with patch(
+            "totem.rooms.livekit._get_connected_participants",
+            side_effect=api.TwirpError(code="500", status=1, msg="livekit unavailable"),
         ):
-            get_room_participants("room-1")
-        assert exc.value.code == "unavailable"
+            identities = get_connected_participants("room-1")
+
+        assert identities is None
 
 
 # ---------------------------------------------------------------------------
@@ -344,147 +392,21 @@ class TestDisableCameraParticipant:
 
 @pytest.mark.enable_socket
 class TestRemoveParticipant:
-    @pytest.mark.parametrize("reason", list(RemoveReason))
     @override_settings(**LK_SETTINGS)
-    def test_removes_participant(self, reason):
+    def test_removes_participant(self):
         mock_lkapi = _make_mock_lkapi()
-        calls = []
-        mock_lkapi.room.send_data.side_effect = lambda request: calls.append("notify")
-        mock_lkapi.room.remove_participant.side_effect = lambda request: calls.append("remove")
 
         with patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi):
-            remove_participant("room-1", "user-1", reason)
+            assert remove_participant("room-1", "user-1") is None
 
-        request = mock_lkapi.room.send_data.await_args.args[0]
-        assert request.room == "room-1"
-        assert request.topic == "lk-participant-removed-topic"
-        assert request.kind == api.DataPacket.Kind.RELIABLE
-        assert list(request.destination_identities) == ["user-1"]
-        assert json.loads(request.data) == {
-            "action": "remove_participant",
-            "identity": "user-1",
-            "reason": reason.value,
-        }
-        assert calls == ["notify", "remove"]
-        removal = mock_lkapi.room.remove_participant.await_args.args[0]
-        assert (removal.room, removal.identity) == ("room-1", "user-1")
-        assert removal.revoke_token_ts > 0
+        mock_lkapi.room.remove_participant.assert_called_once()
+        assert mock_lkapi.room.remove_participant.call_args.args[0].revoke_token_ts > 0
 
-    @pytest.mark.parametrize("error", [RuntimeError("send failed"), TimeoutError()])
     @override_settings(**LK_SETTINGS)
-    def test_notification_failure_does_not_prevent_removal(self, error):
+    def test_raises_on_failure(self):
         mock_lkapi = _make_mock_lkapi()
-        mock_lkapi.room.send_data.side_effect = error
-
-        with patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi):
-            remove_participant("room-1", "user-1")
-
-        mock_lkapi.room.remove_participant.assert_awaited_once()
-
-    @pytest.mark.parametrize("message", ["participant not found", "room not found"])
-    @override_settings(**LK_SETTINGS)
-    def test_already_absent_after_notification_is_success(self, message):
-        mock_lkapi = _make_mock_lkapi()
-        mock_lkapi.room.remove_participant.side_effect = api.TwirpError(code="not_found", msg=message, status=404)
-
-        with patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi):
-            remove_participant("room-1", "user-1")
-
-        mock_lkapi.room.send_data.assert_awaited_once()
-        mock_lkapi.room.remove_participant.assert_awaited_once()
-
-    @pytest.mark.parametrize("error", [Exception("API error"), aiohttp.ClientConnectionError("API error")])
-    @override_settings(**LK_SETTINGS)
-    def test_raises_on_failure(self, error):
-        mock_lkapi = _make_mock_lkapi()
-        mock_lkapi.room.remove_participant.side_effect = error
+        mock_lkapi.room.remove_participant.side_effect = Exception("API error")
 
         with patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi):
             with pytest.raises(Exception, match="API error"):
                 remove_participant("room-1", "user-1")
-
-
-KEY = "test-key-test-key-test-key-test-key-test-key"
-SECRET = "test-secret-test-secret-test-secret-test-secret-test-secret"
-
-
-def participant(sid="PA_1", *, admitted=True, state=api.ParticipantInfo.ACTIVE):
-    return api.ParticipantInfo(
-        sid=sid,
-        identity="user",
-        state=state,
-        permission=api.ParticipantPermission(can_publish=admitted, can_subscribe=admitted, can_publish_data=admitted),
-    )
-
-
-def mock_api(*snapshots):
-    client = MagicMock()
-    client.__aenter__ = AsyncMock(return_value=client)
-    client.__aexit__ = AsyncMock(return_value=None)
-    client.room.get_participant = AsyncMock(side_effect=list(snapshots))
-    client.room.update_participant = AsyncMock()
-    client.room.remove_participant = AsyncMock()
-    return client
-
-
-@pytest.mark.parametrize("admitted", [True, False])
-@override_settings(LIVEKIT_API_KEY=KEY, LIVEKIT_API_SECRET=SECRET)
-def test_token_permission_profiles(admitted):
-    user = User(slug="user", name="Name")
-    claims = jwt.decode(livekit.create_access_token(user, "room", admitted=admitted), SECRET, algorithms=["HS256"])
-    assert claims["sub"] == "user"
-    assert claims["exp"] - claims["nbf"] == 60
-    assert claims["video"]["roomJoin"] is True
-    assert claims["video"]["canPublish"] is admitted
-    assert claims["video"]["canSubscribe"] is admitted
-    assert claims["video"]["canPublishData"] is admitted
-    assert claims["video"]["roomAdmin"] is False
-    assert claims["video"]["hidden"] is False
-    assert claims["roomConfig"]["maxParticipants"] == 15
-
-
-def test_desired_permissions_and_access_policy():
-    admitted = participant()
-    waiting = participant(admitted=False)
-    disconnected = participant(state=api.ParticipantInfo.DISCONNECTED)
-    assert livekit.participant_has_access(admitted)
-    assert not livekit.participant_has_access(waiting)
-    assert not livekit.participant_has_access(disconnected)
-    assert livekit.desired_permissions(False).can_publish is False
-
-
-def test_update_permissions_does_not_read_or_verify():
-    client = mock_api()
-    with patch.object(livekit, "_get_api", return_value=client):
-        assert livekit.update_participant_permissions("room", "user", admitted=False)
-    client.room.get_participant.assert_not_awaited()
-    assert client.room.update_participant.await_args.args[0].permission == livekit.desired_permissions(False)
-
-
-def test_missing_participant_update_returns_false():
-    client = mock_api()
-    client.room.update_participant.side_effect = api.TwirpError(code="not_found", msg="not found", status=404)
-    with patch.object(livekit, "_get_api", return_value=client):
-        assert livekit.update_participant_permissions("room", "user", admitted=False) is False
-
-
-def test_room_participants_maps_missing_room_to_empty_and_preserves_info():
-    client = mock_api()
-    active = participant()
-    client.room.list_participants = AsyncMock(return_value=SimpleNamespace(participants=[active]))
-    with patch.object(livekit, "_get_api", return_value=client):
-        assert livekit.get_room_participants("room") == {"user": active}
-
-
-def test_remove_uses_revocation_and_reports_missing():
-    client = mock_api()
-    client.room.send_data = AsyncMock()
-    client.room.remove_participant.side_effect = api.TwirpError(code="not_found", msg="not found", status=404)
-    with patch.object(livekit, "_get_api", return_value=client):
-        assert livekit.remove_participant("room", "user") is False
-    assert client.room.remove_participant.await_args.args[0].revoke_token_ts > 0
-
-
-def test_token_requires_explicit_admission():
-    with pytest.raises(TypeError):
-        livekit.create_access_token(User(slug="user", name=""), "room")

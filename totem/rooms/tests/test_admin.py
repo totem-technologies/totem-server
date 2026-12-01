@@ -56,7 +56,7 @@ class TestRoomAdmin:
                 execute: Callable[..., Any], sql: str, params: Any, many: bool, context: dict[str, Any]
             ) -> Any:
                 result = execute(sql, params, many, context)
-                if '"spaces_session"' in sql and ("FOR UPDATE" in sql or "FOR NO KEY UPDATE" in sql):
+                if '"spaces_session"' in sql and "FOR UPDATE" in sql:
                     # The event holds Session; let the admin reach its own Session lock.
                     session_locked.set()
                     assert admin_lock_requested.wait(10), "Admin did not request the Session lock"
@@ -64,7 +64,7 @@ class TestRoomAdmin:
 
             try:
                 with connection.execute_wrapper(coordinate_event):
-                    apply_event(session.slug, room.keeper, EmptyRoomEvent(), None, {})
+                    apply_event(session.slug, room.keeper, EmptyRoomEvent(), None, set())
             finally:
                 connections.close_all()
 
@@ -72,7 +72,7 @@ class TestRoomAdmin:
             def coordinate_admin(
                 execute: Callable[..., Any], sql: str, params: Any, many: bool, context: dict[str, Any]
             ) -> Any:
-                if '"spaces_session"' in sql and ("FOR UPDATE" in sql or "FOR NO KEY UPDATE" in sql):
+                if '"spaces_session"' in sql and "FOR UPDATE" in sql:
                     admin_lock_requested.set()
                 return execute(sql, params, many, context)
 

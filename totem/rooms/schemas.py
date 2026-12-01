@@ -7,13 +7,19 @@ from the rest of the app. Everything else imports from here.
 
 from __future__ import annotations
 
+from datetime import datetime
 from enum import Enum
 from typing import Annotated, Literal, Optional, Union
+from uuid import UUID
 
 from ninja import Field, Schema, Status
 from pydantic import ConfigDict
 
 MAX_PROMPT_LENGTH = 2000
+
+# ---------------------------------------------------------------------------
+# Enums
+# ---------------------------------------------------------------------------
 
 
 class RoomStatus(str, Enum):
@@ -245,6 +251,21 @@ class EventRequest(Schema):
     last_seen_version: int
 
 
+class AdmissionView(Schema):
+    state: Literal["not_waiting", "waiting", "admitted", "blocked", "closed"]
+    reason: str | None = None
+    request_id: UUID | None = None
+    expires_at: datetime | None = None
+
+
+class JoinResponse(Schema):
+    """Token for connecting to a LiveKit room."""
+
+    token: str
+    is_already_present: bool
+    admission: AdmissionView
+
+
 class RoomErrorResponse(Schema):
     """
     Structured error. Clients switch on `code`, display `message`.
@@ -255,7 +276,7 @@ class RoomErrorResponse(Schema):
     message: str
     detail: Optional[str] = None
 
-    def as_http_response(self) -> Status[RoomErrorResponse]:
+    def as_http_response(self) -> tuple[int, RoomErrorResponse]:
         """Map error codes to HTTP statuses. Defaults to 400."""
         match self.code:
             case (
@@ -300,3 +321,57 @@ class TransitionError(Exception):
         self.message = message
         self.detail = detail
         super().__init__(message)
+
+
+class AdmissionUser(Schema):
+    slug: str
+    name: str
+    profile_avatar_type: str
+    profile_avatar_seed: UUID
+    profile_image: str | None = None
+
+
+class AdmissionEntry(Schema):
+    user: AdmissionUser
+    request_id: UUID
+    reason: Literal["requires_reapproval"] | None = None
+    requested_at: datetime | None = None
+    expires_at: datetime | None = None
+
+
+class AdmissionSnapshot(Schema):
+    approval_required: bool
+    waiting: list[AdmissionEntry]
+    permanently_declined: list[AdmissionEntry]
+    admitted: list[str]
+    capacity: int
+
+
+class AdmissionDecisionInput(Schema):
+    decision: Literal["approve", "decline", "permanently_decline"]
+
+
+class AdmissionSettings(Schema):
+    approval_required: bool
+
+
+class AdmissionSelection(Schema):
+    request_ids: list[UUID]
+
+
+class AdmissionRequestInput(Schema):
+    request_id: UUID
+
+
+class AdmissionSyncInput(Schema):
+    identity: str | None = None
+
+
+class AdmissionSyncResult(Schema):
+    enforcement: Literal["applied", "not_connected"]
+
+
+class AdmissionErrorResponse(Schema):
+    code: str
+    message: str
+    retryable: bool = False

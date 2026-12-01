@@ -1,68 +1,77 @@
 import logging
 from datetime import timedelta
 
-from django.db import transaction
 from django.utils import timezone
-from livekit import api
 
-from totem.rooms.livekit import get_room_participants, publish_state
+from totem.rooms.livekit import get_connected_participants, publish_state
 from totem.rooms.models import Room
-from totem.rooms.room_participants import participant_projection
-from totem.rooms.schemas import EndReason, RoomState, RoomStatus
-from totem.rooms.state_machine import end_room, persist_room_state_change
+from totem.rooms.schemas import EndReason, EndRoomEvent, RoomStatus
+from totem.rooms.state_machine import apply_event
 from totem.spaces.models import Session
+from totem.users.models import User
 
 
-def _end_session(session: Session, participants: dict[str, api.ParticipantInfo]) -> bool:
-    state: RoomState | None = None
-    with transaction.atomic():
-        session = (
-            Session.objects.select_related("space__author")
-            .select_for_update(of=("self",), no_key=True)
-            .get(pk=session.pk)
-        )
-        room = Room.objects.filter(session=session).first()
-        keeper = room.keeper if room else session.space.author.slug
-        if session.cancelled or session.ended_at is not None or keeper in participants:
-            return False
-        if room is not None and room.status != RoomStatus.ENDED:
-            room.session = session
-            present = participant_projection(room, participants).connected
-            reason = EndReason.KEEPER_ABSENT if present else EndReason.ROOM_EMPTY
-            before = room.to_state()
-            end_room(room, reason)
-            state = persist_room_state_change(room, before, "end_room", keeper)
-        else:
-            session.ended_at = timezone.now()
-            session.save(update_fields=["ended_at"])
+def _end_session(session: Session, connected_participants: set[str]):
+    keeper = session.space.author
+    session.ended_at = timezone.now()
+    session.save(update_fields=["ended_at"])
 
-    if state is not None:
+    room = Room.objects.for_session(session.slug).first()
+    if room and room.status != RoomStatus.ENDED:
         try:
-            publish_state(session.slug, state)
+            if connected_participants:
+                reason = EndReason.KEEPER_ABSENT
+            else:
+                reason = EndReason.ROOM_EMPTY
+
+            state = apply_event(
+                session_slug=session.slug,
+                actor=keeper.slug,
+                event=EndRoomEvent(reason=reason),
+                last_seen_version=room.state_version,
+                connected=set(),
+            )
         except Exception:
-            logging.exception("Failed to publish room state for session %s", session.slug)
-    logging.warning("Ended session %s", session.slug)
-    return True
+            logging.exception("Failed to end room for session %s", session.slug)
+        else:
+            try:
+                publish_state(session.slug, state)
+            except Exception:
+                logging.exception("Failed to publish room state for session %s", session.slug)
+
+    logging.warning(f"Ended session {session.slug}")
 
 
 def end_sessions_without_keeper() -> int:
-    """End recent sessions without a Keeper, but never interpret an outage as absence."""
-    now = timezone.now()
-    sessions = Session.objects.filter(
-        start__lte=now - timedelta(minutes=5),
-        start__gte=now - timedelta(hours=1),
+    """End sessions where the keeper has not joined within 5 minutes of the session start.
+
+    Uses LiveKit presence when available, but skips sessions if participant
+    lookup fails so a LiveKit outage cannot terminate active rooms.
+    """
+    grace_period = timedelta(minutes=5)
+    sessions_to_check = Session.objects.filter(
+        start__lte=timezone.now() - grace_period,
+        start__gte=timezone.now() - timedelta(hours=1),  # recent sessions
         ended_at__isnull=True,
         cancelled=False,
     )
-    ended = 0
-    for session in sessions:
-        try:
-            participants = get_room_participants(session.slug)
-        except Exception:
-            logging.exception("Skipped session %s because LiveKit presence failed", session.slug)
+    ended_count = 0
+    for session in sessions_to_check:
+        keeper: User = session.space.author
+
+        connected_participants = get_connected_participants(session.slug)
+        if connected_participants is None:
+            logging.warning("Skipped session %s because LiveKit participants could not be fetched", session.slug)
             continue
-        ended += int(_end_session(session, participants))
-    return ended
+
+        keeper_in_livekit = keeper.slug in connected_participants
+        if keeper_in_livekit:
+            continue
+
+        _end_session(session, connected_participants)
+        ended_count += 1
+
+    return ended_count
 
 
 tasks = [end_sessions_without_keeper]

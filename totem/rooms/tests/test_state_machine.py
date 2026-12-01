@@ -1,16 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event
-from unittest.mock import Mock, patch
 
 import pytest
 from django.db import connections, transaction
 from django.utils import timezone
-from livekit import api
 
-from totem.rooms.livekit import desired_permissions
-from totem.rooms.models import AdmissionDecision, Room, RoomEventLog, SessionAdmission
-from totem.rooms.room_participants import ParticipantProjection, participant_projection
+from totem.rooms.models import Room, RoomEventLog
 from totem.rooms.schemas import (
     AcceptStickEvent,
     BanParticipantEvent,
@@ -30,43 +26,15 @@ from totem.rooms.schemas import (
 )
 from totem.rooms.state_machine import (
     _next_in_order,
+    _reconcile_talking_order,
     _require_keeper_in_room,
-    apply_event_with_presence,
-    prune_participant,
+    apply_event,
     record_join,
 )
-from totem.rooms.state_machine import (
-    _reconcile_talking_order as reconcile_projection,
-)
-from totem.rooms.state_machine import (
-    apply_event as apply_projected_event,
-)
-from totem.spaces.models import SessionPrompt, SessionRound, SessionRoundState, Space
+from totem.spaces.models import SessionPrompt, SessionRound, SessionRoundState
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.models import User
 from totem.users.tests.factories import UserFactory
-
-
-def _presence(*identities: str) -> dict[str, api.ParticipantInfo]:
-    return {
-        identity: api.ParticipantInfo(
-            identity=identity, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
-        )
-        for identity in identities
-    }
-
-
-def apply_event(session_slug, actor, event, last_seen_version, connected):
-    return apply_projected_event(
-        session_slug, actor, event, last_seen_version, _presence(*connected) if connected is not None else None
-    )
-
-
-def _reconcile_talking_order(room: Room, connected: set[str]) -> None:
-    retained = set(room.talking_order) | connected
-    retained -= set(room.banned_participants)
-    reconcile_projection(room, ParticipantProjection(retained=retained, connected=connected & retained))
-
 
 # ---------------------------------------------------------------------------
 # Pure helper: _next_in_order
@@ -282,15 +250,9 @@ def _setup_room(keeper: User, attendees: list[User]):
     All attendees should include the keeper.
     Sets talking_order to match the attendees list order so tests are deterministic.
     """
-    session = SessionFactory(space__author=keeper, space__meeting_provider=Space.MeetingProviderChoices.LIVEKIT)
-    session.attendees.add(*attendees)
-    SessionAdmission.objects.bulk_create(
-        [
-            SessionAdmission(session=session, user=user, decision=AdmissionDecision.ADMITTED)
-            for user in attendees
-            if user != keeper
-        ]
-    )
+    session = SessionFactory(space__author=keeper)
+    for u in attendees:
+        session.attendees.add(u)
     room = Room.objects.get_or_create_for_session(session)
     room.talking_order = [u.slug for u in attendees]
     room.save(update_fields=["talking_order"])
@@ -315,7 +277,7 @@ class TestRecordJoin:
             previous = SessionFactory(start=timezone.now() - timedelta(days=1))
             previous.joined.add(experienced1, experienced2)
 
-        record_join(room, novice)
+        record_join(room.session, novice)
 
         room.refresh_from_db()
         assert room.talking_order == [keeper.slug, experienced1.slug, experienced2.slug, novice.slug]
@@ -327,9 +289,7 @@ class TestRecordJoin:
         room, slug = _setup_room(keeper, [keeper, user1])
 
         apply_event(slug, keeper.slug, StartRoomEvent(), 0, {keeper.slug, user1.slug})
-        room.session.attendees.add(late)
-        room.refresh_from_db()
-        record_join(room, late)
+        record_join(room.session, late)
 
         room.refresh_from_db()
         assert room.talking_order == [keeper.slug, user1.slug, late.slug]
@@ -344,7 +304,7 @@ class TestRecordJoin:
         room.save(update_fields=["status", "talking_order"])
         room.session.joined.add(user1)
 
-        record_join(room, user1)
+        record_join(room.session, user1)
 
         room.refresh_from_db()
         assert room.talking_order == [keeper.slug, user2.slug, user1.slug]
@@ -365,9 +325,7 @@ class TestRecordJoin:
             1,
             connected,
         )
-        room.session.attendees.add(late)
-        room.refresh_from_db()
-        record_join(room, late)
+        record_join(room.session, late)
 
         room.refresh_from_db()
         assert room.talking_order == [keeper.slug, user2.slug, user1.slug, late.slug]
@@ -382,9 +340,7 @@ class TestRecordJoin:
             slug, keeper.slug, ReorderEvent(talking_order=[keeper.slug, novice.slug, experienced.slug]), 0, connected
         )
 
-        room.session.attendees.add(late)
-        room.refresh_from_db()
-        record_join(room, late)
+        record_join(room.session, late)
 
         room.refresh_from_db()
         assert room.talking_order == [keeper.slug, novice.slug, experienced.slug, late.slug]
@@ -397,7 +353,7 @@ class TestRecordJoin:
         room.save(update_fields=["status"])
 
         with pytest.raises(TransitionError) as exc_info:
-            record_join(room, participant)
+            record_join(room.session, participant)
 
         assert exc_info.value.code == ErrorCode.ROOM_ALREADY_ENDED
         assert not room.session.joined.filter(pk=participant.pk).exists()
@@ -410,7 +366,7 @@ class TestRecordJoin:
         room.save(update_fields=["banned_participants"])
 
         with pytest.raises(TransitionError) as exc_info:
-            record_join(room, participant)
+            record_join(room.session, participant)
 
         assert exc_info.value.code == ErrorCode.BANNED
         assert not room.session.joined.filter(pk=participant.pk).exists()
@@ -1022,7 +978,7 @@ class TestSetPrompt:
 
         with pytest.raises(TransitionError) as exc_info:
             apply_event(slug, keeper.slug, SetPromptEvent(prompt="Too late"), 2, connected)
-        assert exc_info.value.code == ErrorCode.ROOM_ALREADY_ENDED
+        assert exc_info.value.code == ErrorCode.ROOM_NOT_ACTIVE
 
     def test_set_prompt_without_fields_clears_message(self):
         keeper = UserFactory()
@@ -1076,7 +1032,6 @@ class TestSetPrompt:
         apply_event(slug, keeper.slug, EndRoomEvent(reason=EndReason.KEEPER_ENDED), 1, connected)
         # An admin can move an ended room back to the waiting room.
         Room.objects.filter(pk=room.pk).update(status=RoomStatus.WAITING_ROOM)
-        type(room.session).objects.filter(pk=room.session.pk).update(ended_at=None)
         apply_event(slug, keeper.slug, StartRoomEvent(), 2, connected)
         apply_event(slug, keeper.slug, SetPromptEvent(session_prompt_id=prompt.pk), 3, connected)
 
@@ -1220,7 +1175,6 @@ class TestReorder:
         current_order = list(room.talking_order)
 
         room.session.attendees.add(user3)
-        SessionAdmission.objects.create(session=room.session, user=user3, decision=AdmissionDecision.ADMITTED)
         new_connected = {keeper.slug, user1.slug, user2.slug, user3.slug}
 
         # Keeper reorders based on the previously seen talking_order (doesn't know about user3 yet)
@@ -1261,14 +1215,17 @@ class TestEndRoom:
             apply_event(slug, user1.slug, EndRoomEvent(reason=EndReason.KEEPER_ENDED), 1, connected)
         assert exc_info.value.code == ErrorCode.NOT_KEEPER
 
-    def test_end_room_retry_preserves_original_state(self):
+    def test_cannot_end_already_ended_room(self):
         keeper = UserFactory()
         _, slug = _setup_room(keeper, [keeper])
         connected = {keeper.slug}
 
         apply_event(slug, keeper.slug, StartRoomEvent(), 0, connected)
-        ended = apply_event(slug, keeper.slug, EndRoomEvent(reason=EndReason.KEEPER_ENDED), 1, connected)
-        assert apply_event(slug, keeper.slug, EndRoomEvent(reason=EndReason.KEEPER_ENDED), 1, connected) == ended
+        apply_event(slug, keeper.slug, EndRoomEvent(reason=EndReason.KEEPER_ENDED), 1, connected)
+
+        with pytest.raises(TransitionError) as exc_info:
+            apply_event(slug, keeper.slug, EndRoomEvent(reason=EndReason.KEEPER_ENDED), 2, connected)
+        assert exc_info.value.code == ErrorCode.ROOM_ALREADY_ENDED
 
 
 @pytest.mark.django_db
@@ -1440,7 +1397,7 @@ class TestBanParticipant:
             apply_event(slug, keeper.slug, BanParticipantEvent(participantSlug=keeper.slug), 1, connected)
         assert exc_info.value.code == ErrorCode.INVALID_TRANSITION
 
-    def test_ban_already_banned_is_idempotent(self):
+    def test_ban_already_banned_raises_error(self):
         keeper = UserFactory()
         user1 = UserFactory()
         _, slug = _setup_room(keeper, [keeper, user1])
@@ -1449,9 +1406,9 @@ class TestBanParticipant:
         apply_event(slug, keeper.slug, StartRoomEvent(), 0, connected)
         apply_event(slug, keeper.slug, BanParticipantEvent(participantSlug=user1.slug), 1, connected)
 
-        state = apply_event(slug, keeper.slug, BanParticipantEvent(participantSlug=user1.slug), 2, {keeper.slug})
-        assert state.version == 2
-        assert state.banned_participants == [user1.slug]
+        with pytest.raises(TransitionError) as exc_info:
+            apply_event(slug, keeper.slug, BanParticipantEvent(participantSlug=user1.slug), 2, {keeper.slug})
+        assert exc_info.value.code == ErrorCode.INVALID_TRANSITION
 
     def test_non_keeper_cannot_ban(self):
         keeper = UserFactory()
@@ -1552,9 +1509,7 @@ class TestEmptyRoomEvent:
     def test_changed_reconciliation_is_versioned_and_logged(self):
         keeper = UserFactory()
         participant = UserFactory()
-        room, slug = _setup_room(keeper, [keeper, participant])
-        room.talking_order = [keeper.slug]
-        room.save(update_fields=["talking_order"])
+        room, slug = _setup_room(keeper, [keeper])
 
         state = apply_event(slug, keeper.slug, EmptyRoomEvent(), 0, {keeper.slug, participant.slug})
 
@@ -1582,9 +1537,7 @@ class TestEmptyRoomEvent:
     def test_changed_reconciliation_invalidates_previous_client_version(self):
         keeper = UserFactory()
         participant = UserFactory()
-        room, slug = _setup_room(keeper, [keeper, participant])
-        room.talking_order = [keeper.slug]
-        room.save(update_fields=["talking_order"])
+        _, slug = _setup_room(keeper, [keeper])
 
         state = apply_event(slug, keeper.slug, EmptyRoomEvent(), 0, {keeper.slug, participant.slug})
         assert state.version == 1
@@ -1765,117 +1718,3 @@ class TestSessionLocking:
             finally:
                 release_rsvp.set()
                 rsvp_future.result(timeout=20)
-
-
-def _room(*, approval_required=True):
-    keeper, member = UserFactory(), UserFactory()
-    session = SessionFactory(space__author=keeper, space__meeting_provider=Space.MeetingProviderChoices.LIVEKIT)
-    session.attendees.add(keeper, member)
-    room = Room.objects.get_or_create_for_session(session)
-    room.approval_required = approval_required
-    room.save(update_fields=["approval_required"])
-    SessionAdmission.objects.create(session=session, user=member, decision=AdmissionDecision.ADMITTED)
-    return session, room, keeper, member
-
-
-@pytest.mark.django_db
-def test_projection_requires_durable_admission_and_current_livekit_access():
-    session, room, keeper, member = _room()
-    waiting = UserFactory()
-    session.attendees.add(waiting)
-    snapshot = _presence(keeper.slug, member.slug, waiting.slug)
-    with patch(
-        "totem.rooms.room_participants.participant_has_access", side_effect=lambda p: p is snapshot[member.slug]
-    ):
-        result = participant_projection(room, snapshot)
-    assert result.retained == {keeper.slug, member.slug}
-    assert result.connected == {member.slug}
-
-
-@pytest.mark.django_db
-def test_apply_event_returns_projection_from_same_snapshot():
-    session, room, keeper, member = _room()
-    snapshot = _presence(keeper.slug, member.slug)
-    with patch("totem.rooms.room_participants.participant_has_access", return_value=True):
-        result = apply_event_with_presence(session.slug, keeper.slug, EmptyRoomEvent(), None, snapshot)
-    assert result.participants.connected == {keeper.slug, member.slug}
-    state = apply_projected_event(session.slug, keeper.slug, EmptyRoomEvent(), result.state.version, snapshot)
-    assert state == result.state
-
-
-@pytest.mark.django_db
-def test_keeper_can_start_with_active_admitted_presence():
-    session, room, keeper, member = _room()
-    with patch("totem.rooms.room_participants.participant_has_access", return_value=True):
-        state = apply_event(session.slug, keeper.slug, StartRoomEvent(prompt=None), 0, {keeper.slug, member.slug})
-    assert state.status == RoomStatus.ACTIVE
-    assert state.turn_state == TurnState.SPEAKING
-    assert state.current_speaker == keeper.slug
-    assert state.next_speaker == member.slug
-
-
-@pytest.mark.django_db
-def test_stale_ban_retry_is_idempotent_and_revokes_rsvp_without_existing_admission():
-    session, room, keeper, member = _room()
-    rsvp = UserFactory()
-    session.attendees.add(rsvp)
-    before_version = room.state_version
-    with patch("totem.rooms.room_participants.participant_has_access", return_value=False):
-        first = apply_event(
-            session.slug, keeper.slug, BanParticipantEvent(participantSlug=rsvp.slug), before_version, None
-        )
-        retry = apply_event(
-            session.slug, keeper.slug, BanParticipantEvent(participantSlug=rsvp.slug), before_version, None
-        )
-    assert rsvp.slug in first.banned_participants
-    assert retry.version == first.version
-    admission = SessionAdmission.objects.get(session=session, user=rsvp)
-    assert admission.decision == AdmissionDecision.REVOKED
-    assert admission.request_id is not None
-
-
-@pytest.mark.django_db
-def test_ban_retry_exception_does_not_allow_non_keeper_stale_event():
-    session, room, keeper, member = _room()
-    with patch("totem.rooms.room_participants.participant_has_access", return_value=True):
-        apply_event(session.slug, keeper.slug, BanParticipantEvent(participantSlug=member.slug), 0, None)
-        with pytest.raises(TransitionError) as error:
-            apply_event(session.slug, member.slug, BanParticipantEvent(participantSlug=member.slug), 0, None)
-    assert error.value.code == ErrorCode.NOT_KEEPER
-
-
-@pytest.mark.django_db
-def test_record_join_is_idempotent_when_caller_holds_session_lock(django_capture_on_commit_callbacks):
-    session, room, keeper, member = _room()
-    with patch("totem.rooms.state_machine.publish_state"), patch("totem.users.analytics.event_joined") as joined:
-        with django_capture_on_commit_callbacks(execute=True):
-            record_join(room, member)
-            record_join(room, member)
-    assert session.joined.filter(pk=member.pk).exists()
-    assert room.talking_order.count(member.slug) == 1
-    joined.assert_called_once()
-
-
-@pytest.mark.django_db
-def test_prune_uses_caller_state_before_snapshot():
-    session, room, keeper, member = _room()
-    room.talking_order = [keeper.slug, member.slug]
-    room.save(update_fields=["talking_order"])
-    before = room.to_state()
-    with patch("totem.rooms.state_machine.publish_state"):
-        prune_participant(room, member.slug, actor=keeper.slug, state_before=before)
-    room.refresh_from_db()
-    assert member.slug not in room.talking_order
-    assert RoomEventLog.objects.filter(room=room, event_type="participant_revoked").exists()
-
-
-def test_reconcile_retains_disconnected_members_in_order():
-    room = Mock(spec=Room)
-    room.talking_order = ["first", "disconnected"]
-    room.current_speaker = "first"
-    room.next_speaker = "first"
-    room.status = RoomStatus.ACTIVE
-    room.turn_state = TurnState.SPEAKING
-    projection = ParticipantProjection({"first", "disconnected"}, {"first"})
-    reconcile_projection(room, projection)
-    assert room.talking_order == ["first", "disconnected"]

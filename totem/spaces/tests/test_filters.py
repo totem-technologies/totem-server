@@ -1,12 +1,10 @@
 from django.test import TestCase
 from django.utils import timezone
 
-from totem.rooms.models import AdmissionDecision, Room, SessionAdmission
+from totem.rooms.models import Room
 from totem.spaces.filters import (
     all_upcoming_recommended_sessions,
     get_upcoming_spaces_list,
-    join_listing_queryset,
-    join_projection,
     other_sessions_in_space,
     sessions_by_month,
     upcoming_attending_sessions,
@@ -25,24 +23,6 @@ def _ban_user(session: Session, user: User) -> None:
 
 
 class TestFilters(TestCase):
-    def test_listing_passes_blocked_admission_projection(self):
-        user = UserFactory()
-        session = SessionFactory(space__meeting_provider="livekit")
-        session.attendees.add(user)
-        SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.BLOCKED)
-
-        listed_session = join_listing_queryset(Session.objects.filter(pk=session.pk), user).get()
-        projection = join_projection(listed_session, user)
-
-        assert projection.decision == AdmissionDecision.BLOCKED
-        assert projection.pending_deadline is None
-        assert not listed_session.can_join(
-            user,
-            room=projection.room,
-            decision=projection.decision,
-            pending_deadline=projection.pending_deadline,
-        )
-
     def setUp(self):
         self.user = UserFactory(name="testuser", is_staff=False)
         self.staff_user = UserFactory(name="staffuser", is_staff=True)

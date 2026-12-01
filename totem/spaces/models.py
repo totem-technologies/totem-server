@@ -33,8 +33,8 @@ from totem.notifications.notifications import (
     session_advertisement_notification,
     session_starting_notification,
 )
-from totem.rooms.admission.policy import eligibility_reason, is_admitted, waiting_deadline
-from totem.rooms.models import AdmissionDecision, Room, SessionAdmission
+from totem.rooms.admission import admission_for, eligibility_reason, is_keeper, waiting_deadline
+from totem.rooms.models import AdmissionDecision
 from totem.rooms.schemas import MAX_PROMPT_LENGTH
 from totem.spaces import jsonld
 from totem.utils.fields import MaxLengthTextField
@@ -54,7 +54,6 @@ if TYPE_CHECKING:
     from totem.users.models import User
 
 _default_grace_period = datetime.timedelta(minutes=10)
-_room_not_provided = object()
 
 
 # Session visibility is decided in exactly one place: SessionQuerySet.visible_to.
@@ -458,7 +457,7 @@ class Session(AdminURLMixin, MarkdownMixin, SluggedModel):
     def end(self):
         return self.start + datetime.timedelta(minutes=self.duration_minutes)
 
-    def _livekit_room_opened_in_time(self, *, room=_room_not_provided) -> bool:
+    def _livekit_room_opened_in_time(self) -> bool:
         """Only a room opened before the scheduled end can keep a session live.
 
         A Space's provider can change after a session ends. Attendance alone
@@ -466,105 +465,54 @@ class Session(AdminURLMixin, MarkdownMixin, SluggedModel):
         """
         if self.space.meeting_provider != Space.MeetingProviderChoices.LIVEKIT:
             return False
-        if room is _room_not_provided:
-            room = getattr(self, "room", None)
-        return room is not None and not room._state.adding and room.date_created < self.end()
+        room = getattr(self, "room", None)
+        return room is not None and room.date_created < self.end()
 
-    def admission_room(self) -> Room:
-        """Use the existing room or a read-only default before the first join."""
-        try:
-            return self.room
-        except Room.DoesNotExist:
-            return Room(session=self, keeper=self.space.author.slug)
-
-    def _join_state(
-        self,
-        user: "User | AnonymousUser",
-        room: "Room",
-        decision: str | None,
-        pending_deadline: datetime.datetime | None,
-    ) -> tuple[str, datetime.datetime | None]:
-        if decision is not None:
-            return decision, pending_deadline
-        admission = SessionAdmission.objects.filter(session=self, user=user).first() if user.is_authenticated else None
-        return (
-            admission.decision if admission is not None else AdmissionDecision.NONE,
-            waiting_deadline(room, admission, timezone.now()),
-        )
-
-    def _livekit_join_window(
-        self,
-        user: "User | AnonymousUser",
-        room: "Room",
-        decision: str,
-        pending_deadline: datetime.datetime | None,
-    ) -> tuple[datetime.datetime, datetime.datetime | None]:
-        returning = is_admitted(room, user, decision)
-        wide = user.is_staff or returning
-        opens = self.start - datetime.timedelta(minutes=60 if wide else 15)
-        if returning:
-            return opens, None
-        closes = self.end() if wide else self.start + _default_grace_period
-        if pending_deadline is not None:
-            closes = max(closes, pending_deadline)
-        return opens, closes
-
-    def join_window(
-        self,
-        user: "User | AnonymousUser",
-        *,
-        room: "Room | None" = None,
-        decision: str | None = None,
-        pending_deadline: datetime.datetime | None = None,
-    ) -> tuple[datetime.datetime, datetime.datetime | None]:
+    def join_window(self, user: "User | AnonymousUser") -> tuple[datetime.datetime, datetime.datetime | None]:
         """Absolute times between which `user` may join, the single source of
         truth for join timing. A None close means the room stays open for
         rejoining until the session ends, including the overrun backstop."""
-        if self.space.meeting_provider == Space.MeetingProviderChoices.LIVEKIT:
-            room = room or self.admission_room()
-            decision, pending_deadline = self._join_state(user, room, decision, pending_deadline)
-            return self._livekit_join_window(user, room, decision, pending_deadline)
-
         is_joined = user in self.joined.all()
-        wide = user.is_staff or is_joined
+        returning = False
+        deadline = None
+        if self.space.meeting_provider == Space.MeetingProviderChoices.LIVEKIT:
+            entry = admission_for(self, user)
+            returning = (entry is not None and entry.decision == AdmissionDecision.ADMITTED) or (
+                is_joined
+                and user.is_authenticated
+                and is_keeper(self, user.slug)
+                and self._livekit_room_opened_in_time()
+            )
+            deadline = waiting_deadline(self, entry, timezone.now())
+        wide = user.is_staff or is_joined or returning
         opens = self.start - datetime.timedelta(minutes=60 if wide else 15)
-        if is_joined and self._livekit_room_opened_in_time():
+        if returning:
             return opens, None
         grace_after = datetime.timedelta(minutes=self.duration_minutes) if wide else _default_grace_period
-        return opens, self.start + grace_after
+        closes = self.start + grace_after
+        return opens, max(closes, deadline) if deadline is not None else closes
 
-    def can_join(
-        self,
-        user: "User | AnonymousUser",
-        *,
-        room: "Room | None" = None,
-        decision: str | None = None,
-        pending_deadline: datetime.datetime | None = None,
-    ) -> bool:
-        livekit = self.space.meeting_provider == Space.MeetingProviderChoices.LIVEKIT
-        if livekit:
-            room = room or self.admission_room()
-            decision, pending_deadline = self._join_state(user, room, decision, pending_deadline)
-            attendees = list(self.attendees.all())
-            if eligibility_reason(room, user, decision, attendees=attendees) is not None:
+    def can_join(self, user: "User | AnonymousUser"):
+        if self.space.meeting_provider == Space.MeetingProviderChoices.LIVEKIT:
+            entry = admission_for(self, user)
+            decision = entry.decision if entry else AdmissionDecision.NONE
+            if eligibility_reason(self, user, decision) is not None:
                 return False
-            opens, closes = self._livekit_join_window(user, room, decision, pending_deadline)
-        else:
-            if self.cancelled or self.ended() or user not in self.attendees.all():
-                return False
-            opens, closes = self.join_window(user)
+        elif self.cancelled or self.ended() or user not in self.attendees.all():
+            return False
+        opens, closes = self.join_window(user)
         now = timezone.now()
         if closes is None:
             return opens < now
         return opens < now < closes
 
-    def ended(self, *, room=_room_not_provided):
+    def ended(self):
         # Mirrors SessionQuerySet.not_ended: rooms opened before the scheduled
         # end can overrun until ended_at or the backstop.
         if self.ended_at is not None:
             return True
         end = self.end()
-        if self._livekit_room_opened_in_time(room=room):
+        if self._livekit_room_opened_in_time():
             return end + LIVEKIT_ENDED_BACKSTOP < timezone.now()
         return end < timezone.now()
 

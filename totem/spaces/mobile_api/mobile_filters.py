@@ -2,12 +2,7 @@ from django.db.models import Count, F, Prefetch, Q
 from django.urls import reverse
 from django.utils import timezone
 
-from totem.spaces.filters import (
-    author_circle_count_prefetch,
-    join_listing_queryset,
-    join_projection,
-    upcoming_sessions_queryset,
-)
+from totem.spaces.filters import admission_prefetch, author_circle_count_prefetch, upcoming_sessions_queryset
 from totem.spaces.mobile_api.mobile_schemas import (
     MobileSpaceDetailSchema,
     NextSessionSchema,
@@ -30,6 +25,8 @@ def upcoming_recommended_sessions(user: User | None, categories: list[str] | Non
         .prefetch_related(
             "attendees",
             "joined",
+            "room",
+            *admission_prefetch(user),
             "space__author",
             author_circle_count_prefetch("space__author"),
             "space__categories",
@@ -45,7 +42,7 @@ def upcoming_recommended_sessions(user: User | None, categories: list[str] | Non
         events = events.filter(Q(space__categories__slug__in=categories) | Q(space__categories__name__in=categories))
     if author:
         events = events.filter(space__author__slug=author)
-    return join_listing_queryset(events.distinct().order_by("start"), user)
+    return events.distinct().order_by("start")
 
 
 def session_detail_schema(session: Session, user: User):
@@ -59,8 +56,7 @@ def session_detail_schema(session: Session, user: User):
             subscribed = space.subscribed.filter(pk=user.pk).exists()
     else:
         subscribed = None
-    join = join_projection(session, user)
-    ended = session.ended(room=join.room)
+    ended = session.ended()
 
     if hasattr(session, "_prefetched_objects_cache") and "attendees" in session._prefetched_objects_cache:
         attending = any(attendee.pk == user.pk for attendee in session.attendees.all())
@@ -79,7 +75,7 @@ def session_detail_schema(session: Session, user: User):
         open=session.open,
         started=session.started(),
         cancelled=session.cancelled,
-        joinable=session.can_join(user, room=join.room, decision=join.decision, pending_deadline=join.pending_deadline),
+        joinable=session.can_join(user),
         ended=ended,
         rsvp_url=reverse("spaces:rsvp", kwargs={"session_slug": session.slug}),
         join_url=reverse("spaces:join", kwargs={"session_slug": session.slug}),
@@ -99,7 +95,6 @@ def next_session_schema(next_session: Session, user: User):
     else:
         attending = next_session.attendees.filter(pk=user.pk).exists()
 
-    join = join_projection(next_session, user)
     return NextSessionSchema(
         slug=next_session.slug,
         start=next_session.start,
@@ -112,9 +107,7 @@ def next_session_schema(next_session: Session, user: User):
         attending=attending,
         cancelled=next_session.cancelled,
         open=next_session.open,
-        joinable=next_session.can_join(
-            user, room=join.room, decision=join.decision, pending_deadline=join.pending_deadline
-        ),
+        joinable=next_session.can_join(user),
     )
 
 

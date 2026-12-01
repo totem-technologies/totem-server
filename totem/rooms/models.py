@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar
-from uuid import uuid4
 
 from django.contrib.postgres.fields import ArrayField
 from django.db import models
@@ -33,7 +32,11 @@ class RoomManager(models.Manager["Room"]):
             session=session,
             defaults={
                 "keeper": session.space.author.slug,
-                "talking_order": [],
+                "talking_order": (
+                    []
+                    if session.space.meeting_provider == session.space.MeetingProviderChoices.LIVEKIT
+                    else [a.slug for a in session.attendees.all()]
+                ),
             },
         )
         return room
@@ -47,16 +50,11 @@ class Room(BaseModel):
     User references are stored as slugs (short public IDs) rather than
     FKs, since this is transient state and we don't need referential integrity.
 
-    With enforced admission, an active room can temporarily have no speaker
-    assignments when no eligible admitted participant can hold a turn. Valid
-    disconnected assignments/order are retained; pending users are never used
-    to fill gaps. A solo eligible participant can hold both assignments.
+    current_speaker and next_speaker are normally set while the room is active.
+    They can be the same person in a solo room or temporarily unset after revocation.
     """
 
     objects: ClassVar[RoomManager] = RoomManager()  # type: ignore[assignment]
-
-    if TYPE_CHECKING:
-        session_id: int
 
     session = models.OneToOneField(
         "spaces.Session",
@@ -122,7 +120,7 @@ class Room(BaseModel):
             banned_participants=self.banned_participants,
             round_number=self.round_number,
             round_message=round.prompt or None if round else None,
-            round_prompt_id=round.prepared_prompt_id if round else None,  # pyright: ignore[reportAttributeAccessIssue]
+            round_prompt_id=round.prepared_prompt_id if round else None,
         )
 
 
@@ -160,15 +158,6 @@ class SessionAdmission(BaseModel):
                 condition=models.Q(decision__in=AdmissionDecision.values), name="valid_admission_decision"
             ),
         ]
-
-    def revoke(self) -> None:
-        """Close the request without forgetting its ID or lifting a permanent decline."""
-        if self.decision != AdmissionDecision.BLOCKED:
-            self.decision = AdmissionDecision.REVOKED
-        self.request_id = self.request_id or uuid4()
-        self.requested_at = None
-        self.request_outcome = ""
-        self.save(update_fields=["decision", "request_id", "requested_at", "request_outcome", "date_modified"])
 
 
 class RoomEventLog(BaseModel):

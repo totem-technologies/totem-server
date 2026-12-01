@@ -4,9 +4,7 @@ import pytest
 from django.core import mail
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import connection
 from django.test import TestCase
-from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from PIL import Image, ImageOps
 
@@ -447,23 +445,14 @@ class TestSessionModel:
         assert opens == session.start - timezone.timedelta(minutes=60)
         assert closes == session.start + timezone.timedelta(minutes=60)
 
-        # LiveKit requires admission, not legacy attendance, for the returning window.
+        # LiveKit's open-ended rejoin window requires durable admission.
         session.space.meeting_provider = Space.MeetingProviderChoices.LIVEKIT
         session.space.save()
         Room.objects.get_or_create_for_session(session)
-        assert session.join_window(user)[1] == session.start + timezone.timedelta(minutes=10)
+        assert session.join_window(user)[1] == session.end()
         SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
         opens, closes = session.join_window(user)
         assert closes is None
-
-    def test_explicit_livekit_join_inputs_do_not_query_admission(self, db):
-        user = UserFactory()
-        session = SessionFactory(space__meeting_provider=Space.MeetingProviderChoices.LIVEKIT)
-        room = Room(session=session, keeper=session.space.author.slug)
-
-        with CaptureQueriesContext(connection) as queries:
-            session.join_window(user, room=room, decision=AdmissionDecision.NONE, pending_deadline=None)
-        assert len(queries) == 0
 
     def test_livekit_blocked_admission_cannot_join(self, db):
         user = UserFactory()
@@ -509,8 +498,7 @@ class TestSessionModel:
 
         assert session.ended()
         assert not session.can_join(user)
-        expected_close = None if is_keeper else session.start + timezone.timedelta(minutes=10)
-        assert session.join_window(user)[1] == expected_close
+        assert session.join_window(user)[1] == session.end()
         assert not Session.objects.not_ended().filter(pk=session.pk).exists()
         assert session.space.next_session(user) is None
 
@@ -520,6 +508,7 @@ class TestSessionModel:
         session.attendees.add(user)
         session.space.meeting_provider = Space.MeetingProviderChoices.LIVEKIT
         session.space.save()
+        SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
 
         assert not session.ended()
         assert session.can_join(user)

@@ -1,14 +1,12 @@
 import datetime
 from dataclasses import dataclass
-from datetime import datetime as DateTime
 
 from django.db.models import Count, Exists, OuterRef, Prefetch, Q, prefetch_related_objects
 from django.urls import reverse
 from django.utils import timezone
 
 from totem.onboard.models import OnboardModel
-from totem.rooms.admission.policy import waiting_deadline
-from totem.rooms.models import AdmissionDecision, Room, SessionAdmission
+from totem.rooms.models import SessionAdmission
 from totem.spaces.schemas import (
     NextSessionSchema,
     SessionConflictSchema,
@@ -28,41 +26,10 @@ def author_circle_count_prefetch(author_path: str = "author") -> Prefetch:
     return Prefetch(f"{author_path}__sessions_joined", queryset=Session.objects.only("id"))
 
 
-@dataclass(frozen=True)
-class JoinProjection:
-    room: Room | None
-    decision: str
-    pending_deadline: DateTime | None
-
-
-def join_listing_relations(user: User | None) -> list[str | Prefetch]:
-    relations: list[str | Prefetch] = ["room", "attendees"]
-    if user and user.is_authenticated:
-        admissions = SessionAdmission.objects.filter(user=user)
-        relations.append(Prefetch("admissions", queryset=admissions, to_attr="join_admissions"))
-    return relations
-
-
-def join_projection(session: Session, user: User) -> JoinProjection:
-    if session.space.meeting_provider != Space.MeetingProviderChoices.LIVEKIT:
-        return JoinProjection(None, AdmissionDecision.NONE, None)
-
-    room = session.admission_room()
-
-    prefetched_admissions: list[SessionAdmission] | None = getattr(session, "join_admissions", None)
-    if prefetched_admissions is None:
-        admission = (
-            SessionAdmission.objects.filter(session=session, user=user).first() if user.is_authenticated else None
-        )
-    else:
-        admission = next((item for item in prefetched_admissions if item.user_id == user.pk), None)
-    decision = admission.decision if admission is not None else AdmissionDecision.NONE
-    deadline = waiting_deadline(room, admission, timezone.now())
-    return JoinProjection(room=room, decision=decision, pending_deadline=deadline)
-
-
-def join_listing_queryset(queryset: SessionQuerySet, user: User | None) -> SessionQuerySet:
-    return queryset.prefetch_related(*join_listing_relations(user))
+def admission_prefetch(user: User | None) -> list[Prefetch]:
+    if user is None or not user.is_authenticated:
+        return []
+    return [Prefetch("admissions", queryset=SessionAdmission.objects.filter(user=user), to_attr="join_admissions")]
 
 
 def upcoming_sessions_queryset(user: User | None = None) -> SessionQuerySet:
@@ -71,8 +38,12 @@ def upcoming_sessions_queryset(user: User | None = None) -> SessionQuerySet:
     Sessions stay visible until they end (even when full) so attendees can
     find them.
     """
-    sessions = Session.objects.visible_to(user).not_ended().order_by("start").prefetch_related("attendees", "joined")
-    return join_listing_queryset(sessions, user)
+    return (
+        Session.objects.visible_to(user)
+        .not_ended()
+        .order_by("start")
+        .prefetch_related("attendees", "joined", "room", *admission_prefetch(user))
+    )
 
 
 def get_upcoming_spaces_list(
@@ -179,23 +150,20 @@ def spaces_summary_data(user: User) -> SpacesSummary:
 
     # Sessions the user has registered for that haven't ended yet.
     upcoming = list(
-        join_listing_queryset(
-            Session.objects.visible_to(user)
-            .filter(attendees=user)
-            .not_ended()
-            .select_related("space")
-            .prefetch_related(
-                "space__author",
-                author_circle_count_prefetch("space__author"),
-                "space__categories",
-                "attendees",
-                "joined",
-                "space__subscribed",
-                Prefetch("space__sessions", queryset=upcoming_sessions_queryset(user), to_attr="upcoming_sessions"),
-            )
-            .order_by("start"),
-            user,
+        Session.objects.visible_to(user)
+        .filter(attendees=user)
+        .not_ended()
+        .select_related("space", "room")
+        .prefetch_related(
+            "space__author",
+            author_circle_count_prefetch("space__author"),
+            "space__categories",
+            "attendees",
+            "joined",
+            *admission_prefetch(user),
+            "space__subscribed",
         )
+        .order_by("start")
     )
     upcoming_space_slugs = {session.space.slug for session in upcoming}
 
@@ -254,10 +222,7 @@ def session_detail_schema(session: Session, user: User, *, include_next_session:
     ended = session.ended()
 
     attending = session.attendees.contains(user) if user.is_authenticated else False
-    join = join_projection(session, user)
-    join_opens_at, join_closes_at = session.join_window(
-        user, room=join.room, decision=join.decision, pending_deadline=join.pending_deadline
-    )
+    join_opens_at, join_closes_at = session.join_window(user)
 
     # When this session can no longer be attended, point people at the
     # space's next one.
@@ -284,7 +249,7 @@ def session_detail_schema(session: Session, user: User, *, include_next_session:
         open=session.open,
         started=started,
         cancelled=session.cancelled,
-        joinable=session.can_join(user, room=join.room, decision=join.decision, pending_deadline=join.pending_deadline),
+        joinable=session.can_join(user),
         ended=ended,
         next_session=next_session,
         rsvp_url=reverse("spaces:rsvp", kwargs={"session_slug": session.slug}),
@@ -306,6 +271,8 @@ def prefetch_session_detail_relations(
     relations: list[str | Prefetch] = [
         "attendees",
         "joined",
+        "room",
+        *admission_prefetch(user),
         author_circle_count_prefetch("space__author"),
         "space__categories",
         "space__subscribed",
@@ -321,7 +288,6 @@ def prefetch_session_detail_relations(
                 to_attr="rsvp_next_sessions",
             )
         )
-    relations.extend(join_listing_relations(user))
     prefetch_related_objects(sessions, *relations)
 
 
@@ -351,7 +317,6 @@ def space_detail_schema(space: Space, user: User, session: Session | None = None
             next_session = space.next_session(user)
     next_session_schema: NextSessionSchema | None = None
     if next_session:
-        join = join_projection(next_session, user)
         next_session_schema = NextSessionSchema(
             slug=next_session.slug,
             start=next_session.start,
@@ -366,9 +331,7 @@ def space_detail_schema(space: Space, user: User, session: Session | None = None
             attending=user in next_session.attendees.all(),
             cancelled=next_session.cancelled,
             open=next_session.open,
-            joinable=next_session.can_join(
-                user, room=join.room, decision=join.decision, pending_deadline=join.pending_deadline
-            ),
+            joinable=next_session.can_join(user),
         )
 
     if hasattr(space, "subscriber_count"):

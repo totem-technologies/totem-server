@@ -47,6 +47,16 @@ Steps:
 - Totem used `dokku` for deployment. The `Dockerfile` is used to build the image.
   - Configure `dokku` to use the production Dockerfile: `dokku builder:set totem selected dockerfile` and `dokku builder-dockerfile:set totem dockerfile-path compose/production/django/Dockerfile`.
 
+## LiveKit room admission
+
+The mobile room API (`/api/mobile/protected/rooms/{session_slug}`) keeps admission in Django. A disconnected user keeps their decision. `/join` still accepts an empty POST and returns `token` and `is_already_present`, plus `admission`. Use `?restart_after=<request_id>` only to explicitly replace a terminal waiting request. `/admission/me` and the Keeper's `/admission` queue are read-only. The app should use actual LiveKit permissions for media and call `POST /admission/sync` with `{}` when an admitted connection has media access so attendance can be recorded. A reconnect that Django already sees as admitted and connected also records attendance.
+
+Keeper decisions and cancellations refer to the current request ID. Send `{"request_ids": [...]}` to `POST /admission/admit-all`, using the IDs from the visible queue and keeping that same selection on retry. This can readmit explicitly selected revoked users; automatic admission cannot. After a `503` or `504`, the database decision may have committed. Retry the same selection, or use `/admission/sync` with `{"identity": "<slug>"}` as Keeper to apply the user's current decision. This also retries enforcement of an already committed ban. For removal, send `?request_id=<request_id>` when the ID is available so a stale retry cannot remove someone admitted on a newer request. Identity-only removals remain supported but cannot distinguish that case.
+
+Deploy with matching mobile code and drain active rooms before enabling admission. Apply `rooms.0006_session_admission`; no new scheduled task is needed. If an earlier PR revision was deployed, verify migration history and remove its reconciliation schedule before upgrading. Room end and the existing scheduled task retain their original behavior; they are not token invalidation mechanisms.
+
+The staging or production LiveKit project must be checked independently. The development configuration points to LiveKit Cloud; removal sends an explicit Cloud token cutoff, but self-hosted LiveKit does not provide the same guarantee. A timed-out LiveKit call may execute later, even though Django re-checks authorization before each call. There is no automatic convergence without another request. Cached or refreshed tokens may remain usable where cutoff support is absent. Restricted subscription is not a guarantee that room metadata or every data packet is hidden. Staging should verify dynamic grants, hard removal, and rejection of a cached token after removal using separate clients.
+
 ## Room app cross-origin isolation
 
 Room app HTML responses set `Cross-Origin-Embedder-Policy: credentialless`.
