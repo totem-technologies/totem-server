@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from datetime import datetime, timedelta
+from enum import StrEnum
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from django.utils import timezone
 
-from .livekit import MAX_PARTICIPANTS
+from .livekit import (
+    ACCESS_TOKEN_TTL_SECONDS,
+    ENFORCED_MAX_PARTICIPANTS,
+    MAX_PARTICIPANTS,
+    WAITING_CONNECTION_LIMIT,
+    apply_participant_permissions,
+)
 from .models import AdmissionDecision, Room, SessionAdmission
-from .schemas import RoomStatus
+from .schemas import ErrorCode, RoomStatus, TransitionError
 
 if TYPE_CHECKING:
     from django.contrib.auth.models import AnonymousUser
@@ -20,19 +27,20 @@ if TYPE_CHECKING:
     from totem.users.models import User
 
 
-class AdmissionError(Exception):
-    def __init__(self, code: str, message: str, status: int = 409) -> None:
-        self.code = code
-        self.status = status
-        super().__init__(message)
+class EligibilityReason(StrEnum):
+    CANCELLED = "cancelled"
+    ENDED = "ended"
+    NOT_ELIGIBLE = "not_eligible"
+    BANNED = "banned"
+    PERMANENTLY_DECLINED = "permanently_declined"
 
 
-def closure_reason(session: Session) -> str | None:
+def closure_reason(session: Session) -> EligibilityReason | None:
     if session.cancelled:
-        return "cancelled"
+        return EligibilityReason.CANCELLED
     room = getattr(session, "room", None)
     if (room and room.status == RoomStatus.ENDED) or session.ended():
-        return "ended"
+        return EligibilityReason.ENDED
     return None
 
 
@@ -52,18 +60,18 @@ def eligibility_reason(
     *,
     attendees: Collection[User] | None = None,
     check_closed: bool = True,
-) -> str | None:
+) -> EligibilityReason | None:
     if check_closed and (reason := closure_reason(session)):
         return reason
     if not user.is_authenticated or not user.is_active:
-        return "not_eligible"
+        return EligibilityReason.NOT_ELIGIBLE
     room = getattr(session, "room", None)
     if room and user.slug in room.banned_participants:
-        return "banned"
+        return EligibilityReason.BANNED
     if decision == AdmissionDecision.BLOCKED and not is_keeper(session, user.slug):
-        return "permanently_declined"
+        return EligibilityReason.PERMANENTLY_DECLINED
     if user not in (session.attendees.all() if attendees is None else attendees):
-        return "not_eligible"
+        return EligibilityReason.NOT_ELIGIBLE
     return None
 
 
@@ -71,19 +79,22 @@ def require_eligible(
     session: Session, user: User, decision: str = AdmissionDecision.NONE, *, check_closed: bool = True
 ) -> None:
     if reason := eligibility_reason(session, user, decision, check_closed=check_closed):
-        messages = {
-            "not_eligible": "An active RSVP is required",
-            "banned": "You have been banned from this session",
-            "permanently_declined": "Admission has been permanently declined",
-            "ended": "The session has ended",
-            "cancelled": "The session has been cancelled",
-        }
-        raise AdmissionError(reason, messages[reason], 403)
+        code, message = {
+            EligibilityReason.NOT_ELIGIBLE: (ErrorCode.NOT_JOINABLE, "An active RSVP is required"),
+            EligibilityReason.BANNED: (ErrorCode.BANNED, "You have been banned from this session"),
+            EligibilityReason.PERMANENTLY_DECLINED: (
+                ErrorCode.PERMANENTLY_DECLINED,
+                "Admission has been permanently declined",
+            ),
+            EligibilityReason.ENDED: (ErrorCode.NOT_JOINABLE, "The session has ended"),
+            EligibilityReason.CANCELLED: (ErrorCode.NOT_JOINABLE, "The session has been cancelled"),
+        }[reason]
+        raise TransitionError(code, message, detail=reason.value)
 
 
 def require_keeper(session: Session, user: User, *, check_closed: bool = True) -> None:
     if not is_keeper(session, user.slug):
-        raise AdmissionError("not_keeper", "Only the current Keeper may perform this action", 403)
+        raise TransitionError(ErrorCode.NOT_KEEPER, "Only the current Keeper may perform this action")
     require_eligible(session, user, check_closed=check_closed)
 
 
@@ -105,11 +116,7 @@ def waiting_deadline(session: Session, entry: SessionAdmission | None, now: date
         entry
         and entry.requested_at
         and not entry.request_outcome
-        and entry.decision
-        in (
-            AdmissionDecision.NONE,
-            AdmissionDecision.REVOKED,
-        )
+        and entry.decision in {AdmissionDecision.NONE, AdmissionDecision.REVOKED}
     ):
         deadline = max(session.start, entry.requested_at) + timedelta(minutes=20)
         if deadline > now:
@@ -127,12 +134,22 @@ def reserved_seats(session: Session) -> set[str]:
     )
 
 
-def has_admission_capacity(session: Session) -> bool:
-    return len(reserved_seats(session)) < admission_capacity(session)
+def remaining_seats(session: Session) -> int:
+    return max(0, admission_capacity(session) - len(reserved_seats(session)))
 
 
-def can_auto_admit(room: Room, entry: SessionAdmission) -> bool:
-    return not room.approval_required and entry.decision == AdmissionDecision.NONE
+def connection_limit(session: Session, slug: str, connected: Collection[str], *, admitted: bool) -> ErrorCode | None:
+    # Reserve space for signed tokens that have not made it to LiveKit yet.
+    recent = timezone.now() - timedelta(seconds=ACCESS_TOKEN_TTL_SECONDS)
+    occupied = set(connected).union(
+        session.admissions.filter(last_token_issued_at__gt=recent).values_list("user__slug", flat=True)
+    )
+    if slug not in occupied:
+        if len(occupied | {keeper_identity(session), slug}) > ENFORCED_MAX_PARTICIPANTS:
+            return ErrorCode.ROOM_FULL
+        if not admitted and len(occupied - reserved_seats(session)) >= WAITING_CONNECTION_LIMIT:
+            return ErrorCode.WAITING_FULL
+    return None
 
 
 def admitted_slugs(session: Session) -> set[str]:
@@ -173,32 +190,37 @@ def current_request(session: Session, request_id: UUID, user: User | None = None
         entries = entries.filter(user=user)
     entry = entries.select_related("user").first()
     if entry is None:
-        raise AdmissionError("stale_request", "This is no longer the current request")
+        raise TransitionError(ErrorCode.STALE_REQUEST, "This is no longer the current request")
     return entry
 
 
 def require_waiting(session: Session, entry: SessionAdmission) -> None:
     if is_keeper(session, entry.user.slug) or waiting_deadline(session, entry, timezone.now()) is None:
-        raise AdmissionError("stale_request", "This request is no longer waiting")
+        raise TransitionError(ErrorCode.STALE_REQUEST, "This request is no longer waiting")
     require_eligible(session, entry.user, entry.decision)
 
 
-def admit_waiting(session: Session, selected: set[UUID] | None = None) -> set[UUID]:
-    """Admit FIFO. Only an explicit selection can override a revocation."""
-    remaining = admission_capacity(session) - len(reserved_seats(session))
-    approved = set()
-    for entry, _ in waiting_entries(session, timezone.now()):
-        if remaining <= 0:
-            break
-        if entry.request_id is None or (
-            entry.request_id not in selected if selected is not None else entry.decision == AdmissionDecision.REVOKED
-        ):
-            continue
-        entry.decision = AdmissionDecision.ADMITTED
-        entry.save(update_fields=["decision", "date_modified"])
-        approved.add(entry.request_id)
-        remaining -= 1
-    return approved
+def approve(session: Session, entries: Iterable[SessionAdmission]) -> set[UUID]:
+    entries = [entry for entry in entries if entry.request_id is not None]
+    existing = [entry for entry in entries if entry.decision == AdmissionDecision.ADMITTED]
+    pending = [entry for entry in entries if entry.decision != AdmissionDecision.ADMITTED][: remaining_seats(session)]
+    if pending:
+        session.admissions.filter(pk__in=[entry.pk for entry in pending]).update(
+            decision=AdmissionDecision.ADMITTED, date_modified=timezone.now()
+        )
+    return {entry.request_id for entry in existing + pending if entry.request_id is not None}
+
+
+def enforce_permissions(session: Session, entries: Iterable[SessionAdmission]) -> set[str]:
+    """Apply policy from records read under the caller's Session lock."""
+    attendees = set(session.attendees.all())
+    permissions: dict[str, bool | None] = {}
+    for entry in entries:
+        eligible = eligibility_reason(session, entry.user, entry.decision, attendees=attendees) is None
+        admitted = eligible and is_admitted(session, entry.user, entry.decision)
+        disconnect = not eligible or (not admitted and entry.decision == AdmissionDecision.REVOKED)
+        permissions[entry.user.slug] = None if disconnect else admitted
+    return apply_participant_permissions(session.slug, permissions)
 
 
 def revoke(room: Room, user: User) -> None:

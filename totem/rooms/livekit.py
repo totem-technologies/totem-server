@@ -34,10 +34,12 @@ def _get_api():
     )
 
 
+async def _raw_list_participants(room_name: str, lkapi: api.LiveKitAPI) -> api.ListParticipantsResponse:
+    return await lkapi.room.list_participants(api.ListParticipantsRequest(room=room_name))
+
+
 async def _get_connected_participants(room_name: str) -> set[str]:
-    async with _get_api() as lkapi:
-        resp = await lkapi.room.list_participants(api.ListParticipantsRequest(room=room_name))
-        return {p.identity for p in resp.participants if p.state != api.ParticipantInfo.State.DISCONNECTED}
+    return set(await _list_participants(room_name, missing_is_empty=False))
 
 
 async def _publish_state(room_name: str, state: RoomState) -> None:
@@ -59,7 +61,7 @@ async def get_connected_participants(room_name: str) -> set[str] | None:
     """
     try:
         return await _get_connected_participants(room_name)
-    except api.TwirpError:
+    except (api.TwirpError, LiveKitPermissionError):
         logger.debug("Could not fetch participants for room %s", room_name, exc_info=True)
         return None
 
@@ -138,12 +140,12 @@ async def _bounded_api() -> AsyncIterator[api.LiveKitAPI]:
         raise LiveKitPermissionError("unavailable", str(exc)) from exc
 
 
-async def _list_participants(room_name: str) -> dict[str, api.ParticipantInfo]:
+async def _list_participants(room_name: str, *, missing_is_empty: bool = True) -> dict[str, api.ParticipantInfo]:
     try:
         async with _bounded_api() as lkapi:
-            response = await lkapi.room.list_participants(api.ListParticipantsRequest(room=room_name))
+            response = await _raw_list_participants(room_name, lkapi)
     except LiveKitPermissionError as exc:
-        if exc.code == "not_found":
+        if missing_is_empty and exc.code == "not_found":
             return {}
         raise
     return {
@@ -218,14 +220,22 @@ update_participant_permissions = async_to_sync(_update_participant_permissions)
 
 
 @async_to_sync
-async def update_participants_permissions(room_name: str, identities: list[str]) -> None:
+async def apply_participant_permissions(room_name: str, permissions: dict[str, bool | None]) -> set[str]:
+    """Run bounded effects together, keeping the Session lock until they all finish."""
     results = await asyncio.gather(
-        *(_update_participant_permissions(room_name, identity, admitted=True) for identity in identities),
+        *(
+            _remove_participant(room_name, identity)
+            if admitted is None
+            else _update_participant_permissions(room_name, identity, admitted=admitted)
+            for identity, admitted in permissions.items()
+        ),
         return_exceptions=True,
     )
     for result in results:
         if isinstance(result, BaseException):
             raise result
+    # A remove returns None after confirmed removal or confirmed absence.
+    return {identity for identity, result in zip(permissions, results, strict=True) if result is not False}
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +279,7 @@ async def _mute_track_for_all_participants(
     """Mute tracks of a given source for all participants in a room. Uses asyncio.gather for concurrency."""
     label = api.TrackSource.Name(track_source).lower()
     async with _get_api() as lkapi:
-        resp = await lkapi.room.list_participants(api.ListParticipantsRequest(room=room_name))
+        resp = await _raw_list_participants(room_name, lkapi)
         tasks = []
         for participant in resp.participants:
             if except_identity and participant.identity == except_identity:

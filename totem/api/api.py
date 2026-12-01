@@ -5,9 +5,8 @@ from django.middleware.csrf import get_token
 from ninja import File, NinjaAPI, Router, Schema, Status
 from ninja.files import UploadedFile
 
-from totem.rooms.admission import AdmissionError
 from totem.rooms.livekit import LiveKitConfigurationError, LiveKitPermissionError
-from totem.rooms.schemas import AdmissionErrorResponse, ErrorCode, RoomErrorResponse
+from totem.rooms.schemas import ErrorCode, RoomErrorResponse, TransitionError
 from totem.spaces.api import router as spaces_router
 from totem.users.models import User
 from totem.users.schemas import ProfileAvatarTypeEnum, PublicUserSchema
@@ -24,28 +23,28 @@ mobile_api.add_router("/protected/", mobile_router)
 mobile_api.add_router("/auth/", auth_router)
 
 
-@mobile_api.exception_handler(AdmissionError)
-def handle_admission_error(request: HttpRequest, error: AdmissionError) -> HttpResponse:
-    return mobile_api.create_response(
-        request, AdmissionErrorResponse(code=error.code, message=str(error)).model_dump(), status=error.status
-    )
-
-
-@mobile_api.exception_handler(LiveKitPermissionError)
-def handle_livekit_error(request: HttpRequest, error: LiveKitPermissionError) -> HttpResponse:
-    timeout = error.code == "timeout"
-    body = AdmissionErrorResponse(
-        code="timeout" if timeout else "unavailable",
-        message="LiveKit did not confirm the operation; refresh admission and retry",
-        retryable=True,
-    )
-    return mobile_api.create_response(request, body.model_dump(), status=504 if timeout else 503)
+@mobile_api.exception_handler(TransitionError)
+def handle_room_error(request: HttpRequest, error: TransitionError) -> HttpResponse:
+    body = RoomErrorResponse(code=error.code, message=error.message, detail=error.detail)
+    return mobile_api.create_response(request, body.model_dump(), status=body.as_http_response().status_code)
 
 
 @mobile_api.exception_handler(LiveKitConfigurationError)
-def handle_livekit_configuration(request: HttpRequest, error: LiveKitConfigurationError) -> HttpResponse:
-    body = RoomErrorResponse(code=ErrorCode.LIVEKIT_ERROR, message="LiveKit service is not properly configured")
-    return mobile_api.create_response(request, body.model_dump(), status=500)
+@mobile_api.exception_handler(LiveKitPermissionError)
+def handle_livekit_error(
+    request: HttpRequest, error: LiveKitConfigurationError | LiveKitPermissionError
+) -> HttpResponse:
+    if isinstance(error, LiveKitConfigurationError):
+        body = RoomErrorResponse(code=ErrorCode.LIVEKIT_ERROR, message="LiveKit service is not properly configured")
+        status = 500
+    else:
+        body = RoomErrorResponse(
+            code=ErrorCode.LIVEKIT_ERROR,
+            detail=error.code,
+            message="LiveKit did not confirm the operation; refresh admission and retry",
+        )
+        status = 504 if error.code == "timeout" else 503
+    return mobile_api.create_response(request, body.model_dump(), status=status)
 
 
 class InvalidToken(Exception):

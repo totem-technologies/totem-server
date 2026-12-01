@@ -9,6 +9,7 @@ from livekit import api
 from totem.rooms import livekit
 from totem.rooms.livekit import (
     LiveKitConfigurationError,
+    apply_participant_permissions,
     create_access_token,
     disable_camera_participant,
     get_connected_participants,
@@ -135,6 +136,29 @@ def test_update_permissions_uses_precomputed_profile_without_reading_participant
         assert livekit.update_participant_permissions("room-1", "user-1", admitted=False)
     mock_lkapi.room.get_participant.assert_not_awaited()
     assert mock_lkapi.room.update_participant.await_args.args[0].permission == livekit.desired_permissions(False)
+
+
+def test_apply_participant_permissions_updates_admission_and_removes_in_batch():
+    mock_lkapi = _make_mock_lkapi()
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        confirmed = apply_participant_permissions("room-1", {"admit": True, "restrict": False, "remove": None})
+
+    assert confirmed == {"admit", "restrict", "remove"}
+    assert {
+        call.args[0].identity: call.args[0].permission for call in mock_lkapi.room.update_participant.await_args_list
+    } == {
+        "admit": livekit.desired_permissions(True),
+        "restrict": livekit.desired_permissions(False),
+    }
+    mock_lkapi.room.remove_participant.assert_awaited_once()
+    assert mock_lkapi.room.remove_participant.await_args.args[0].identity == "remove"
+
+
+def test_apply_participant_permissions_excludes_update_not_found():
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.update_participant.side_effect = api.TwirpError(code="not_found", msg="missing", status=404)
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        assert apply_participant_permissions("room-1", {"missing": True}) == set()
 
 
 def test_room_participants_returns_snapshot_and_only_missing_room_is_empty():

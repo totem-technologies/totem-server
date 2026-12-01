@@ -9,11 +9,14 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Literal, Optional, Union
+from typing import TYPE_CHECKING, Annotated, Literal, Optional, Union
 from uuid import UUID
 
 from ninja import Field, Schema, Status
 from pydantic import ConfigDict
+
+if TYPE_CHECKING:
+    from totem.users.schemas import PublicUserSchema
 
 MAX_PROMPT_LENGTH = 2000
 
@@ -46,6 +49,7 @@ class ErrorCode(str, Enum):
     NOT_CURRENT_SPEAKER = "not_current_speaker"
     NOT_NEXT_SPEAKER = "not_next_speaker"
     BANNED = "banned"
+    PERMANENTLY_DECLINED = "permanently_declined"
 
     # Invalid state transitions
     INVALID_TRANSITION = "invalid_transition"
@@ -59,9 +63,13 @@ class ErrorCode(str, Enum):
 
     # Concurrency
     STALE_VERSION = "stale_version"
+    STALE_REQUEST = "stale_request"
 
     # Join
     NOT_JOINABLE = "not_joinable"
+    ADMISSION_FULL = "admission_full"
+    WAITING_FULL = "waiting_full"
+    ROOM_FULL = "room_full"
 
     # LiveKit
     LIVEKIT_ERROR = "livekit_error"
@@ -258,6 +266,22 @@ class AdmissionView(Schema):
     expires_at: datetime | None = None
 
 
+class AdmissionEntry(Schema):
+    user: PublicUserSchema
+    request_id: UUID
+    reason: Literal["requires_reapproval"] | None = None
+    requested_at: datetime | None = None
+    expires_at: datetime | None = None
+
+
+class AdmissionSnapshot(Schema):
+    approval_required: bool
+    waiting: list[AdmissionEntry]
+    permanently_declined: list[AdmissionEntry]
+    admitted: list[str]
+    capacity: int
+
+
 class JoinResponse(Schema):
     """Token for connecting to a LiveKit room."""
 
@@ -276,7 +300,7 @@ class RoomErrorResponse(Schema):
     message: str
     detail: Optional[str] = None
 
-    def as_http_response(self) -> tuple[int, RoomErrorResponse]:
+    def as_http_response(self) -> Status[RoomErrorResponse]:
         """Map error codes to HTTP statuses. Defaults to 400."""
         match self.code:
             case (
@@ -286,12 +310,19 @@ class RoomErrorResponse(Schema):
                 | ErrorCode.NOT_NEXT_SPEAKER
                 | ErrorCode.NOT_JOINABLE
                 | ErrorCode.BANNED
+                | ErrorCode.PERMANENTLY_DECLINED
                 | ErrorCode.ROOM_ALREADY_ENDED
             ):
                 return Status(403, self)
             case ErrorCode.NOT_FOUND:
                 return Status(404, self)
-            case ErrorCode.STALE_VERSION:
+            case (
+                ErrorCode.STALE_VERSION
+                | ErrorCode.STALE_REQUEST
+                | ErrorCode.ADMISSION_FULL
+                | ErrorCode.WAITING_FULL
+                | ErrorCode.ROOM_FULL
+            ):
                 return Status(409, self)
             case ErrorCode.LIVEKIT_ERROR:
                 return Status(500, self)
@@ -323,55 +354,6 @@ class TransitionError(Exception):
         super().__init__(message)
 
 
-class AdmissionUser(Schema):
-    slug: str
-    name: str
-    profile_avatar_type: str
-    profile_avatar_seed: UUID
-    profile_image: str | None = None
-
-
-class AdmissionEntry(Schema):
-    user: AdmissionUser
-    request_id: UUID
-    reason: Literal["requires_reapproval"] | None = None
-    requested_at: datetime | None = None
-    expires_at: datetime | None = None
-
-
-class AdmissionSnapshot(Schema):
-    approval_required: bool
-    waiting: list[AdmissionEntry]
-    permanently_declined: list[AdmissionEntry]
-    admitted: list[str]
-    capacity: int
-
-
 class AdmissionDecisionInput(Schema):
-    decision: Literal["approve", "decline", "permanently_decline"]
-
-
-class AdmissionSettings(Schema):
-    approval_required: bool
-
-
-class AdmissionSelection(Schema):
-    request_ids: list[UUID]
-
-
-class AdmissionRequestInput(Schema):
-    request_id: UUID
-
-
-class AdmissionSyncInput(Schema):
-    identity: str | None = None
-
-
-class AdmissionSyncResult(Schema):
-    enforcement: Literal["applied", "not_connected"]
-
-
-class AdmissionErrorResponse(Schema):
-    code: str
-    message: str
-    retryable: bool = False
+    request_ids: list[UUID] = Field(min_length=1, max_length=50)
+    decision: Literal["approve", "decline", "permanently_decline", "allow"]
