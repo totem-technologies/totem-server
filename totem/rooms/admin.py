@@ -117,8 +117,11 @@ class RoomAdmin(StaleDataCheckAdminMixin, admin.ModelAdmin):
         with transaction.atomic():
             # The Session lock serializes this save with room events and prompt edits.
             session = Session.objects.select_for_update().get(pk=obj.session_id)
-            original_status = Room.objects.values_list("status", flat=True).get(pk=obj.pk) if change else None
-            obj.approval_required = Room.objects.values_list("approval_required", flat=True).get(pk=obj.pk)
+            original_status, obj.approval_required = Room.objects.values_list("status", "approval_required").get(
+                pk=obj.pk
+            )
+            if not change:
+                original_status = None
             super().save_model(request, obj, form, change)
             if (
                 session.space.meeting_provider == session.space.MeetingProviderChoices.LIVEKIT

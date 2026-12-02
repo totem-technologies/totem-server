@@ -31,9 +31,7 @@ def upcoming_sessions_queryset(user: User | None = None) -> SessionQuerySet:
     Sessions stay visible until they end (even when full) so attendees can
     find them.
     """
-    return (
-        Session.objects.visible_to(user).not_ended().order_by("start").prefetch_related("attendees", "joined", "room")
-    )
+    return Session.objects.visible_to(user).not_ended().order_by("start").prefetch_related("attendees", "joined")
 
 
 def get_upcoming_spaces_list(
@@ -143,7 +141,7 @@ def spaces_summary_data(user: User) -> SpacesSummary:
         Session.objects.visible_to(user)
         .filter(attendees=user)
         .not_ended()
-        .select_related("space", "room")
+        .select_related("space")
         .prefetch_related(
             "space__author",
             author_circle_count_prefetch("space__author"),

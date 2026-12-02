@@ -28,7 +28,7 @@ class Migration(migrations.Migration):
                 ('decision', models.CharField(choices=[('none', 'None'), ('admitted', 'Admitted'), ('revoked', 'Revoked'), ('blocked', 'Blocked')], default='none', max_length=24)),
                 ('request_id', models.UUIDField(null=True, unique=True)),
                 ('requested_at', models.DateTimeField(null=True)),
-                ('last_token_issued_at', models.DateTimeField(null=True)),
+
                 ('request_outcome', models.CharField(blank=True, choices=[('declined', 'Declined'), ('cancelled', 'Cancelled')], max_length=12)),
                 ('session', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='admissions', to='spaces.session')),
                 ('user', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='session_admissions', to=settings.AUTH_USER_MODEL)),

@@ -148,7 +148,7 @@ class SessionAdmission(BaseModel):
     decision = models.CharField(max_length=24, choices=AdmissionDecision.choices, default=AdmissionDecision.NONE)
     request_id = models.UUIDField(null=True, unique=True)
     requested_at = models.DateTimeField(null=True)
-    last_token_issued_at = models.DateTimeField(null=True)
+
     request_outcome = models.CharField(max_length=12, choices=RequestOutcome.choices, blank=True)
 
     class Meta:  # pyright: ignore[reportIncompatibleVariableOverride]

@@ -67,9 +67,6 @@ class ErrorCode(str, Enum):
 
     # Join
     NOT_JOINABLE = "not_joinable"
-    ADMISSION_FULL = "admission_full"
-    WAITING_FULL = "waiting_full"
-    ROOM_FULL = "room_full"
 
     # LiveKit
     LIVEKIT_ERROR = "livekit_error"
@@ -261,6 +258,7 @@ class EventRequest(Schema):
 
 class AdmissionView(Schema):
     state: Literal["not_waiting", "waiting", "admitted", "blocked", "closed"]
+    # EligibilityReason or RequestOutcome, plus requires_reapproval, expired, or revoked.
     reason: str | None = None
     request_id: UUID | None = None
     expires_at: datetime | None = None
@@ -279,7 +277,6 @@ class AdmissionSnapshot(Schema):
     waiting: list[AdmissionEntry]
     permanently_declined: list[AdmissionEntry]
     admitted: list[str]
-    capacity: int
 
 
 class JoinResponse(Schema):
@@ -316,13 +313,7 @@ class RoomErrorResponse(Schema):
                 return Status(403, self)
             case ErrorCode.NOT_FOUND:
                 return Status(404, self)
-            case (
-                ErrorCode.STALE_VERSION
-                | ErrorCode.STALE_REQUEST
-                | ErrorCode.ADMISSION_FULL
-                | ErrorCode.WAITING_FULL
-                | ErrorCode.ROOM_FULL
-            ):
+            case ErrorCode.STALE_VERSION | ErrorCode.STALE_REQUEST:
                 return Status(409, self)
             case ErrorCode.LIVEKIT_ERROR:
                 return Status(500, self)

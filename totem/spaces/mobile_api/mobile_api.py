@@ -219,7 +219,7 @@ def post_session_feedback(request: HttpRequest, event_slug: str, payload: Sessio
 def get_sessions_history(request: HttpRequest):
     user: User = request.user  # type: ignore
 
-    session_history = Session.objects.history_for(user).prefetch_related("attendees", "joined", "room")[0:10]
+    session_history = Session.objects.history_for(user)[0:10]
     return [session_detail_schema(session, user) for session in session_history]
 
 

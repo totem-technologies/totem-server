@@ -25,7 +25,6 @@ def upcoming_recommended_sessions(user: User | None, categories: list[str] | Non
         .prefetch_related(
             "attendees",
             "joined",
-            "room",
             "space__author",
             author_circle_count_prefetch("space__author"),
             "space__categories",

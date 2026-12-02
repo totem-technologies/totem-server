@@ -62,8 +62,8 @@ from .schemas import (
 )
 from .state_machine import apply_event, prune_participant, record_join
 
+# rooms.schemas loads before Django's model registry is ready.
 AdmissionEntry.model_rebuild(_types_namespace={"PublicUserSchema": PublicUserSchema})
-AdmissionSnapshot.model_rebuild()
 
 router = Router(tags=["rooms"])
 logger = logging.getLogger(__name__)
@@ -278,11 +278,7 @@ def join_room(
             if not admitted:
                 if not deadline:
                     entry.request_id, entry.requested_at, entry.request_outcome = uuid4(), now, ""
-                if (
-                    not room.approval_required
-                    and entry.decision == AdmissionDecision.NONE
-                    and admission.remaining_seats(session)
-                ):
+                if not room.approval_required and entry.decision == AdmissionDecision.NONE:
                     entry.decision = AdmissionDecision.ADMITTED
                     admitted = True
                 entry.save()
@@ -290,18 +286,7 @@ def join_room(
             if original_admission != (entry.decision, entry.request_id, entry.requested_at, entry.request_outcome):
                 admission.notify_changed(session)
 
-            limit = admission.connection_limit(session, user.slug, connected, admitted=admitted)
-            if limit is not None:
-                # Keep the waiting request even when no transport slot is available.
-                message = (
-                    "Waiting connections are full; your request is queued"
-                    if limit == ErrorCode.WAITING_FULL
-                    else "LiveKit connection capacity is full"
-                )
-                return RoomErrorResponse(code=limit, message=message).as_http_response()
             token = create_access_token(user, session.slug, admitted=admitted)
-            entry.last_token_issued_at = timezone.now()
-            entry.save()
             response = JoinResponse(
                 token=token, is_already_present=user.slug in connected, admission=admission.view(session, user, entry)
             )
@@ -490,8 +475,12 @@ def get_admission(request: HttpRequest, session_slug: str) -> AdmissionSnapshot 
         )
         return AdmissionSnapshot(
             approval_required=session.room.approval_required if getattr(session, "room", None) else True,
-            capacity=admission.admission_capacity(session),
-            admitted=sorted(admission.reserved_seats(session)),
+            admitted=sorted(
+                {admission.keeper_identity(session)}
+                | set(
+                    session.admissions.filter(decision=AdmissionDecision.ADMITTED).values_list("user__slug", flat=True)
+                )
+            ),
             waiting=[
                 AdmissionEntry(
                     user=PublicUserSchema.model_validate(entry.user),
@@ -584,8 +573,7 @@ def decide(
                 }
                 ids = admission.approve(session, entries)
                 changed = bool(ids - previously_admitted)
-                if len(entries) == 1 and not ids:
-                    raise TransitionError(ErrorCode.ADMISSION_FULL, "The session has no unreserved admission seats")
+
             else:
                 for entry in entries:
                     if action == AdmissionAction.ALLOW:

@@ -105,8 +105,7 @@ async def publish_state(room_name: str, state: RoomState) -> None:
 
 ROOM_EMPTY_TIMEOUT_SECONDS = 60 * 60  # 1 hour
 MAX_PARTICIPANTS = 10
-WAITING_CONNECTION_LIMIT = 5
-ENFORCED_MAX_PARTICIPANTS = MAX_PARTICIPANTS + WAITING_CONNECTION_LIMIT
+
 ACCESS_TOKEN_TTL_SECONDS = 60
 PERMISSION_UPDATE_TIMEOUT_SECONDS = 5
 
@@ -214,7 +213,7 @@ def create_access_token(user: User, room_name: str, *, admitted: bool) -> str:
             config=api.RoomConfiguration(
                 name=room_name,
                 empty_timeout=ROOM_EMPTY_TIMEOUT_SECONDS,
-                max_participants=ENFORCED_MAX_PARTICIPANTS,
+                max_participants=MAX_PARTICIPANTS,
             )
         )
     )

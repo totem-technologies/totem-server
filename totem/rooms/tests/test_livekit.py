@@ -122,6 +122,7 @@ def test_access_token_has_admission_profile_and_short_ttl():
     assert claims["video"]["canPublish"] is False
     assert claims["video"]["canSubscribe"] is False
     assert claims["video"]["canPublishData"] is False
+    assert claims["roomConfig"]["maxParticipants"] == 10
 
 
 def test_participant_has_access_requires_active_and_effective_permissions():
@@ -192,7 +193,75 @@ def test_apply_participant_permissions_updates_admission_and_removes_in_batch():
         "restrict": livekit.desired_permissions(False),
     }
     mock_lkapi.room.remove_participant.assert_awaited_once()
-    assert mock_lkapi.room.remove_participant.await_args.args[0].identity == "remove"
+    removal = mock_lkapi.room.remove_participant.await_args.args[0]
+    assert removal.identity == "remove"
+    assert removal.revoke_token_ts > 0
+    notice = mock_lkapi.room.send_data.await_args.args[0]
+    assert list(notice.destination_identities) == ["remove"]
+    assert notice.topic == "lk-participant-removed-topic"
+    assert mock_lkapi.__aexit__.await_count == 4
+
+
+def test_apply_participant_permissions_waits_for_other_operations_after_failure():
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.return_value = SimpleNamespace(
+        participants=[
+            api.ParticipantInfo(identity=identity, state=api.ParticipantInfo.ACTIVE) for identity in ("fail", "succeed")
+        ]
+    )
+    completed = []
+
+    async def update(request):
+        if request.identity == "fail":
+            raise api.TwirpError(code="unavailable", msg="offline", status=503)
+        await asyncio.sleep(0.01)
+        completed.append(request.identity)
+
+    mock_lkapi.room.update_participant.side_effect = update
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        with pytest.raises(livekit.LiveKitPermissionError) as error:
+            apply_participant_permissions("room-1", {"fail": True, "succeed": True})
+    assert error.value.code == "unavailable"
+    assert completed == ["succeed"]
+    assert mock_lkapi.__aexit__.await_count == 3
+
+
+def test_apply_participant_permissions_timeout_waits_for_other_operations():
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.return_value = SimpleNamespace(
+        participants=[
+            api.ParticipantInfo(identity=identity, state=api.ParticipantInfo.ACTIVE) for identity in ("slow", "succeed")
+        ]
+    )
+    completed = []
+
+    async def update(request):
+        if request.identity == "slow":
+            await asyncio.sleep(1)
+        else:
+            await asyncio.sleep(0.005)
+            completed.append(request.identity)
+
+    mock_lkapi.room.update_participant.side_effect = update
+    with (
+        patch("totem.rooms.livekit._get_api", return_value=mock_lkapi),
+        patch("totem.rooms.livekit.PERMISSION_UPDATE_TIMEOUT_SECONDS", 0.05),
+        pytest.raises(livekit.LiveKitPermissionError) as error,
+    ):
+        apply_participant_permissions("room-1", {"slow": True, "succeed": True})
+    assert error.value.code == "timeout"
+    assert completed == ["succeed"]
+    assert mock_lkapi.__aexit__.await_count == 3
+
+
+def test_apply_participant_permissions_confirms_absent_removal():
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.remove_participant.side_effect = api.TwirpError(code="not_found", msg="missing", status=404)
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        assert apply_participant_permissions("room-1", {"missing": None}) == {"missing"}
+    mock_lkapi.room.list_participants.assert_not_awaited()
+    assert mock_lkapi.room.remove_participant.await_args.args[0].revoke_token_ts > 0
+    mock_lkapi.__aexit__.assert_awaited_once()
 
 
 def test_apply_participant_permissions_skips_unchanged_profiles_and_batches_mismatches():
