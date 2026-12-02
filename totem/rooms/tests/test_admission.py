@@ -269,6 +269,69 @@ class TestAdmission:
                 assert client.post(f"{base}/admission/sync?identity={member.slug}").status_code == 204
                 assert list(session.joined.all()) == [member]
 
+    def test_temporary_decline_removes_before_retry_and_fences_stale_request(self, django_capture_on_commit_callbacks):
+        from totem.rooms import admission
+        from totem.rooms.schemas import RemoveReason, TransitionError
+
+        client, keeper, member, base = self.client, self.keeper, self.member, self.base
+        presence = self.presence
+        request_id = join(client, base, member).json()["admission"]["request_id"]
+        presence[member.slug] = api.ParticipantInfo(
+            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+        )
+        effects = []
+
+        def remove(room, identity, *, reason):
+            effects.append(("remove", room, identity, reason))
+            presence.pop(identity, None)
+
+        publish = Mock(side_effect=lambda room: effects.append(("notify", room)))
+        with (
+            patch("totem.rooms.admission.remove_participant", remove),
+            patch("totem.rooms.admission.publish_admission_change", publish),
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            response = decide(client, base, keeper, request_id, AdmissionAction.DECLINE)
+
+        assert response.status_code == 204
+        entry = admission.admission_for(self.session, member)
+        assert entry.request_outcome == "declined"
+        assert entry.decision == "none"
+        assert [effect[0] for effect in effects] == ["remove", "notify"]
+        assert effects[0][3].value == "declined"
+        assert member.slug not in presence
+
+        assert decide(client, base, keeper, request_id, AdmissionAction.DECLINE).status_code == 409
+        restarted = join(client, base, member)
+        assert restarted.status_code == 200
+        assert restarted.json()["is_already_present"] is False
+        new_request_id = restarted.json()["admission"]["request_id"]
+        assert new_request_id != request_id
+
+        with pytest.raises(TransitionError):
+            admission.remove_revoked(self.session.slug, keeper, member.slug, RemoveReason.REMOVE, request_id)
+        assert [effect[0] for effect in effects] == ["remove", "notify"]
+
+    def test_temporary_decline_livekit_failure_keeps_decline_and_returns_error(self):
+        from totem.rooms.admission import admission_for
+
+        request_id = join(self.client, self.base, self.member).json()["admission"]["request_id"]
+
+        def fail(*args, **kwargs):
+            raise LiveKitPermissionError("unavailable", "try again")
+
+        with patch("totem.rooms.admission.remove_participant", fail):
+            response = decide(self.client, self.base, self.keeper, request_id, AdmissionAction.DECLINE)
+
+        assert (response.status_code, response.json()["code"], response.json()["detail"]) == (
+            503,
+            "livekit_error",
+            "unavailable",
+        )
+        entry = admission_for(self.session, self.member)
+        assert entry.request_outcome == "declined"
+        assert entry.decision == "none"
+
     @pytest.mark.parametrize("decision", [AdmissionAction.DECLINE, AdmissionAction.PERMANENTLY_DECLINE])
     def test_declined_request_can_be_restarted_without_request_id(self, decision: AdmissionAction):
         with patch("totem.rooms.admission.apply_participant_permissions", lambda *args: set()):

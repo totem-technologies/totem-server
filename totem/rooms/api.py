@@ -557,6 +557,7 @@ def decide(
         user: User = request.user  # type: ignore
         action = body.decision
         ids = set(body.request_ids)
+        livekit_error: LiveKitConfigurationError | LiveKitPermissionError | None = None
         with transaction.atomic():
             session = admission.get_session(session_slug, lock=True)
             admission.require_keeper(session, user)
@@ -591,6 +592,16 @@ def decide(
                         entry.request_outcome = RequestOutcome.DECLINED
                     entry.save(update_fields=["decision", "request_outcome", "date_modified"])
                     changed = True
+                    if action == AdmissionAction.DECLINE:
+                        if entry.request_id is None:
+                            raise TransitionError(ErrorCode.STALE_REQUEST, "This is no longer the current request")
+                        # Keep the Session lock until LiveKit removal finishes so a retry cannot race it.
+                        try:
+                            admission.remove_revoked(
+                                session_slug, user, entry.user.slug, RemoveReason.DECLINED, entry.request_id
+                            )
+                        except (LiveKitConfigurationError, LiveKitPermissionError) as error:
+                            livekit_error = livekit_error or error
             if changed and action != AdmissionAction.APPROVE:
                 admission.notify_changed(session)
 
@@ -602,6 +613,8 @@ def decide(
                     admission.notify_changed(session)
         elif action == AdmissionAction.PERMANENTLY_DECLINE:
             admission.enforce_decisions(session_slug, user, ids, AdmissionDecision.BLOCKED)
+        if livekit_error is not None:
+            raise livekit_error
         return Status(204, None)
     except TransitionError as error:
         return RoomErrorResponse(code=error.code, message=error.message, detail=error.detail).as_http_response()

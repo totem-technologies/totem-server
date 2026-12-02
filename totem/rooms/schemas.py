@@ -84,6 +84,7 @@ class EndReason(str, Enum):
 class RemoveReason(str, Enum):
     REMOVE = "remove"
     BAN = "ban"
+    DECLINED = "declined"
 
 
 # ---------------------------------------------------------------------------
