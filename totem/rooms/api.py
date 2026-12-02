@@ -40,6 +40,7 @@ from .livekit import (
 from .models import AdmissionDecision, RequestOutcome, Room, SessionAdmission
 from .schemas import (
     AcceptStickEvent,
+    AdmissionAction,
     AdmissionDecisionInput,
     AdmissionEntry,
     AdmissionSnapshot,
@@ -536,8 +537,6 @@ def update_settings(
                 ]
                 newly_approved = admission.approve(session, waiting)
                 admission_changed = admission_changed or bool(newly_approved)
-            if admission_changed:
-                admission.notify_changed(session)
             selected = set()
             if not approval_required:
                 selected = {
@@ -549,7 +548,11 @@ def update_settings(
                 }
                 selected.update(newly_approved)
 
-        admission.enforce_decisions(session_slug, user, selected, AdmissionDecision.ADMITTED)
+        try:
+            admission.enforce_decisions(session_slug, user, selected, AdmissionDecision.ADMITTED)
+        finally:
+            if admission_changed:
+                admission.notify_changed(session)
         return Status(204, None)
     except TransitionError as error:
         return RoomErrorResponse(code=error.code, message=error.message, detail=error.detail).as_http_response()
@@ -570,7 +573,7 @@ def decide(
             admission.require_keeper(session, user)
             entries = admission.selected_requests(session, ids)
             changed = False
-            if action == "approve":
+            if action == AdmissionAction.APPROVE:
                 for entry in entries:
                     if entry.decision == AdmissionDecision.ADMITTED:
                         admission.require_eligible(session, entry.user, entry.decision)
@@ -585,27 +588,31 @@ def decide(
                     raise TransitionError(ErrorCode.ADMISSION_FULL, "The session has no unreserved admission seats")
             else:
                 for entry in entries:
-                    if action == "allow":
+                    if action == AdmissionAction.ALLOW:
                         if entry.decision != AdmissionDecision.BLOCKED:
                             raise TransitionError(
                                 ErrorCode.STALE_REQUEST, "The participant is no longer permanently declined"
                             )
                         entry.decision = AdmissionDecision.NONE
-                    elif action == "permanently_decline" and entry.decision == AdmissionDecision.BLOCKED:
+                    elif action == AdmissionAction.PERMANENTLY_DECLINE and entry.decision == AdmissionDecision.BLOCKED:
                         continue
                     else:
                         admission.require_waiting(session, entry)
-                        if action == "permanently_decline":
+                        if action == AdmissionAction.PERMANENTLY_DECLINE:
                             entry.decision = AdmissionDecision.BLOCKED
                         entry.request_outcome = RequestOutcome.DECLINED
                     entry.save(update_fields=["decision", "request_outcome", "date_modified"])
                     changed = True
-            if changed:
+            if changed and action != AdmissionAction.APPROVE:
                 admission.notify_changed(session)
 
-        if action == "approve":
-            admission.enforce_decisions(session_slug, user, ids, AdmissionDecision.ADMITTED)
-        elif action == "permanently_decline":
+        if action == AdmissionAction.APPROVE:
+            try:
+                admission.enforce_decisions(session_slug, user, ids, AdmissionDecision.ADMITTED)
+            finally:
+                if changed:
+                    admission.notify_changed(session)
+        elif action == AdmissionAction.PERMANENTLY_DECLINE:
             admission.enforce_decisions(session_slug, user, ids, AdmissionDecision.BLOCKED)
         return Status(204, None)
     except TransitionError as error:

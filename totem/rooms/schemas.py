@@ -354,6 +354,13 @@ class TransitionError(Exception):
         super().__init__(message)
 
 
+class AdmissionAction(str, Enum):
+    APPROVE = "approve"
+    DECLINE = "decline"
+    PERMANENTLY_DECLINE = "permanently_decline"
+    ALLOW = "allow"
+
+
 class AdmissionDecisionInput(Schema):
     request_ids: list[UUID] = Field(min_length=1, max_length=50)
-    decision: Literal["approve", "decline", "permanently_decline", "allow"]
+    decision: AdmissionAction
