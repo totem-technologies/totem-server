@@ -168,20 +168,20 @@ def test_sync_permissions_returns_none_for_confirmed_absence():
     mock_lkapi.room.update_participant.assert_not_awaited()
 
 
-def test_update_permissions_uses_precomputed_profile_without_reading_participant():
-    mock_lkapi = _make_mock_lkapi()
-    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
-        assert livekit.update_participant_permissions("room-1", "user-1", admitted=False)
-    mock_lkapi.room.get_participant.assert_not_awaited()
-    assert mock_lkapi.room.update_participant.await_args.args[0].permission == livekit.desired_permissions(False)
-
-
 def test_apply_participant_permissions_updates_admission_and_removes_in_batch():
     mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.return_value = SimpleNamespace(
+        participants=[
+            api.ParticipantInfo(identity=identity, state=api.ParticipantInfo.State.ACTIVE)
+            for identity in ("admit", "restrict", "remove")
+        ]
+    )
     with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
         confirmed = apply_participant_permissions("room-1", {"admit": True, "restrict": False, "remove": None})
 
     assert confirmed == {"admit", "restrict", "remove"}
+    mock_lkapi.room.list_participants.assert_awaited_once()
+    mock_lkapi.room.get_participant.assert_not_awaited()
     assert {
         call.args[0].identity: call.args[0].permission for call in mock_lkapi.room.update_participant.await_args_list
     } == {
@@ -192,11 +192,103 @@ def test_apply_participant_permissions_updates_admission_and_removes_in_batch():
     assert mock_lkapi.room.remove_participant.await_args.args[0].identity == "remove"
 
 
-def test_apply_participant_permissions_excludes_update_not_found():
+def test_apply_participant_permissions_skips_unchanged_profiles_and_batches_mismatches():
+    unchanged = api.ParticipantInfo(
+        identity="unchanged", state=api.ParticipantInfo.State.ACTIVE, permission=livekit.desired_permissions(True)
+    )
+    mismatched = api.ParticipantInfo(
+        identity="mismatched", state=api.ParticipantInfo.State.ACTIVE, permission=livekit.desired_permissions(True)
+    )
     mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.return_value = SimpleNamespace(participants=[unchanged, mismatched])
+    updated = api.ParticipantInfo(
+        identity="mismatched", state=api.ParticipantInfo.State.ACTIVE, permission=livekit.desired_permissions(False)
+    )
+    mock_lkapi.room.update_participant.return_value = updated
+
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        confirmed = apply_participant_permissions("room-1", {"unchanged": True, "mismatched": False})
+
+    assert confirmed == {"unchanged", "mismatched"}
+    mock_lkapi.room.list_participants.assert_awaited_once()
+    mock_lkapi.room.get_participant.assert_not_awaited()
+    mock_lkapi.room.update_participant.assert_awaited_once()
+    assert mock_lkapi.room.update_participant.await_args.args[0].identity == "mismatched"
+    assert mock_lkapi.room.update_participant.await_args.args[0].permission == livekit.desired_permissions(False)
+
+
+def test_apply_participant_permissions_retry_only_updates_remaining_mismatch():
+    participants = {
+        identity: api.ParticipantInfo(
+            identity=identity, state=api.ParticipantInfo.ACTIVE, permission=livekit.desired_permissions(False)
+        )
+        for identity in ("first", "second")
+    }
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.return_value = SimpleNamespace(participants=list(participants.values()))
+    attempts = []
+
+    async def update(request):
+        attempts.append(request.identity)
+        if request.identity == "second" and attempts.count("second") == 1:
+            raise api.TwirpError(code="unavailable", msg="offline", status=503)
+        participants[request.identity].permission.CopyFrom(request.permission)
+        return participants[request.identity]
+
+    mock_lkapi.room.update_participant.side_effect = update
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        with pytest.raises(livekit.LiveKitPermissionError):
+            apply_participant_permissions("room-1", {"first": True, "second": True})
+        assert apply_participant_permissions("room-1", {"first": True, "second": True}) == {"first", "second"}
+
+    assert attempts.count("first") == 1
+    assert attempts.count("second") == 2
+
+
+def test_apply_participant_permissions_detects_any_permission_field_difference():
+    current_permission = livekit.desired_permissions(True)
+    current_permission.can_update_metadata = True
+    participant = api.ParticipantInfo(
+        identity="user-1", state=api.ParticipantInfo.State.ACTIVE, permission=current_permission
+    )
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.return_value = SimpleNamespace(participants=[participant])
+
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        confirmed = apply_participant_permissions("room-1", {"user-1": True})
+
+    assert confirmed == {"user-1"}
+    mock_lkapi.room.list_participants.assert_awaited_once()
+    mock_lkapi.room.get_participant.assert_not_awaited()
+    mock_lkapi.room.update_participant.assert_awaited_once()
+    assert mock_lkapi.room.update_participant.await_args.args[0].permission == livekit.desired_permissions(True)
+
+
+def test_apply_participant_permissions_omits_disconnected_and_absent_participants():
+    disconnected = api.ParticipantInfo(identity="disconnected", state=api.ParticipantInfo.State.DISCONNECTED)
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.return_value = SimpleNamespace(participants=[disconnected])
+
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        confirmed = apply_participant_permissions("room-1", {"disconnected": True, "absent": False})
+
+    assert confirmed == set()
+    mock_lkapi.room.list_participants.assert_awaited_once()
+    mock_lkapi.room.get_participant.assert_not_awaited()
+    mock_lkapi.room.update_participant.assert_not_awaited()
+    mock_lkapi.room.remove_participant.assert_not_awaited()
+
+
+def test_apply_participant_permissions_excludes_update_not_found_after_snapshot():
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.list_participants.return_value = SimpleNamespace(
+        participants=[api.ParticipantInfo(identity="missing", state=api.ParticipantInfo.State.ACTIVE)]
+    )
     mock_lkapi.room.update_participant.side_effect = api.TwirpError(code="not_found", msg="missing", status=404)
     with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
         assert apply_participant_permissions("room-1", {"missing": True}) == set()
+    mock_lkapi.room.list_participants.assert_awaited_once()
+    mock_lkapi.room.update_participant.assert_awaited_once()
 
 
 def test_room_participants_returns_snapshot_and_only_missing_room_is_empty():

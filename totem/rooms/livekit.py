@@ -237,7 +237,8 @@ async def _update_participant_permissions(room_name: str, identity: str, *, admi
     return True
 
 
-update_participant_permissions = async_to_sync(_update_participant_permissions)
+def _permissions_match(participant: api.ParticipantInfo, admitted: bool) -> bool:
+    return participant.HasField("permission") and participant.permission == desired_permissions(admitted)
 
 
 @async_to_sync
@@ -249,10 +250,11 @@ async def sync_participant_permissions(room_name: str, identity: str, *, admitte
             )
             if participant.state == api.ParticipantInfo.State.DISCONNECTED:
                 return None
-            permission = desired_permissions(admitted)
-            if not participant.HasField("permission") or participant.permission != permission:
+            if not _permissions_match(participant, admitted):
                 participant = await lkapi.room.update_participant(
-                    api.UpdateParticipantRequest(room=room_name, identity=identity, permission=permission)
+                    api.UpdateParticipantRequest(
+                        room=room_name, identity=identity, permission=desired_permissions(admitted)
+                    )
                 )
             return participant
     except LiveKitPermissionError as exc:
@@ -264,12 +266,25 @@ async def sync_participant_permissions(room_name: str, identity: str, *, admitte
 @async_to_sync
 async def apply_participant_permissions(room_name: str, permissions: dict[str, bool | None]) -> set[str]:
     """Run bounded effects together, keeping the Session lock until they all finish."""
+    participants = (
+        await _list_participants(room_name) if any(value is not None for value in permissions.values()) else {}
+    )
+    confirmed = {
+        identity
+        for identity, admitted in permissions.items()
+        if admitted is not None and identity in participants and _permissions_match(participants[identity], admitted)
+    }
+    pending = {
+        identity: admitted
+        for identity, admitted in permissions.items()
+        if admitted is None or (identity in participants and identity not in confirmed)
+    }
     results = await asyncio.gather(
         *(
             _remove_participant(room_name, identity)
             if admitted is None
             else _update_participant_permissions(room_name, identity, admitted=admitted)
-            for identity, admitted in permissions.items()
+            for identity, admitted in pending.items()
         ),
         return_exceptions=True,
     )
@@ -277,7 +292,7 @@ async def apply_participant_permissions(room_name: str, permissions: dict[str, b
         if isinstance(result, BaseException):
             raise result
     # A remove returns None after confirmed removal or confirmed absence.
-    return {identity for identity, result in zip(permissions, results, strict=True) if result is not False}
+    return confirmed | {identity for identity, result in zip(pending, results, strict=True) if result is not False}
 
 
 # ---------------------------------------------------------------------------

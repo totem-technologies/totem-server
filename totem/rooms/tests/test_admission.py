@@ -865,6 +865,82 @@ class TestAdmission:
         apply.assert_called_once_with(session.slug, {member.slug: True, other.slug: True})
         assert [entry["request_id"] for entry in client.get(f"{base}/admission").json()["waiting"]] == [new_request]
 
+    def test_enabling_approval_does_not_touch_livekit(self, monkeypatch: pytest.MonkeyPatch):
+        client, keeper, base = self.client, self.keeper, self.base
+        _authenticate(client, keeper)
+        assert client.patch(f"{base}/admission/settings?approval_required=false").status_code == 204
+        assert join(client, base, self.member).json()["admission"]["state"] == "admitted"
+        get_api = Mock(side_effect=AssertionError("settings change must not call LiveKit"))
+        monkeypatch.setattr("totem.rooms.livekit._get_api", get_api)
+        _authenticate(client, keeper)
+
+        response = client.patch(f"{base}/admission/settings?approval_required=true")
+
+        assert response.status_code == 204
+        get_api.assert_not_called()
+
+    def test_disabling_approval_batches_repairs_and_preserves_revocation(self, monkeypatch: pytest.MonkeyPatch):
+        client, session, keeper, member, other, base = (
+            self.client,
+            self.session,
+            self.keeper,
+            self.member,
+            self.other,
+            self.base,
+        )
+        monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", Mock(return_value=set()))
+        member_request = join(client, base, member).json()["admission"]["request_id"]
+        assert decide(client, base, keeper, member_request, AdmissionAction.APPROVE).status_code == 204
+        revoked = UserFactory()
+        session.attendees.add(revoked)
+        revoked_request = join(client, base, revoked).json()["admission"]
+        _authenticate(client, keeper)
+        assert (
+            client.post(
+                f"{base}/remove/{revoked.slug}", query_params={"request_id": revoked_request["request_id"]}
+            ).status_code
+            == 200
+        )
+        revoked_waiting = join(client, base, revoked).json()["admission"]
+        assert revoked_waiting["reason"] == "requires_reapproval"
+        join(client, base, other)
+
+        from totem.rooms.livekit import apply_participant_permissions
+
+        monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", apply_participant_permissions)
+        restricted = api.ParticipantInfo(
+            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+        )
+        correct = api.ParticipantInfo(
+            identity=other.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+        )
+        stale = api.ParticipantInfo(
+            identity=revoked.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+        )
+        lkapi = MagicMock()
+        lkapi.__aenter__ = AsyncMock(return_value=lkapi)
+        lkapi.__aexit__ = AsyncMock(return_value=False)
+        lkapi.room.list_participants = AsyncMock(
+            return_value=api.ListParticipantsResponse(participants=[restricted, correct, stale])
+        )
+        lkapi.room.get_participant = AsyncMock()
+        lkapi.room.update_participant = AsyncMock()
+        monkeypatch.setattr("totem.rooms.livekit._get_api", Mock(return_value=lkapi))
+
+        _authenticate(client, keeper)
+        response = client.patch(f"{base}/admission/settings?approval_required=false")
+
+        assert response.status_code == 204
+        lkapi.room.list_participants.assert_awaited_once()
+        lkapi.room.get_participant.assert_not_awaited()
+        lkapi.room.update_participant.assert_awaited_once()
+        update = lkapi.room.update_participant.await_args.args[0]
+        assert update.room == session.slug
+        assert update.identity == member.slug
+        assert update.permission == desired_permissions(True)
+        assert session.admissions.get(user=member).decision == "admitted"
+        assert session.admissions.get(user=revoked).decision == "revoked"
+
     def test_settings_retry_reapplies_committed_admission(self, monkeypatch: pytest.MonkeyPatch):
         client = self.client
         session = self.session
