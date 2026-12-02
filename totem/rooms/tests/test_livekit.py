@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,8 +19,10 @@ from totem.rooms.livekit import (
     mute_all_participants,
     mute_participant,
     publish_admission_change,
+    publish_state,
     remove_participant,
 )
+from totem.rooms.schemas import RoomState, RoomStatus, TurnState, WaitingRoomDetail
 from totem.users.models import User
 from totem.users.tests.factories import UserFactory
 
@@ -597,6 +600,60 @@ class TestPublishAdmissionChange:
 
         mock_lkapi.room.send_data.assert_awaited_once()
         assert "Failed to publish admission change for session room-1" in caplog.text
+
+
+class TestPublishState:
+    def _state(self) -> RoomState:
+        return RoomState(
+            session_slug="room-1",
+            version=7,
+            status=RoomStatus.WAITING_ROOM,
+            turn_state=TurnState.SPEAKING,
+            status_detail=WaitingRoomDetail(),
+            talking_order=["keeper-1", "user-2"],
+            keeper="keeper-1",
+            round_number=3,
+        )
+
+    @override_settings(**LK_SETTINGS)
+    def test_publishes_exact_room_state_json(self):
+        mock_lkapi = _make_mock_lkapi()
+
+        with patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi):
+            publish_state("room-1", self._state())
+
+        request = mock_lkapi.room.update_room_metadata.call_args.kwargs["update"]
+        assert request.room == "room-1"
+        assert request.metadata == self._state().model_dump_json()
+
+    @override_settings(**LK_SETTINGS)
+    def test_timeout_is_logged_and_swallowed(self, caplog):
+        mock_lkapi = _make_mock_lkapi()
+
+        async def slow_request(*args, **kwargs):
+            await asyncio.sleep(1)
+
+        mock_lkapi.room.update_room_metadata.side_effect = slow_request
+        with (
+            patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi),
+            patch("totem.rooms.livekit.PERMISSION_UPDATE_TIMEOUT_SECONDS", 0.01),
+            caplog.at_level(logging.ERROR, logger="totem.rooms.livekit"),
+        ):
+            publish_state("room-timeout", self._state())
+
+        assert "Failed to publish room state for session room-timeout" in caplog.text
+        assert "timed out" in caplog.text.lower()
+
+    @pytest.mark.parametrize("failure", [LiveKitConfigurationError("not configured"), OSError("offline")])
+    def test_configuration_and_infrastructure_errors_are_logged_and_swallowed(self, failure, caplog):
+        with (
+            patch("totem.rooms.livekit._get_api", side_effect=failure),
+            caplog.at_level(logging.ERROR, logger="totem.rooms.livekit"),
+        ):
+            publish_state("room-1", self._state())
+
+        assert "Failed to publish room state for session room-1" in caplog.text
+        assert str(failure) in caplog.text
 
 
 # ---------------------------------------------------------------------------

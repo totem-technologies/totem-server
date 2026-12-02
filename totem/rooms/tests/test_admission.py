@@ -144,6 +144,33 @@ class TestAdmission:
         lkapi.room.list_participants.assert_not_awaited()
         assert self.session.joined.filter(pk=keeper.pk).exists()
 
+    @pytest.mark.django_db(transaction=True)
+    def test_state_publication_failure_does_not_undo_verified_entry(self, monkeypatch: pytest.MonkeyPatch, caplog):
+        from totem.rooms.livekit import publish_state
+        from totem.rooms.models import RoomEventLog
+
+        client, keeper, base = self.client, self.keeper, self.base
+        assert join(client, base, keeper).status_code == 200
+        self.presence[keeper.slug] = api.ParticipantInfo(
+            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+        )
+        monkeypatch.setattr("totem.rooms.state_machine.publish_state", publish_state)
+        monkeypatch.setattr("totem.rooms.livekit._get_api", Mock(side_effect=OSError("offline")))
+        monkeypatch.setattr("totem.rooms.api.analytics.event_joined", Mock())
+
+        response = client.post(f"{base}/admission/sync")
+
+        assert response.status_code == 204
+        assert self.session.joined.filter(pk=keeper.pk).exists()
+        room = Room.objects.get(session=self.session)
+        assert room.state_version == 1
+        assert RoomEventLog.objects.filter(room=room, version=1, event_type="join").exists()
+        state = client.get(f"{base}/state")
+        assert state.status_code == 200
+        assert state.json()["version"] == 1
+        assert state.json()["talking_order"] == [keeper.slug]
+        assert f"Failed to publish room state for session {self.session.slug}" in caplog.text
+
     def test_self_sync_rejects_unconfirmed_permissions(self, monkeypatch: pytest.MonkeyPatch):
         client, keeper, base = self.client, self.keeper, self.base
         assert join(client, base, keeper).status_code == 200

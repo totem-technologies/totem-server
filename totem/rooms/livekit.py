@@ -43,7 +43,7 @@ async def _get_connected_participants(room_name: str) -> set[str]:
 
 
 async def _publish_state(room_name: str, state: RoomState) -> None:
-    async with _get_api() as lkapi:
+    async with _bounded_api() as lkapi:
         await lkapi.room.update_room_metadata(
             update=api.UpdateRoomMetadataRequest(
                 room=room_name,
@@ -91,7 +91,7 @@ async def publish_admission_change(room_name: str) -> None:
 async def publish_state(room_name: str, state: RoomState) -> None:
     """
     Publishes the state snapshot to LiveKit room metadata.
-    Fire-and-forget — failures are logged but don't raise.
+    Synchronous and bounded — failures are logged but don't raise.
     """
     try:
         await _publish_state(room_name, state)
