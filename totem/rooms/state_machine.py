@@ -203,13 +203,17 @@ def _remove_from_talking_order(room: Room, identity: str, *, turn_state: TurnSta
             room.turn_state = turn_state
 
 
-def prune_participant(room: Room, identity: str, *, actor: str, state_before: RoomState | None = None) -> None:
+def prune_participant(
+    room: Room, identity: str, *, actor: str, state_before: RoomState | None = None, connected: set[str] | None = None
+) -> None:
     """Remove a revoked participant while the caller holds the Session lock."""
     state_before = state_before or room.to_state()
     turn_state = TurnState.IDLE if room.status == RoomStatus.ACTIVE else None
     _remove_from_talking_order(room, identity, turn_state=turn_state)
     if room.next_speaker == identity:
         room.next_speaker = None
+    if connected is not None:
+        _reconcile_talking_order(room, connected - {identity})
     persist_room_state_change(room, state_before, "participant_revoked", actor, publish=True)
 
 
@@ -487,6 +491,8 @@ def _reconcile_talking_order(room: Room, connected: set[str]) -> None:
     if room.current_speaker is None:
         room.current_speaker = connected_order[0]
         room.turn_state = TurnState.SPEAKING
+        if room.next_speaker == room.current_speaker and len(connected_order) > 1:
+            room.next_speaker = None
 
     # A disconnected current speaker remains the source of the handoff until
     # the next speaker accepts.

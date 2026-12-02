@@ -451,6 +451,133 @@ class TestAdmission:
         assert final_room.talking_order[0] == keeper.slug
         analytics.event_joined.assert_called_once_with(member, session)
 
+    @pytest.mark.parametrize(
+        "current, next_speaker, turn_state, expected_current, expected_next, expected_turn_state",
+        [
+            ("member", "other", "speaking", "keeper", "other", "speaking"),
+            ("member", "keeper", "passing", "keeper", "other", "speaking"),
+            ("keeper", "member", "speaking", "keeper", "other", "speaking"),
+            ("keeper", "member", "passing", "keeper", "other", "passing"),
+            ("keeper", "other", "speaking", "keeper", "other", "speaking"),
+            ("keeper", "other", "passing", "keeper", "other", "passing"),
+        ],
+    )
+    def test_explicit_removal_reconciles_livekit_turn_state_and_preserves_round(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        django_capture_on_commit_callbacks,
+        current: str,
+        next_speaker: str,
+        turn_state: str,
+        expected_current: str,
+        expected_next: str,
+        expected_turn_state: str,
+    ):
+        from totem.rooms.schemas import RoomStatus, TurnState
+        from totem.spaces.models import SessionPrompt, SessionRound
+
+        client, session, keeper, member, other, presence = (
+            self.client,
+            self.session,
+            self.keeper,
+            self.member,
+            self.other,
+            self.presence,
+        )
+        slugs = {"keeper": keeper.slug, "member": member.slug, "other": other.slug}
+        monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", lambda *args: set())
+        _authenticate(client, keeper)
+        assert client.patch(f"{self.base}/admission/settings?approval_required=false").status_code == 204
+        for user in (keeper, member, other):
+            assert join(client, self.base, user).status_code == 200
+            presence[user.slug] = api.ParticipantInfo(
+                identity=user.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+            )
+
+        room = Room.objects.get(session=session)
+        room.status = RoomStatus.ACTIVE
+        room.turn_state = TurnState(turn_state)
+        room.talking_order = [keeper.slug, member.slug, other.slug]
+        room.current_speaker = slugs[current]
+        room.next_speaker = slugs[next_speaker]
+        room.round_number = 1
+        room.save()
+        prompt = SessionPrompt.objects.create(session=session, prompt="Keep this prompt", position=1)
+        round_ = SessionRound.objects.create(session=session, number=1, prompt=prompt.prompt, prepared_prompt=prompt)
+        published = Mock()
+        monkeypatch.setattr("totem.rooms.state_machine.publish_state", published)
+
+        previous_version = room.state_version
+
+        _authenticate(client, keeper)
+        with django_capture_on_commit_callbacks(execute=True):
+            response = client.post(f"{self.base}/remove/{member.slug}")
+
+        assert response.status_code == 200
+        room.refresh_from_db()
+        assert room.talking_order == [keeper.slug, other.slug]
+        assert room.current_speaker == slugs[expected_current]
+        assert room.next_speaker == slugs[expected_next]
+        assert room.turn_state == expected_turn_state
+        assert room.state_version == previous_version + 1
+        assert room.round_number == 1
+        assert published.call_args.args[1].version == room.state_version
+        assert published.call_args.args[1].talking_order == room.talking_order
+        round_.refresh_from_db()
+        assert (round_.prompt, round_.prepared_prompt_id) == (prompt.prompt, prompt.pk)
+
+    def test_explicit_removal_with_unavailable_presence_only_clears_removed_assignments(
+        self, monkeypatch: pytest.MonkeyPatch, django_capture_on_commit_callbacks
+    ):
+        from totem.rooms.schemas import RoomStatus, TurnState
+
+        keeper, member = self.keeper, self.member
+        monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", lambda *args: set())
+        _authenticate(self.client, keeper)
+        assert self.client.patch(f"{self.base}/admission/settings?approval_required=false").status_code == 204
+        assert join(self.client, self.base, member).status_code == 200
+        room = Room.objects.get(session=self.session)
+        room.status = RoomStatus.ACTIVE
+        room.turn_state = TurnState.PASSING
+        room.talking_order = [keeper.slug, member.slug, self.other.slug]
+        room.current_speaker = member.slug
+        room.next_speaker = self.other.slug
+        room.save()
+        monkeypatch.setattr(
+            "totem.rooms.admission.get_room_participants",
+            Mock(side_effect=LiveKitPermissionError("unavailable", "presence unavailable")),
+        )
+        published = Mock()
+        monkeypatch.setattr("totem.rooms.state_machine.publish_state", published)
+
+        _authenticate(self.client, keeper)
+        with django_capture_on_commit_callbacks(execute=True):
+            response = self.client.post(f"{self.base}/remove/{member.slug}")
+
+        assert response.status_code == 200
+        room.refresh_from_db()
+        assert room.talking_order == [keeper.slug, self.other.slug]
+        assert room.current_speaker is None
+        assert room.next_speaker == self.other.slug
+        assert room.turn_state == TurnState.IDLE
+        assert published.call_args.args[1].version == room.state_version
+
+        self.presence[keeper.slug] = api.ParticipantInfo(
+            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+        )
+        monkeypatch.setattr("totem.rooms.admission.get_room_participants", lambda _: self.presence)
+        monkeypatch.setattr("totem.rooms.api.publish_state", lambda *args: None)
+        response = self.client.post(f"{self.base}/state/reconcile")
+        assert response.status_code == 200
+        room.refresh_from_db()
+        assert room.current_speaker == keeper.slug
+        assert room.turn_state == TurnState.SPEAKING
+
+    def test_keeper_cannot_be_explicitly_removed(self):
+        assert join(self.client, self.base, self.keeper).status_code == 200
+        response = self.client.post(f"{self.base}/remove/{self.keeper.slug}")
+        assert response.status_code == 400
+
     def test_auto_admission_does_not_override_explicit_revocation(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", lambda *args: set())
         client = self.client

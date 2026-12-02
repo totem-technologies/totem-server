@@ -428,7 +428,18 @@ def remove(
                 if effective_reason == RemoveReason.BAN and participant_identity not in room.banned_participants:
                     room.banned_participants.append(participant_identity)
                     admission_changed = True
-                prune_participant(room, participant_identity, actor=user.slug, state_before=before)
+                connected = None
+                if participant_identity in (room.current_speaker, room.next_speaker):
+                    try:
+                        connected = admission.connected_admitted(session)
+                    except (LiveKitConfigurationError, LiveKitPermissionError):
+                        logger.warning(
+                            "Could not reconcile room after removing %s from %s",
+                            participant_identity,
+                            session_slug,
+                            exc_info=True,
+                        )
+                prune_participant(room, participant_identity, actor=user.slug, state_before=before, connected=connected)
                 if admission_changed:
                     admission.notify_changed(session)
             admission.remove_revoked(session_slug, user, participant_identity, effective_reason, request_id)
