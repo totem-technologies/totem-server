@@ -15,6 +15,7 @@ from django.db import transaction
 from django.db.models import Prefetch, prefetch_related_objects
 from django.http import HttpRequest
 from django.utils import timezone
+from livekit import api as livekit_api
 from ninja import Router, Status
 
 from totem.spaces.models import Session, Space
@@ -34,6 +35,7 @@ from .livekit import (
     participant_has_access,
     publish_state,
     remove_participant,
+    sync_participant_permissions,
 )
 from .models import AdmissionDecision, RequestOutcome, Room, SessionAdmission
 from .schemas import (
@@ -638,13 +640,29 @@ def sync(
                 admission.require_eligible(session, actor, entry.decision)
                 if not admission.is_admitted(session, actor, entry.decision):
                     raise TransitionError(ErrorCode.NOT_IN_ROOM, "No current admission to synchronize")
-            if target.slug not in admission.enforce_permissions(session, [entry]):
-                raise TransitionError(ErrorCode.NOT_FOUND, "Participant is not connected to LiveKit")
-
-        if target == actor:
-            present = get_room_participants(session_slug).get(actor.slug)
-            if present is not None and participant_has_access(present):
-                _record_attendance(session, actor)
+            eligible = admission.eligibility_reason(session, target, entry.decision) is None
+            admitted = eligible and admission.is_admitted(session, target, entry.decision)
+            if not eligible or (not admitted and entry.decision == AdmissionDecision.REVOKED):
+                admission.enforce_permissions(session, [entry])
+            else:
+                present = sync_participant_permissions(session_slug, target.slug, admitted=admitted)
+                if present is None or present.state == livekit_api.ParticipantInfo.State.DISCONNECTED:
+                    raise TransitionError(ErrorCode.NOT_FOUND, "Participant is not connected to LiveKit")
+                if present.identity != target.slug:
+                    raise LiveKitPermissionError("unavailable", "LiveKit returned a different participant")
+                if target == actor:
+                    if present.state != livekit_api.ParticipantInfo.State.ACTIVE:
+                        return Status(
+                            409,
+                            RoomErrorResponse(
+                                code=ErrorCode.INVALID_TRANSITION,
+                                message="Participant is still connecting",
+                                detail="participant_connecting",
+                            ),
+                        )
+                    if not participant_has_access(present):
+                        raise LiveKitPermissionError("unavailable", "LiveKit did not confirm participant permissions")
+                    _record_attendance(session, actor)
         return Status(204, None)
     except TransitionError as error:
         return RoomErrorResponse(code=error.code, message=error.message, detail=error.detail).as_http_response()

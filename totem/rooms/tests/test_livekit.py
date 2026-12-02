@@ -132,6 +132,42 @@ def test_participant_has_access_requires_active_and_effective_permissions():
     assert not livekit.participant_has_access(info)
 
 
+@pytest.mark.parametrize("admitted", [True, False])
+def test_sync_permissions_reuses_matching_participant_without_update(admitted: bool):
+    info = api.ParticipantInfo(
+        identity="user-1", state=api.ParticipantInfo.ACTIVE, permission=livekit.desired_permissions(admitted)
+    )
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.get_participant.return_value = info
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        assert livekit.sync_participant_permissions("room-1", "user-1", admitted=admitted) == info
+    mock_lkapi.room.update_participant.assert_not_awaited()
+    mock_lkapi.room.list_participants.assert_not_awaited()
+
+
+def test_sync_permissions_returns_updated_participant():
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.get_participant.return_value = api.ParticipantInfo(
+        identity="user-1", permission=livekit.desired_permissions(False)
+    )
+    updated = api.ParticipantInfo(
+        identity="user-1", state=api.ParticipantInfo.ACTIVE, permission=livekit.desired_permissions(True)
+    )
+    mock_lkapi.room.update_participant.return_value = updated
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        assert livekit.sync_participant_permissions("room-1", "user-1", admitted=True) == updated
+    mock_lkapi.room.update_participant.assert_awaited_once()
+    mock_lkapi.room.list_participants.assert_not_awaited()
+
+
+def test_sync_permissions_returns_none_for_confirmed_absence():
+    mock_lkapi = _make_mock_lkapi()
+    mock_lkapi.room.get_participant.side_effect = api.TwirpError(code="not_found", msg="missing", status=404)
+    with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):
+        assert livekit.sync_participant_permissions("room-1", "user-1", admitted=True) is None
+    mock_lkapi.room.update_participant.assert_not_awaited()
+
+
 def test_update_permissions_uses_precomputed_profile_without_reading_participant():
     mock_lkapi = _make_mock_lkapi()
     with patch("totem.rooms.livekit._get_api", return_value=mock_lkapi):

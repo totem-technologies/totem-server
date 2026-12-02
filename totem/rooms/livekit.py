@@ -241,6 +241,27 @@ update_participant_permissions = async_to_sync(_update_participant_permissions)
 
 
 @async_to_sync
+async def sync_participant_permissions(room_name: str, identity: str, *, admitted: bool) -> api.ParticipantInfo | None:
+    try:
+        async with _bounded_api() as lkapi:
+            participant = await lkapi.room.get_participant(
+                api.RoomParticipantIdentity(room=room_name, identity=identity)
+            )
+            if participant.state == api.ParticipantInfo.State.DISCONNECTED:
+                return None
+            permission = desired_permissions(admitted)
+            if not participant.HasField("permission") or participant.permission != permission:
+                participant = await lkapi.room.update_participant(
+                    api.UpdateParticipantRequest(room=room_name, identity=identity, permission=permission)
+                )
+            return participant
+    except LiveKitPermissionError as exc:
+        if exc.code == "not_found":
+            return None
+        raise
+
+
+@async_to_sync
 async def apply_participant_permissions(room_name: str, permissions: dict[str, bool | None]) -> set[str]:
     """Run bounded effects together, keeping the Session lock until they all finish."""
     results = await asyncio.gather(

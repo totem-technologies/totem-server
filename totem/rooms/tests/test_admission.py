@@ -1,5 +1,5 @@
 from datetime import timedelta
-from unittest.mock import Mock, call
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 from uuid import uuid4
 
 import pytest
@@ -52,6 +52,18 @@ class TestAdmission:
         presence = {}
         monkeypatch.setattr("totem.rooms.api.get_room_participants", lambda _: presence)
         monkeypatch.setattr("totem.rooms.admission.get_room_participants", lambda _: presence)
+
+        def sync_permission(room: str, identity: str, *, admitted: bool):
+            participant = presence.get(identity)
+            if participant is None:
+                return None
+            participant = api.ParticipantInfo(
+                identity=identity, state=participant.state, permission=desired_permissions(admitted)
+            )
+            presence[identity] = participant
+            return participant
+
+        monkeypatch.setattr("totem.rooms.api.sync_participant_permissions", sync_permission)
         monkeypatch.setattr("totem.rooms.api.remove_participant", lambda *args, **kwargs: None)
         monkeypatch.setattr("totem.rooms.admission.remove_participant", lambda *args, **kwargs: None)
         monkeypatch.setattr("totem.rooms.admission.publish_admission_change", lambda _: None)
@@ -88,17 +100,67 @@ class TestAdmission:
         assert response.content == b""
         applied.assert_called_once_with(session.slug, {member.slug: True})
 
+    @pytest.mark.parametrize(
+        "state, expected_status",
+        [(api.ParticipantInfo.ACTIVE, 204), (api.ParticipantInfo.JOINED, 409), (api.ParticipantInfo.DISCONNECTED, 404)],
+    )
+    def test_self_sync_requires_active_participant(
+        self, monkeypatch: pytest.MonkeyPatch, state: int, expected_status: int
+    ):
+        client, keeper, base = self.client, self.keeper, self.base
+        assert join(client, base, keeper).status_code == 200
+        info = api.ParticipantInfo(identity=keeper.slug, state=state, permission=desired_permissions(True))
+        self.presence[keeper.slug] = info
+        response = client.post(f"{base}/admission/sync")
+        assert response.status_code == expected_status
+        assert self.session.joined.filter(pk=keeper.pk).exists() == (state == api.ParticipantInfo.ACTIVE)
+
+        if state == api.ParticipantInfo.JOINED:
+            assert response.json()["detail"] == "participant_connecting"
+        if state == api.ParticipantInfo.ACTIVE:
+            assert client.post(f"{base}/admission/sync").status_code == 204
+            assert self.session.joined.filter(pk=keeper.pk).count() == 1
+
+    def test_keeper_self_sync_uses_single_participant_lookup(self, monkeypatch: pytest.MonkeyPatch):
+        from totem.rooms.livekit import sync_participant_permissions
+
+        client, keeper, base = self.client, self.keeper, self.base
+        assert join(client, base, keeper).status_code == 200
+        participant = api.ParticipantInfo(
+            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+        )
+        lkapi = MagicMock()
+        lkapi.__aenter__ = AsyncMock(return_value=lkapi)
+        lkapi.__aexit__ = AsyncMock(return_value=False)
+        lkapi.room.get_participant = AsyncMock(return_value=participant)
+        lkapi.room.update_participant = AsyncMock()
+        lkapi.room.list_participants = AsyncMock()
+        monkeypatch.setattr("totem.rooms.livekit._get_api", lambda: lkapi)
+        monkeypatch.setattr("totem.rooms.api.sync_participant_permissions", sync_participant_permissions)
+        assert client.post(f"{base}/admission/sync").status_code == 204
+        lkapi.room.get_participant.assert_awaited_once()
+        lkapi.room.update_participant.assert_not_awaited()
+        lkapi.room.list_participants.assert_not_awaited()
+        assert self.session.joined.filter(pk=keeper.pk).exists()
+
+    def test_self_sync_rejects_unconfirmed_permissions(self, monkeypatch: pytest.MonkeyPatch):
+        client, keeper, base = self.client, self.keeper, self.base
+        assert join(client, base, keeper).status_code == 200
+        participant = api.ParticipantInfo(
+            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+        )
+        monkeypatch.setattr("totem.rooms.api.sync_participant_permissions", lambda *args, **kwargs: participant)
+        response = client.post(f"{base}/admission/sync")
+        assert (response.status_code, response.json()["code"]) == (503, "livekit_error")
+        assert not self.session.joined.filter(pk=keeper.pk).exists()
+
     def test_sync_returns_not_found_for_confirmed_absence(self, monkeypatch: pytest.MonkeyPatch):
         client = self.client
-        session = self.session
         keeper = self.keeper
         base = self.base
         join(client, base, keeper)
-        applied = Mock(return_value=set())
-        monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", applied)
         response = client.post(f"{base}/admission/sync")
         assert (response.status_code, response.json()["code"]) == (404, "not_found")
-        applied.assert_called_once_with(session.slug, {keeper.slug: True})
 
     @pytest.mark.parametrize("request_ids", [[], [str(uuid4()) for _ in range(51)]])
     def test_decision_rejects_empty_or_oversized_selection(self, request_ids):
@@ -197,9 +259,24 @@ class TestAdmission:
             code,
         )
         assert join(client, base, member).json()["admission"]["state"] == "admitted"
+        presence = self.presence
+        presence[member.slug] = api.ParticipantInfo(
+            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+        )
+        sync = Mock(
+            side_effect=[
+                LiveKitPermissionError(code, "try again"),
+                api.ParticipantInfo(
+                    identity=member.slug,
+                    state=api.ParticipantInfo.ACTIVE,
+                    permission=desired_permissions(True),
+                ),
+            ]
+        )
+        monkeypatch.setattr("totem.rooms.api.sync_participant_permissions", sync)
         assert client.post(f"{base}/admission/sync").status_code == status
-        monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", lambda _, policies: set(policies))
         assert client.post(f"{base}/admission/sync").status_code == 204
+        sync.assert_has_calls([call(base.rsplit("/", 1)[-1], member.slug, admitted=True)] * 2)
         _authenticate(client, keeper)
         monkeypatch.setattr("totem.rooms.admission.remove_participant", fail)
         url = f"{base}/remove/{member.slug}"
@@ -269,6 +346,110 @@ class TestAdmission:
         assert client.patch(f"{base}/admission/settings?approval_required=true").status_code == 204
         assert join(client, base, member).json()["admission"]["state"] == "admitted"
         assert client.get(f"{base}/admission/me").json()["request_id"] == first
+
+    def test_livekit_admission_removal_and_reapproval_preserve_room_state(
+        self, monkeypatch: pytest.MonkeyPatch, django_capture_on_commit_callbacks
+    ):
+        client = self.client
+        session = self.session
+        keeper = self.keeper
+        member = self.member
+        presence = self.presence
+        base = self.base
+        state_publish = Mock()
+        analytics = Mock()
+        monkeypatch.setattr("totem.rooms.state_machine.publish_state", state_publish)
+        monkeypatch.setattr("totem.rooms.api.analytics", analytics)
+        monkeypatch.setattr("totem.rooms.api.publish_state", lambda *args: None)
+        monkeypatch.setattr("totem.rooms.api.mute_all_participants", lambda *args, **kwargs: None)
+        monkeypatch.setattr("totem.rooms.admission.get_connected_participants", lambda _: set(presence))
+        monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", lambda _, policies: set(policies))
+
+        keeper_join = join(client, base, keeper)
+        assert keeper_join.status_code == 200
+        presence[keeper.slug] = api.ParticipantInfo(
+            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+        )
+        _authenticate(client, keeper)
+        started = client.post(
+            f"{base}/event",
+            {"event": {"type": "start_room"}, "last_seen_version": 0},
+            content_type="application/json",
+        )
+        assert started.status_code == 200
+        assert started.json()["talking_order"] == [keeper.slug]
+
+        first = join(client, base, member).json()
+        request_id = first["admission"]["request_id"]
+        presence[member.slug] = api.ParticipantInfo(
+            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+        )
+        assert decide(client, base, keeper, request_id, "approve").status_code == 204
+        presence[member.slug] = api.ParticipantInfo(
+            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+        )
+        _authenticate(client, keeper)
+        with django_capture_on_commit_callbacks(execute=True):
+            keeper_sync = client.post(f"{base}/admission/sync?identity={member.slug}")
+        assert keeper_sync.status_code == 204
+        _authenticate(client, member)
+        with django_capture_on_commit_callbacks(execute=True):
+            synced = client.post(f"{base}/admission/sync")
+        assert synced.status_code == 204
+        initial_room = Room.objects.get(session=session)
+        assert initial_room.talking_order == [keeper.slug, member.slug]
+        assert state_publish.call_args.args[1].talking_order == initial_room.talking_order
+        assert list(session.joined.all()) == [member]
+        analytics.event_joined.assert_called_once_with(member, session)
+
+        _authenticate(client, keeper)
+        with django_capture_on_commit_callbacks(execute=True):
+            removed = client.post(f"{base}/remove/{member.slug}")
+        assert removed.status_code == 200
+        presence.pop(member.slug)
+        removed_state = Room.objects.get(session=session)
+        assert removed_state.talking_order == [keeper.slug]
+        assert state_publish.call_args.args[1].talking_order == [keeper.slug]
+
+        waiting = join(client, base, member).json()
+        assert waiting["admission"]["state"] == "waiting"
+        assert Room.objects.get(session=session).talking_order == [keeper.slug]
+        assert decide(client, base, keeper, waiting["admission"]["request_id"], "decline").status_code == 204
+        assert Room.objects.get(session=session).talking_order == [keeper.slug]
+        subsequent = join(client, base, member).json()
+        subsequent_request = subsequent["admission"]["request_id"]
+        assert subsequent_request != waiting["admission"]["request_id"]
+        assert decide(client, base, keeper, subsequent_request, "approve").status_code == 204
+
+        presence[member.slug] = api.ParticipantInfo(
+            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+        )
+        _authenticate(client, keeper)
+        with django_capture_on_commit_callbacks(execute=True):
+            keeper_sync = client.post(f"{base}/admission/sync?identity={member.slug}")
+        assert keeper_sync.status_code == 204
+        _authenticate(client, member)
+        with django_capture_on_commit_callbacks(execute=True):
+            synced = client.post(f"{base}/admission/sync")
+        assert synced.status_code == 204
+        assert list(session.joined.all()) == [member]
+        analytics.event_joined.assert_called_once_with(member, session)
+        re_admitted_room = Room.objects.get(session=session)
+        assert re_admitted_room.talking_order == [keeper.slug, member.slug]
+        assert re_admitted_room.state_version == removed_state.state_version + 1
+        assert state_publish.call_args.args[1].talking_order == re_admitted_room.talking_order
+        assert state_publish.call_args.args[1].version == re_admitted_room.state_version
+        assert len(re_admitted_room.talking_order) == len(set(re_admitted_room.talking_order))
+        assert re_admitted_room.talking_order[0] == keeper.slug
+
+        reconnected = join(client, base, member)
+        assert reconnected.status_code == 200
+        assert reconnected.json()["admission"]["state"] == "admitted"
+        final_room = Room.objects.get(session=session)
+        assert final_room.talking_order == [keeper.slug, member.slug]
+        assert len(final_room.talking_order) == len(set(final_room.talking_order))
+        assert final_room.talking_order[0] == keeper.slug
+        analytics.event_joined.assert_called_once_with(member, session)
 
     def test_auto_admission_does_not_override_explicit_revocation(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", lambda *args: set())
@@ -354,10 +535,13 @@ class TestAdmission:
         assert not grants(join(client, base, keeper).json()["token"], settings).can_publish
         assert client.get(f"{base}/admission").status_code == 403
         assert grants(join(client, base, member).json()["token"], settings).can_publish
-        apply = Mock(return_value={keeper.slug})
-        monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", apply)
+        presence = self.presence
+        presence[keeper.slug] = api.ParticipantInfo(
+            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+        )
         assert client.post(f"{base}/admission/sync?identity={keeper.slug}").status_code == 204
-        apply.assert_called_once_with(session.slug, {keeper.slug: False})
+        assert presence[keeper.slug].permission == desired_permissions(False)
+        assert not session.joined.exists()
 
     def test_connection_capacity_counts_unused_tokens_and_preserves_queue(self):
         client = self.client
@@ -435,6 +619,85 @@ class TestAdmission:
         apply.assert_not_called()
         remove.assert_called_once()
         assert join(client, base, member).json()["admission"]["state"] == "waiting"
+
+    @pytest.mark.django_db(transaction=True)
+    def test_self_sync_serializes_permission_grant_and_attendance_with_revocation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from django.db import connections
+
+        client = self.client
+        session = self.session
+        keeper = self.keeper
+        member = self.member
+        base = self.base
+        request_id = join(client, base, member).json()["admission"]["request_id"]
+        monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", Mock(return_value=set()))
+        assert decide(client, base, keeper, request_id, "approve").status_code == 204
+        entered_sync = Event()
+        allow_sync = Event()
+        removal_started = Event()
+        removal_finished = Event()
+        actions = []
+
+        def sync_permissions(room: str, identity: str, *, admitted: bool):
+            actions.append(("sync", identity, admitted))
+            entered_sync.set()
+            assert allow_sync.wait(5)
+            return api.ParticipantInfo(
+                identity=identity,
+                state=api.ParticipantInfo.ACTIVE,
+                permission=desired_permissions(admitted),
+            )
+
+        def apply_permissions(room: str, policies: dict[str, bool | None]):
+            actions.append(("apply", policies.copy()))
+            return set(policies)
+
+        def remove_participant(room: str, identity: str, **kwargs):
+            actions.append(("remove", identity))
+
+        monkeypatch.setattr("totem.rooms.api.sync_participant_permissions", sync_permissions)
+        monkeypatch.setattr("totem.rooms.admission.apply_participant_permissions", apply_permissions)
+        monkeypatch.setattr("totem.rooms.api.remove_participant", remove_participant)
+        monkeypatch.setattr("totem.rooms.admission.remove_participant", remove_participant)
+
+        def sync():
+            try:
+                thread_client = Client()
+                _authenticate(thread_client, member)
+                return thread_client.post(f"{base}/admission/sync").status_code
+            finally:
+                connections.close_all()
+
+        def remove():
+            try:
+                thread_client = Client()
+                _authenticate(thread_client, keeper)
+                removal_started.set()
+                response = thread_client.post(f"{base}/remove/{member.slug}")
+                return response.status_code
+            finally:
+                removal_finished.set()
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            syncing = pool.submit(sync)
+            assert entered_sync.wait(5)
+            removing = pool.submit(remove)
+            assert removal_started.wait(5)
+            assert not removal_finished.wait(0.1)
+            allow_sync.set()
+            assert syncing.result(timeout=5) == 204
+            assert removing.result(timeout=5) == 200
+
+        assert session.admissions.get(user=member).decision == "revoked"
+        assert list(session.joined.all()) == [member]
+        assert actions == [("sync", member.slug, True), ("remove", member.slug)]
+        assert removal_finished.is_set()
 
     def test_decision_retry_keeps_its_original_selection(self, monkeypatch: pytest.MonkeyPatch):
         client = self.client
