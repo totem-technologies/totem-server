@@ -4,6 +4,7 @@ from django.contrib.auth.decorators import login_required
 from django.forms import CharField, ChoiceField, Form, IntegerField, Select, Textarea, TextInput
 from django.http import HttpRequest
 from django.shortcuts import redirect, render
+from django.urls import reverse
 
 from totem.users import analytics
 from totem.users.models import User
@@ -52,7 +53,11 @@ class OnboardForm(Form):
         onboard.onboarded = True
         onboard.save()
         analytics.user_onboarded(user)
-        _notify_slack(user.name, full_url(user.get_admin_url()))
+        _notify_slack(
+            user.name,
+            user_url=full_url(user.get_admin_url()),
+            onboard_url=full_url(reverse("admin:onboard_onboardmodel_change", args=(onboard.pk,))),
+        )
 
 
 @login_required
@@ -84,8 +89,8 @@ def onboard_view(request: HttpRequest):
     )
 
 
-def _notify_slack(user_name: str, url: str):
+def _notify_slack(user_name: str, user_url: str, onboard_url: str) -> None:
     if not user_name:
         user_name = "Unknown User"
-    message = f"Onboarding: ✨*<{url}|{user_name}> just onboarded!*✨\n"
+    message = f"Onboarding: ✨*<{user_url}|{user_name}> just <{onboard_url}|onboarded>!*✨\n"
     notify_slack(message)
