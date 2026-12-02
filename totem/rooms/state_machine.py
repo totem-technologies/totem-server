@@ -20,6 +20,8 @@ from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
+from totem.users.models import User
+
 from .admission import admitted_slugs, closure_reason, is_keeper, notify_changed, revoke
 from .livekit import publish_state
 from .models import Room, RoomEventLog
@@ -45,7 +47,6 @@ from .schemas import (
 
 if TYPE_CHECKING:
     from totem.spaces.models import Session
-    from totem.users.models import User
 
 
 def apply_event(
@@ -138,8 +139,6 @@ def apply_event(
             case BanParticipantEvent(participant_slug=slug):
                 _handle_ban(room, actor, slug, connected)
                 if livekit_room:
-                    from totem.users.models import User
-
                     user = User.objects.filter(slug=slug).first()
                     if user is not None:
                         revoke(room, user)
@@ -218,8 +217,6 @@ def prune_participant(
 
 
 def _sort_by_experience(room: Room, session: Session) -> None:
-    from totem.users.models import User
-
     counts = dict(
         User.objects.filter(slug__in=room.talking_order)
         .annotate(

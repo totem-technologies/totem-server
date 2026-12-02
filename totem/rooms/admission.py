@@ -233,6 +233,7 @@ def remove_revoked(
     request_id: UUID | None = None,
 ) -> None:
     with transaction.atomic():
+        # Serialize removal with re-admission so a stale removal cannot disconnect a newly admitted user.
         session = get_session(session_slug, lock=True)
         require_keeper(session, keeper, check_closed=False)
         if request_id is not None:
@@ -255,6 +256,7 @@ def enforce_decisions(session_slug: str, keeper: User, ids: set[UUID], decision:
     if not ids:
         return
     with transaction.atomic():
+        # Hold the lock through LiveKit effects so a newer revocation cannot be overwritten by a stale grant.
         session = get_session(session_slug, lock=True)
         require_keeper(session, keeper)
         entries = selected_requests(session, ids)

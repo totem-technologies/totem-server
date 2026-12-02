@@ -114,14 +114,17 @@ ERROR_RESPONSES = {
     description=(
         "All state mutations go through this endpoint. "
         "The server validates the transition, persists it, "
-        "and broadcasts the new state to LiveKit."
+        "and broadcasts the new state to LiveKit. "
+        "A ban can commit even if LiveKit removal returns an error. Fetch the state; "
+        "if the participant is banned, retry POST /{session_slug}/remove/{participant_identity}?reason=ban "
+        "rather than replaying the ban event."
     ),
 )
 def post_event(
     request: HttpRequest,
     session_slug: str,
     body: EventRequest,
-):
+) -> Status[RoomState] | Status[RoomErrorResponse]:
     try:
         user: User = request.user  # type: ignore
         actor = user.slug
@@ -179,7 +182,7 @@ def post_event(
         "or as a fallback poll when LiveKit data messages may have been missed. "
     ),
 )
-def get_state(request: HttpRequest, session_slug: str):
+def get_state(request: HttpRequest, session_slug: str) -> Status[RoomState] | Status[RoomErrorResponse]:
     user: User = request.user  # type: ignore
     room = Room.objects.for_session(session_slug).first()
 
@@ -213,7 +216,7 @@ def get_state(request: HttpRequest, session_slug: str):
         "LiveKit participants and broadcasts the resulting state."
     ),
 )
-def reconcile_room(request: HttpRequest, session_slug: str):
+def reconcile_room(request: HttpRequest, session_slug: str) -> Status[RoomState] | Status[RoomErrorResponse]:
     try:
         user: User = request.user  # type: ignore
         room = admission.require_room_keeper(session_slug, user)
@@ -246,7 +249,7 @@ def reconcile_room(request: HttpRequest, session_slug: str):
 def join_room(
     request: HttpRequest,
     session_slug: str,
-):
+) -> Status[JoinResponse] | Status[RoomErrorResponse]:
     try:
         user: User = request.user  # type: ignore
         with transaction.atomic():
@@ -300,7 +303,9 @@ def join_room(
         return _livekit_error_response(error)
 
 
-def _keeper_livekit_action(session_slug: str, user: User, action: Callable[[], None], *, identity: str | None = None):
+def _keeper_livekit_action(
+    session_slug: str, user: User, action: Callable[[], None], *, identity: str | None = None
+) -> Status[None] | Status[RoomErrorResponse]:
     try:
         room = admission.require_room_keeper(session_slug, user)
         if (
@@ -327,7 +332,7 @@ def mute(
     request: HttpRequest,
     session_slug: str,
     participant_identity: str,
-):
+) -> Status[None] | Status[RoomErrorResponse]:
     user: User = request.user  # type: ignore
     return _keeper_livekit_action(
         session_slug, user, lambda: mute_participant(session_slug, participant_identity), identity=participant_identity
@@ -344,7 +349,7 @@ def disable_camera(
     request: HttpRequest,
     session_slug: str,
     participant_identity: str,
-):
+) -> Status[None] | Status[RoomErrorResponse]:
     user: User = request.user  # type: ignore
     return _keeper_livekit_action(
         session_slug,
@@ -363,7 +368,7 @@ def disable_camera(
 def mute_all(
     request: HttpRequest,
     session_slug: str,
-):
+) -> Status[None] | Status[RoomErrorResponse]:
     user: User = request.user  # type: ignore
     return _keeper_livekit_action(
         session_slug, user, lambda: mute_all_participants(session_slug, except_identity=user.slug)
@@ -382,7 +387,7 @@ def remove(
     participant_identity: str,
     reason: RemoveReason = RemoveReason.REMOVE,
     request_id: UUID | None = None,
-):
+) -> Status[RemoveParticipantPayload] | Status[RoomErrorResponse]:
     try:
         user: User = request.user  # type: ignore
         result = admission.require_room_keeper(session_slug, user)
@@ -475,12 +480,7 @@ def get_admission(request: HttpRequest, session_slug: str) -> AdmissionSnapshot 
         )
         return AdmissionSnapshot(
             approval_required=session.room.approval_required if getattr(session, "room", None) else True,
-            admitted=sorted(
-                {admission.keeper_identity(session)}
-                | set(
-                    session.admissions.filter(decision=AdmissionDecision.ADMITTED).values_list("user__slug", flat=True)
-                )
-            ),
+            admitted=sorted(admission.admitted_slugs(session)),
             waiting=[
                 AdmissionEntry(
                     user=PublicUserSchema.model_validate(entry.user),
@@ -634,6 +634,7 @@ def sync(
         actor: User = request.user  # type: ignore
         target = actor
         with transaction.atomic():
+            # Keep permission updates serialized with admission changes to prevent stale grants.
             session = admission.get_session(session_slug, lock=True)
             if identity is not None and identity != actor.slug:
                 admission.require_keeper(session, actor, check_closed=False)

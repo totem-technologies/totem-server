@@ -83,22 +83,33 @@ class TestAdmission:
         ):
             yield
 
-    def test_admitted_slugs_excludes_banned_inactive_and_non_attendees(self):
+    def test_admitted_slugs_excludes_ineligible_users_and_preserves_durable_admissions(self):
         from totem.rooms.admission import admitted_slugs
-        from totem.rooms.models import AdmissionDecision, SessionAdmission
+        from totem.rooms.models import AdmissionDecision, RoomStatus, SessionAdmission
 
         keeper, member, session = self.keeper, self.member, self.session
         room = Room.objects.get_or_create_for_session(session)
-        banned, inactive, absent = UserFactory.create_batch(3)
-        session.attendees.add(banned, inactive)
+        banned, inactive, withdrawn, absent = UserFactory.create_batch(4)
+        session.attendees.add(banned, inactive, withdrawn)
+        session.attendees.remove(withdrawn)
         inactive.is_active = False
         inactive.save(update_fields=["is_active"])
         room.banned_participants = [banned.slug]
         room.save(update_fields=["banned_participants"])
-        for user in (member, banned, inactive, absent):
+        for user in (member, banned, inactive, withdrawn, absent):
             SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
 
+        # Member has a durable admission despite having no current LiveKit connection.
+        assert self.presence == {}
         assert admitted_slugs(session) == {keeper.slug, member.slug}
+        _authenticate(self.client, keeper)
+        response = self.client.get(f"{self.base}/admission")
+        assert response.status_code == 200
+        assert set(response.json()["admitted"]) == {keeper.slug, member.slug}
+
+        room.status = RoomStatus.ENDED
+        room.save(update_fields=["status"])
+        assert admitted_slugs(session) == set()
 
     def test_decision_route_accepts_bounded_selection_and_returns_empty_204(self):
         client = self.client
@@ -135,6 +146,7 @@ class TestAdmission:
         assert self.session.joined.filter(pk=keeper.pk).exists() == (state == api.ParticipantInfo.ACTIVE)
 
         if state == api.ParticipantInfo.JOINED:
+            assert response.json()["code"] == "invalid_transition"
             assert response.json()["detail"] == "participant_connecting"
         if state == api.ParticipantInfo.ACTIVE:
             assert client.post(f"{base}/admission/sync").status_code == 204
@@ -386,6 +398,26 @@ class TestAdmission:
             assert join(client, base, member).status_code == 403
             assert client.get(f"{base}/admission/me").json()["reason"] == "expired"
             assert join(client, base, member).status_code == 403
+
+    def test_waiting_request_expiring_during_presence_lookup_is_rejected(self):
+        client, member, session, base = self.client, self.member, self.session, self.base
+        join(client, base, member)
+        session.joined.add(member)
+        now = session.start + timedelta(minutes=20) - timedelta(seconds=1)
+
+        def lookup(_room: str):
+            nonlocal now
+            now += timedelta(seconds=2)
+            return {}
+
+        with (
+            patch.object(timezone, "now", side_effect=lambda: now),
+            patch("totem.rooms.api.get_room_participants", lookup),
+        ):
+            response = join(client, base, member)
+
+        assert response.status_code == 409
+        assert response.json()["code"] == "stale_request"
 
     def test_approval_is_not_limited_by_seats_or_disconnected_presence(self):
         client, session, keeper, member, base = self.client, self.session, self.keeper, self.member, self.base
@@ -1290,6 +1322,56 @@ class TestAdmission:
             assert member.slug in Room.objects.get(session=session).banned_participants
             second = client.post(url)
             assert second.status_code == 200
+            remove.assert_has_calls(
+                [
+                    call(session.slug, member.slug, reason="ban"),
+                    call(session.slug, member.slug, reason="ban"),
+                ]
+            )
+
+    @pytest.mark.parametrize("code, status", [("unavailable", 503), ("timeout", 504)])
+    def test_ban_event_commits_ban_when_livekit_removal_fails_and_can_retry(
+        self, code, status, django_capture_on_commit_callbacks
+    ):
+        client = self.client
+        session = self.session
+        keeper = self.keeper
+        member = self.member
+        base = self.base
+        presence = self.presence
+        join(client, base, member)
+        remove = Mock(side_effect=[LiveKitPermissionError(code, "try again"), None])
+
+        def event(event_type: str, version: int, **details):
+            return client.post(
+                f"{base}/event",
+                {"event": {"type": event_type, **details}, "last_seen_version": version},
+                content_type="application/json",
+            )
+
+        for user, admitted in ((keeper, True), (member, True)):
+            presence[user.slug] = api.ParticipantInfo(
+                identity=user.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(admitted)
+            )
+
+        with (
+            patch("totem.rooms.admission.remove_participant", remove),
+            patch("totem.rooms.admission.publish_admission_change", Mock()),
+            patch("totem.rooms.api.publish_state", lambda *args: None),
+            patch("totem.rooms.api.mute_all_participants", lambda *args, **kwargs: None),
+            patch("totem.rooms.admission.apply_participant_permissions", lambda *args, **kwargs: set()),
+        ):
+            _authenticate(client, keeper)
+            started = event("start_room", 0)
+            assert started.status_code == 200
+            with django_capture_on_commit_callbacks(execute=True):
+                banned = event("ban_participant", started.json()["version"], participant_slug=member.slug)
+            assert banned.status_code == status
+            assert member.slug in Room.objects.get(session=session).banned_participants
+
+            retried = client.post(f"{base}/remove/{member.slug}?reason=ban")
+            assert retried.status_code == 200
+            assert member.slug in Room.objects.get(session=session).banned_participants
             remove.assert_has_calls(
                 [
                     call(session.slug, member.slug, reason="ban"),

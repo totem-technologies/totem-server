@@ -117,6 +117,7 @@ class RoomAdmin(StaleDataCheckAdminMixin, admin.ModelAdmin):
         with transaction.atomic():
             # The Session lock serializes this save with room events and prompt edits.
             session = Session.objects.select_for_update().get(pk=obj.session_id)
+            # This field is not in the admin form; preserve a concurrent Keeper setting change.
             original_status, obj.approval_required = Room.objects.values_list("status", "approval_required").get(
                 pk=obj.pk
             )
