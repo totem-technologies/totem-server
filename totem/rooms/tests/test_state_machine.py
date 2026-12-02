@@ -294,6 +294,19 @@ class TestRecordJoin:
         room.refresh_from_db()
         assert room.talking_order == [keeper.slug, user1.slug, late.slug]
 
+    def test_active_join_restores_missing_keeper_first(self):
+        keeper, participant = UserFactory(), UserFactory()
+        room, _ = _setup_room(keeper, [keeper, participant])
+        room.status = RoomStatus.ACTIVE
+        room.talking_order = [participant.slug]
+        room.save(update_fields=["status", "talking_order"])
+        room.session.joined.add(keeper)
+
+        assert record_join(room.session, keeper) is False
+
+        room.refresh_from_db()
+        assert room.talking_order == [keeper.slug, participant.slug]
+
     def test_active_rejoin_preserves_existing_position(self):
         keeper = UserFactory()
         user1 = UserFactory()

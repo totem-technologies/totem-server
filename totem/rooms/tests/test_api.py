@@ -6,7 +6,7 @@ from django.test import Client
 from django.utils import timezone
 from livekit import api
 
-from totem.rooms.livekit import LiveKitConfigurationError, desired_permissions
+from totem.rooms.livekit import LiveKitConfigurationError, LiveKitPermissionError, desired_permissions
 from totem.rooms.models import AdmissionDecision, Room, RoomEventLog, SessionAdmission
 from totem.rooms.schemas import EndReason, RemoveReason, RoomStatus, TurnState
 from totem.spaces.models import SessionPrompt, SessionRound, SessionRoundState, Space
@@ -75,6 +75,23 @@ class TestPostEvent:
         room.refresh_from_db()
         assert room.status == RoomStatus.ENDED
         assert session.__class__.objects.get(pk=session.pk).ended_at is not None
+
+    def test_end_room_succeeds_when_post_commit_mute_fails(self, client_with_user: tuple[Client, User]):
+        client, keeper = client_with_user
+        session = SessionFactory(space__author=keeper, space__meeting_provider=Space.MeetingProviderChoices.LIVEKIT)
+        session.attendees.add(keeper)
+        room = Room.objects.get_or_create_for_session(session)
+
+        with (
+            patch("totem.rooms.api.publish_state"),
+            patch("totem.rooms.api.mute_all_participants", side_effect=LiveKitPermissionError("timeout", "timeout")),
+        ):
+            response = _post_event(client, session.slug, {"type": "end_room", "reason": "keeper_ended"}, 0)
+
+        room.refresh_from_db()
+        assert room.status == RoomStatus.ENDED
+        assert response.status_code == 200
+        assert response.json()["status"] == "ended"
 
     def test_start_room(self, client_with_user: tuple[Client, User]):
         client, user = client_with_user

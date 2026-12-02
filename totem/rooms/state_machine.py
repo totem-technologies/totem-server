@@ -182,8 +182,11 @@ def record_join(session: Session, user: User) -> bool:
             manually_ordered = RoomEventLog.objects.filter(room=room, event_type="reorder").exists()
             if not manually_ordered:
                 _sort_by_experience(room, session)
-        elif not already_joined:
-            room.talking_order = [slug for slug in room.talking_order if slug != user.slug] + [user.slug]
+        elif user.slug not in room.talking_order:
+            if user.slug == room.keeper:
+                room.talking_order.insert(0, user.slug)
+            else:
+                room.talking_order.append(user.slug)
         if session.space.meeting_provider == session.space.MeetingProviderChoices.LIVEKIT:
             if user.slug not in admitted_slugs(session):
                 raise TransitionError(code=ErrorCode.NOT_JOINABLE, message="Participant is not admitted")

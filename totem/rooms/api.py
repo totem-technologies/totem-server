@@ -139,21 +139,26 @@ def post_event(
         # If these fail, clients will catch up via polling.
         publish_state(session_slug, state)
 
-        match body.event:
-            case StartRoomEvent() | ForcePassStickEvent():
-                mute_all_participants(session_slug, except_identity=state.current_speaker)
-            case AcceptStickEvent():
-                mute_all_participants(session_slug, except_identity=actor)
-            case EndRoomEvent():
-                mute_all_participants(session_slug)
-            case BanParticipantEvent(participant_slug=slug):
-                banned_user = User.objects.filter(slug=slug).first()
-                if banned_user is not None:
-                    analytics.user_banned_from_room(banned_user, session_slug)
-                if room and room.session.space.meeting_provider == Space.MeetingProviderChoices.LIVEKIT:
-                    admission.remove_revoked(session_slug, user, slug, RemoveReason.BAN)
-                else:
-                    remove_participant(session_slug, slug, reason=RemoveReason.BAN)
+        try:
+            match body.event:
+                case StartRoomEvent() | ForcePassStickEvent():
+                    mute_all_participants(session_slug, except_identity=state.current_speaker)
+                case AcceptStickEvent():
+                    mute_all_participants(session_slug, except_identity=actor)
+                case EndRoomEvent():
+                    mute_all_participants(session_slug)
+        except (LiveKitConfigurationError, LiveKitPermissionError):
+            logger.exception("Failed to mute participants after room event for session %s", session_slug)
+
+        if isinstance(body.event, BanParticipantEvent):
+            slug = body.event.participant_slug
+            banned_user = User.objects.filter(slug=slug).first()
+            if banned_user is not None:
+                analytics.user_banned_from_room(banned_user, session_slug)
+            if room and room.session.space.meeting_provider == Space.MeetingProviderChoices.LIVEKIT:
+                admission.remove_revoked(session_slug, user, slug, RemoveReason.BAN)
+            else:
+                remove_participant(session_slug, slug, reason=RemoveReason.BAN)
 
         return Status(200, state)
     except TransitionError as error:
