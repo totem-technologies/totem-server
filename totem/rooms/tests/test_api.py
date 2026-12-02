@@ -1153,6 +1153,7 @@ class TestJoinRoom:
             duration_minutes=60,
         )
         session.attendees.add(keeper, user)
+        session.joined.add(user)
         SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
         room = Room.objects.get_or_create_for_session(session)
         room.date_created = start
@@ -1176,6 +1177,7 @@ class TestJoinRoom:
             duration_minutes=60,
         )
         session.attendees.add(keeper, user)
+        session.joined.add(user)
         SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
         room = Room.objects.get_or_create_for_session(session)
         room.date_created = start

@@ -48,6 +48,8 @@ class TestRoomAdmin:
     @pytest.mark.django_db
     def test_room_closure_broadcasts_admission_change(self, django_capture_on_commit_callbacks):
         session = SessionFactory()
+        session.space.meeting_provider = session.space.MeetingProviderChoices.LIVEKIT
+        session.space.save(update_fields=["meeting_provider"])
         room = Room.objects.get_or_create_for_session(session)
         room.status = RoomStatus.ENDED
         room.end_reason = EndReason.KEEPER_ENDED
@@ -62,6 +64,24 @@ class TestRoomAdmin:
 
         assert len(callbacks) == 1
         publish.assert_called_once_with(session.slug)
+
+    @pytest.mark.django_db
+    def test_non_livekit_room_closure_does_not_broadcast(self, django_capture_on_commit_callbacks):
+        session = SessionFactory()
+        room = Room.objects.get_or_create_for_session(session)
+        room.status = RoomStatus.ENDED
+        room.end_reason = EndReason.KEEPER_ENDED
+        request = RequestFactory().post("/")
+        request.user = session.space.author
+
+        with (
+            patch("totem.rooms.admission.publish_admission_change") as publish,
+            django_capture_on_commit_callbacks(execute=True) as callbacks,
+        ):
+            RoomAdmin(Room, AdminSite()).save_model(request, room, None, True)
+
+        assert callbacks == []
+        publish.assert_not_called()
 
     @pytest.mark.django_db(transaction=True)
     def test_admin_can_save_while_room_event_holds_session_lock(self) -> None:

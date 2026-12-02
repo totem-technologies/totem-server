@@ -120,8 +120,10 @@ class RoomAdmin(StaleDataCheckAdminMixin, admin.ModelAdmin):
             original_status = Room.objects.values_list("status", flat=True).get(pk=obj.pk) if change else None
             obj.approval_required = Room.objects.values_list("approval_required", flat=True).get(pk=obj.pk)
             super().save_model(request, obj, form, change)
-            if original_status != obj.status and (
-                original_status == RoomStatus.ENDED or obj.status == RoomStatus.ENDED
+            if (
+                session.space.meeting_provider == session.space.MeetingProviderChoices.LIVEKIT
+                and original_status != obj.status
+                and (original_status == RoomStatus.ENDED or obj.status == RoomStatus.ENDED)
             ):
                 notify_changed(session)
             # Sync session.ended_at when room status changes

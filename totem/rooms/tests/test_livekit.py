@@ -441,12 +441,14 @@ class TestDisableCameraParticipant:
 
 
 class TestPublishAdmissionChange:
+    @override_settings(**LK_SETTINGS)
     def test_broadcasts_reliable_invalidation_to_the_whole_room(self):
         mock_lkapi = _make_mock_lkapi()
 
         with patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi):
             publish_admission_change("room-1")
 
+        mock_lkapi.room.send_data.assert_called_once()
         request = mock_lkapi.room.send_data.call_args.args[0]
         assert request.room == "room-1"
         assert request.topic == "totem.admission.v2"
@@ -454,6 +456,7 @@ class TestPublishAdmissionChange:
         assert request.kind == api.DataPacket.Kind.RELIABLE
         assert not request.destination_identities
 
+    @override_settings(**LK_SETTINGS)
     def test_notification_failure_is_logged(self, caplog):
         mock_lkapi = _make_mock_lkapi()
         mock_lkapi.room.send_data.side_effect = Exception("private infrastructure detail")
@@ -464,6 +467,7 @@ class TestPublishAdmissionChange:
         ):
             publish_admission_change("room-1")
 
+        mock_lkapi.room.send_data.assert_awaited_once()
         assert "Failed to publish admission change for session room-1" in caplog.text
 
 

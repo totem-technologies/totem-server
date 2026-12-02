@@ -1331,6 +1331,17 @@ class TestBanParticipant:
 
         assert user1.slug not in state.talking_order
 
+    def test_ban_persists_when_livekit_presence_is_unknown(self):
+        keeper = UserFactory()
+        user1 = UserFactory()
+        room, slug = _setup_room(keeper, [keeper, user1])
+        room.session.space.meeting_provider = room.session.space.MeetingProviderChoices.LIVEKIT
+        room.session.space.save(update_fields=["meeting_provider"])
+        state = apply_event(slug, keeper.slug, BanParticipantEvent(participantSlug=user1.slug), 0, None)
+
+        assert user1.slug in state.banned_participants
+        assert user1.slug not in state.talking_order
+
     def test_ban_current_speaker_transfers_stick(self):
         keeper = UserFactory()
         user1 = UserFactory()

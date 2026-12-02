@@ -53,7 +53,7 @@ async def _publish_state(room_name: str, state: RoomState) -> None:
 
 
 async def _publish_admission_change(room_name: str) -> None:
-    async with _get_api() as lkapi:
+    async with _bounded_api() as lkapi:
         await lkapi.room.send_data(
             api.SendDataRequest(
                 room=room_name,

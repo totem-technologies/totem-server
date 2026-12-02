@@ -53,7 +53,7 @@ def apply_event(
     actor: str,  # user slug
     event: RoomEvent | EmptyRoomEvent,
     last_seen_version: int | None,
-    connected: set[str],  # user slugs currently in the LiveKit room
+    connected: set[str] | None,  # None means LiveKit presence is unknown
 ) -> RoomState:
     """
     The state machine entry point. Acquires the Session row lock,
@@ -80,12 +80,14 @@ def apply_event(
             if closure_reason(session) and not isinstance(event, EndRoomEvent):
                 raise TransitionError(code=ErrorCode.ROOM_ALREADY_ENDED, message="This session has ended")
             admitted = admitted_slugs(session)
-            connected = connected & admitted
+            if connected is not None:
+                connected = connected & admitted
             if not isinstance(event, EndRoomEvent) and (
-                actor not in admitted or (not is_keeper(session, actor) and actor not in connected)
+                actor not in admitted
+                or (connected is not None and not is_keeper(session, actor) and actor not in connected)
             ):
                 raise TransitionError(code=ErrorCode.NOT_IN_ROOM, message="Participant is not admitted and connected")
-            if isinstance(event, StartRoomEvent) and room.keeper not in connected:
+            if isinstance(event, StartRoomEvent) and connected is not None and room.keeper not in connected:
                 raise TransitionError(code=ErrorCode.KEEPER_NOT_IN_ROOM, message="Keeper must be in the room")
 
         if isinstance(event, EmptyRoomEvent):
@@ -101,27 +103,33 @@ def apply_event(
         state_before = room.to_state()
 
         # Reconcile talking order with who's actually connected.
-        if livekit_room:
+        if livekit_room and connected is not None:
             room.talking_order = [slug for slug in room.talking_order if slug in admitted]
             if room.current_speaker not in admitted:
                 room.current_speaker = None
             if room.next_speaker not in admitted:
                 room.next_speaker = None
-        _reconcile_talking_order(room, connected)
+        if connected is not None:
+            _reconcile_talking_order(room, connected)
 
         match event:
             case EmptyRoomEvent():
                 # reconciliation already happened above
                 pass
             case StartRoomEvent(prompt=prompt):
+                assert connected is not None
                 _handle_start(room, actor, connected, prompt)
             case PassStickEvent(prompt=prompt, session_prompt_id=session_prompt_id):
+                assert connected is not None
                 _handle_pass(room, actor, connected, prompt, session_prompt_id)
             case AcceptStickEvent():
+                assert connected is not None
                 _handle_accept(room, actor, connected)
             case ForcePassStickEvent():
+                assert connected is not None
                 _handle_force_pass(room, actor, connected)
             case ReorderEvent(talking_order=new_order):
+                assert connected is not None
                 _handle_reorder(room, actor, new_order, connected)
             case SetPromptEvent(prompt=prompt, session_prompt_id=session_prompt_id):
                 _handle_set_prompt(room, actor, prompt, session_prompt_id)
@@ -141,7 +149,11 @@ def apply_event(
                 raise AssertionError(f"Unhandled event type: {type(event).__name__}")
 
         state = persist_room_state_change(room, state_before, event.type, actor)
-        if isinstance(event, (EndRoomEvent, BanParticipantEvent, UnbanParticipantEvent)) and state != state_before:
+        if (
+            livekit_room
+            and isinstance(event, (EndRoomEvent, BanParticipantEvent, UnbanParticipantEvent))
+            and state != state_before
+        ):
             notify_changed(session)
 
     return state
@@ -670,7 +682,7 @@ def _handle_end(room: Room, actor: str, reason: EndReason) -> None:
     room.session.save(update_fields=["ended_at"])
 
 
-def _handle_ban(room: Room, actor: str, participant_slug: str, connected: set[str]) -> None:
+def _handle_ban(room: Room, actor: str, participant_slug: str, connected: set[str] | None) -> None:
     _require_keeper(room, actor)
     _require_not_ended(room)
 
@@ -690,7 +702,8 @@ def _handle_ban(room: Room, actor: str, participant_slug: str, connected: set[st
     # A ban is an explicit removal, so reconciliation should recover from the
     # remaining connected participants rather than retaining the banned turn.
     _remove_from_talking_order(room, participant_slug, turn_state=TurnState.SPEAKING)
-    _reconcile_talking_order(room, connected - {participant_slug})
+    if connected is not None:
+        _reconcile_talking_order(room, connected - {participant_slug})
 
 
 def _handle_unban(room: Room, actor: str, participant_slug: str) -> None:
