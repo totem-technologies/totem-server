@@ -40,12 +40,31 @@ class TestSpaceSocial:
         content = response.content.decode()
         assert content.index("Session cards") < content.index(f"{session.slug}-square.jpg")
         assert content.index(f"{session.slug}-tall.jpg") < content.index("Space cards")
-        assert content.index("Space cards") < content.index(f"{session.slug}-evergreen-2a-portrait.jpg")
+        assert content.index("Space cards") < content.index(f"{session.space.slug}-evergreen-2a-portrait.jpg")
+        for image_format, filename in (("square", "square"), ("2to1", "wide"), ("4to5", "tall")):
+            image_url = reverse(
+                "spaces:session_social_img", kwargs={"session_slug": session.slug, "image_format": image_format}
+            )
+            assert f'href="{image_url}"' in content
+            assert f'download="{session.slug}-{filename}.jpg"' in content
         for design in ("2a", "2b"):
             for image_format, orientation in (("4to5", "portrait"), ("2to1", "landscape")):
                 image_url = f"{session.space.get_absolute_url()}?social={design}&format={image_format}"
-                assert image_url.replace("&", "&amp;") in content
-                assert f'download="{session.slug}-evergreen-{design}-{orientation}.jpg"' in content
+                escaped_url = image_url.replace("&", "&amp;")
+                assert escaped_url in content
+                assert content.count(f'src="{escaped_url}"') == 1
+                assert f'download="{session.space.slug}-evergreen-{design}-{orientation}.jpg"' in content
+                assert f"{session.slug}-evergreen-{design}-{orientation}.jpg" not in content
+
+    def test_space_preview_is_available_without_upcoming_sessions(self, client, db):
+        space = SpaceFactory(title="No Sessions Space")
+        response = client.get(reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=preview")
+
+        assert response.status_code == 200
+        assert response.context["object"] == space
+        content = response.content.decode()
+        assert "No Sessions Space" in content
+        assert f'download="{space.slug}-evergreen-2a-portrait.jpg"' in content
 
     def test_unpublished_social_card_matches_existing_staff_access(self, client, db):
         space = SpaceFactory(published=False)
@@ -57,10 +76,13 @@ class TestSpaceSocial:
         staff = UserFactory(is_staff=True)
         client.force_login(staff)
         assert client.get(reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=preview").status_code == 200
+        response = client.get(image_url)
+        assert response.status_code == 200
+        assert response["Cache-Control"] == "private, no-store"
 
     def test_image_uses_space_information(self, client, db):
         space = SpaceFactory(title="Space title", subtitle="Space tagline", recurring="Once a month")
-        SessionFactory(space=space, title="Session-only title")
+        session = SessionFactory(space=space, title="Session-only title")
         url = reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=2b&format=4to5"
         with patch("totem.spaces.views.generate_evergreen_space_image") as generate:
             generate.return_value.to_jpeg.return_value = b"image"
@@ -70,6 +92,37 @@ class TestSpaceSocial:
         assert params.subtitle == space.subtitle
         assert params.recurring == space.recurring
         assert params.author_name == space.author.name
+        assert params.title != session.title
+        assert params.title == space.title
+
+    def test_repeated_space_image_requests_are_cached_and_text_changes_invalidate(self, client, db):
+        space = SpaceFactory(title="Cacheable Space")
+        url = reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=2a&format=4to5"
+        with patch("totem.spaces.views.generate_evergreen_space_image") as generate:
+            generate.return_value.to_jpeg.return_value = b"jpeg"
+            client.get(url)
+            client.get(url)
+            assert generate.call_count == 1
+
+            space.title = "Changed Cacheable Space"
+            space.save()
+            client.get(url)
+            assert generate.call_count == 2
+
+            space.author.name = "Updated Keeper"
+            space.author.save(update_fields=["name"])
+            client.get(url)
+            assert generate.call_count == 3
+
+            space.image.name = "spaces/test/updated-artwork.jpg"
+            space.save(update_fields=["image"])
+            client.get(url)
+            assert generate.call_count == 4
+
+            space.author.profile_image.name = "profiles/test/updated-avatar.jpg"
+            space.author.save(update_fields=["profile_image"])
+            client.get(url)
+            assert generate.call_count == 5
 
     def test_invalid_design_and_format_return_404(self, client, db):
         space = SpaceFactory()
@@ -88,6 +141,7 @@ class TestSpaceSocial:
                 assert response.status_code == 200
                 assert response["Content-Type"] == "image/jpeg"
                 assert response.content.startswith(b"\xff\xd8")
+                assert response["Cache-Control"] == "private, no-store"
 
 
 class TestSpaceDetailView:

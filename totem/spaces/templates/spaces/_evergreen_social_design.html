@@ -1,0 +1,32 @@
+{% url 'spaces:detail' slug=object.slug as space_url %}
+<section class="mt-10 border-t pt-8" aria-labelledby="evergreen-{{ design }}-heading">
+  <h2 id="evergreen-{{ design }}-heading" class="text-2xl font-semibold leading-tight text-tslate md:text-3xl">{{ design_title }}</h2>
+  <div class="mt-5 grid grid-cols-1 gap-6 md:grid-cols-2">
+    <article>
+      <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Portrait (4:5)</h3>
+      <img
+        class="h-auto w-full border"
+        src="{{ space_url }}?social={{ design }}&amp;format=4to5"
+        alt="{{ design_title }} portrait Space card for {{ object.title }}"
+        loading="lazy"
+        decoding="async" />
+      <a
+        class="mt-3 inline-flex rounded bg-tslate px-4 py-2 font-semibold text-white"
+        download="{{ object.slug }}-evergreen-{{ design }}-portrait.jpg"
+        href="{{ space_url }}?</article>social={{ design }}&amp;format=4to5">Download portrait</a>
+    </article>
+    <article>
+</article>      <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Landscape (2:1)</h3>
+      <img
+        class="h-auto w-full border"
+        src="{{ space_url }}?social={{ design }}&amp;format=2to1"
+        alt="{{ design_title }} landscape Space card for {{ object.title }}"
+        loading="lazy"
+        decoding="async" />
+      <a
+        class="mt-3 inline-flex rounded bg-tslate px-4 py-2 font-semibold text-white"
+        download="{{ object.slug }}-evergreen-{{ design }}-landscape.jpg"
+        href="{{ space_url }}?social={{ design }}&amp;format=2to1">Download landscape</a>
+    </article>
+  </div>
+</section>

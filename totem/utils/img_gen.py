@@ -8,14 +8,18 @@
 #
 # Templates live in totem/utils/templates/img_gen/
 
+import base64
 import hashlib
+import io
 import os
 from dataclasses import asdict, dataclass
 from typing import Any
 
 import dynimg
+import requests
 from django.conf import settings
 from django.template.loader import render_to_string
+from PIL import Image, ImageFont, ImageOps
 from typing_extensions import override
 
 
@@ -167,15 +171,86 @@ def generate_blog_image(params: BlogImageParams) -> dynimg.Image:
     return _render(html, params.width, params.height)
 
 
+def _prepared_image(path: str, size: tuple[int, int], focal_point: tuple[float, float]) -> str:
+    """Return a center/focal-point crop as a data URL without changing its aspect ratio."""
+    try:
+        if path.startswith(("http://", "https://")):
+            response = requests.get(path, timeout=10)
+            response.raise_for_status()
+            source = io.BytesIO(response.content)
+        else:
+            source = path
+        with Image.open(source) as image:
+            image = ImageOps.fit(image.convert("RGB"), size, method=Image.Resampling.LANCZOS, centering=focal_point)
+            output = io.BytesIO()
+            image.save(output, format="JPEG", quality=90)
+    except (OSError, requests.RequestException):
+        return ""
+    encoded = base64.b64encode(output.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{encoded}"
+
+
+def _fit_title(title: str, width: int, max_height: int, max_size: int) -> tuple[int, int]:
+    font_path = os.path.join(_assets_dir(), "static/fonts/Montserrat-VariableFont_wght.ttf")
+    last_line_count = 0
+    for size in range(max_size, 17, -1):
+        font = ImageFont.truetype(font_path, size)
+        font.set_variation_by_axes([700])
+        lines: list[str] = []
+        for paragraph in title.splitlines() or [title]:
+            line = ""
+            for word in paragraph.split():
+                pieces = [word]
+                if font.getlength(word) > width:
+                    pieces = []
+                    piece = ""
+                    for character in word:
+                        if piece and font.getlength(piece + character) > width:
+                            pieces.append(piece)
+                            piece = ""
+                        piece += character
+                    if piece:
+                        pieces.append(piece)
+                for piece in pieces:
+                    candidate = f"{line} {piece}".strip()
+                    if line and font.getlength(candidate) > width:
+                        lines.append(line)
+                        line = piece
+                    else:
+                        line = candidate
+            if line:
+                lines.append(line)
+        last_line_count = len(lines)
+        line_height = font.getbbox("Ag")[3] - font.getbbox("Ag")[1]
+        if len(lines) * line_height * 1.12 <= max_height:
+            return size, len(lines)
+    return 18, last_line_count
+
+
 def generate_evergreen_space_image(params: EvergreenSpaceImageParams) -> dynimg.Image:
+    portrait = params.height > params.width
+    design = params.design if params.design in ("2a", "2b") else "2a"
+    title_width = (920 if design == "2a" else 900) if portrait else (520 if design == "2a" else 500)
+    title_height = (320 if design == "2b" else 380) if portrait else 200
+    title_size, title_lines = _fit_title(params.title, title_width, title_height, 112 if portrait else 76)
+    art_size = {
+        (True, "2a"): (1080, 500),
+        (True, "2b"): (984, 500),
+        (False, "2a"): (582, 520),
+        (False, "2b"): (590, 532),
+    }[(portrait, design)]
     ctx = _base_context(params)
     ctx.update(
         title=params.title,
         subtitle=params.subtitle,
         recurring=params.recurring,
-        design=params.design,
-        title_font_size=max(3.0, min(_title_font_size(params.title, params.width), 240 / max(len(params.title), 1))),
-        author_font_size=2.8 if len(params.author_name) > 24 else 3.8,
+        design=design,
+        canvas="portrait" if portrait else "landscape",
+        title_font_size=title_size,
+        title_lines=title_lines,
+        art_src=_prepared_image(params.background_path, art_size, (0.5, 0.62)),
+        avatar_crop_src=_prepared_image(params.author_img_path, (180, 180), (0.5, 0.5)),
+        author_font_size=34 if portrait else 28,
     )
     html = render_to_string("img_gen/evergreen_space.html", ctx)
     return _render(html, params.width, params.height)

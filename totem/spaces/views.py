@@ -1,10 +1,13 @@
 import datetime
+import hashlib
+import os
 from dataclasses import dataclass
 
 import pytz
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.views import redirect_to_login
+from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.http import Http404, HttpRequest, HttpResponse, JsonResponse
@@ -241,6 +244,31 @@ def calendar(request: HttpRequest, session_slug: str):
     return render(request, "spaces/calendaradd.html", {"event": session, "session": session})
 
 
+def _evergreen_image_cache_key(space: Space, params: EvergreenSpaceImageParams) -> str:
+    template_path = os.path.join(settings.BASE_DIR, "totem/utils/templates/img_gen/evergreen_space.html")
+    font_path = os.path.join(settings.BASE_DIR, "totem/static/fonts/Montserrat-VariableFont_wght.ttf")
+    default_art_path = os.path.join(settings.BASE_DIR, "totem/static/images/spaces/default-bg.jpg")
+    default_avatar_path = os.path.join(settings.BASE_DIR, "totem/static/images/default-avatar.jpg")
+    cache_values = (
+        space.pk,
+        params.design,
+        params.width,
+        params.height,
+        params.title,
+        params.subtitle,
+        params.recurring,
+        params.author_name,
+        space.image.name if space.image else "",
+        space.author.profile_image.name if space.author.profile_image else "",
+        os.stat(template_path).st_mtime_ns,
+        os.stat(font_path).st_mtime_ns,
+        os.stat(default_art_path).st_mtime_ns,
+        os.stat(default_avatar_path).st_mtime_ns,
+    )
+    digest = hashlib.sha256(repr(cache_values).encode("utf-8")).hexdigest()
+    return f"evergreen-space-image:{digest}"
+
+
 def _space_social_img(space: Space, design: str, image_format: str) -> HttpResponse:
     sizes = {"2to1": (1280, 640), "4to5": (1080, 1350)}
     if design not in ("2a", "2b") or image_format not in sizes:
@@ -267,8 +295,13 @@ def _space_social_img(space: Space, design: str, image_format: str) -> HttpRespo
         height=height,
         design=design,
     )
-    response = HttpResponse(generate_evergreen_space_image(params).to_jpeg(), content_type="image/jpeg")
-    response["Cache-Control"] = "max-age=600"
+    jpeg = cache.get_or_set(
+        _evergreen_image_cache_key(space, params),
+        lambda: generate_evergreen_space_image(params).to_jpeg(),
+        timeout=600,
+    )
+    response = HttpResponse(jpeg, content_type="image/jpeg")
+    response["Cache-Control"] = "private, no-store"
     return response
 
 
