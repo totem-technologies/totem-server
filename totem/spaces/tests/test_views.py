@@ -18,6 +18,20 @@ from .factories import SessionFactory, SpaceFactory
 
 
 class TestSpaceSocial:
+    def test_session_schedule_keeps_pacific_date_and_eastern_next_day_label(self, client, db):
+        session = SessionFactory(start=datetime.datetime(2026, 6, 16, 4, 30, tzinfo=datetime.UTC))
+        with patch("totem.spaces.views._make_social_img") as generate:
+            generate.return_value.to_jpeg.return_value = b"jpeg"
+            response = client.get(
+                reverse("spaces:session_social_img", kwargs={"session_slug": session.slug, "image_format": "square"})
+            )
+
+        assert response.status_code == 200
+        _, day, time_pst, time_est, _ = generate.call_args.args
+        assert day == "June 15, 2026"
+        assert time_pst == "9:30 PM PST"
+        assert time_est == "12:30 AM EST+1"
+
     def test_social_card_uses_space_data_not_session_details(self, client, db):
         space = SpaceFactory(title="Evergreen Space Title", subtitle="Evergreen Space Subtitle")
         session = SessionFactory(space=space)

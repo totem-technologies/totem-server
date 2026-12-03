@@ -246,6 +246,8 @@ def calendar(request: HttpRequest, session_slug: str):
 
 def _evergreen_image_cache_key(space: Space, params: EvergreenSpaceImageParams) -> str:
     template_path = os.path.join(settings.BASE_DIR, "totem/utils/templates/img_gen/evergreen_space.html")
+    renderer_path = os.path.join(settings.BASE_DIR, "totem/utils/img_gen.py")
+    safe_area_path = os.path.join(settings.BASE_DIR, "totem/utils/evergreen_safe_areas.py")
     font_path = os.path.join(settings.BASE_DIR, "totem/static/fonts/Montserrat-VariableFont_wght.ttf")
     default_art_path = os.path.join(settings.BASE_DIR, "totem/static/images/spaces/default-bg.jpg")
     default_avatar_path = os.path.join(settings.BASE_DIR, "totem/static/images/default-avatar.jpg")
@@ -261,6 +263,8 @@ def _evergreen_image_cache_key(space: Space, params: EvergreenSpaceImageParams) 
         space.image.name if space.image else "",
         space.author.profile_image.name if space.author.profile_image else "",
         os.stat(template_path).st_mtime_ns,
+        os.stat(renderer_path).st_mtime_ns,
+        os.stat(safe_area_path).st_mtime_ns,
         os.stat(font_path).st_mtime_ns,
         os.stat(default_art_path).st_mtime_ns,
         os.stat(default_avatar_path).st_mtime_ns,

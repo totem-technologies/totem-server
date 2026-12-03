@@ -203,9 +203,10 @@
         }
     }
 
+    {% block custom_styles %}{% endblock %}
     {% endlocalize %}
 </style></head>
-{% localize off %}<body style="width: {{ width }}px; height: {{ height }}px;">{% endlocalize %}
+{% localize off %}<body class="{% block body_class %}{% endblock %}" style="width: {{ width }}px; height: {{ height }}px;">{% endlocalize %}
     <div class="top-bar"></div>
     <div class="card">
         <div class="layout">
@@ -215,10 +216,9 @@
                 <span class="header-org"> @ totem.org</span>
             </div>
             {% endblock %}
-            <div class="image-wrap">
+            <div class="image-wrap {% block image_wrap_class %}{% endblock %}">
                 {% block image_overlay %}{% endblock %}
-                <img class="image" src="{{ background_src }}" />
-                <img class="avatar-overlay" src="{{ avatar_src }}" />
+                {% block card_images %}<img class="image" src="{{ background_src }}" /><img class="avatar-overlay" src="{{ avatar_src }}" />{% endblock %}
             </div>
             <div class="text-side">
                 {% block header_h %}
