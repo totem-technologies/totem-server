@@ -15,39 +15,45 @@
       <div class="mt-6 grid grid-cols-1 gap-8 md:grid-cols-2">
         <div>
           <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Square</h3>
+          <img
+            class="h-auto w-full border"
+            src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="square" %}"
+            alt="Square session card preview"
+            loading="lazy"
+            decoding="async" />
           <a
+            class="mt-3 inline-flex rounded bg-tslate px-4 py-2 font-semibold text-white"
             aria-label="Download square session card"
             download="{{ session.slug }}-square.jpg"
-            href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="square" %}">
-            <img
-              class="border"
-              src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="square" %}"
-              alt="" />
-          </a>
+            href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="square" %}">Download square</a>
         </div>
         <div>
           <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Landscape (2:1)</h3>
+          <img
+            class="h-auto w-full border"
+            src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="2to1" %}"
+            alt="Landscape session card preview"
+            loading="lazy"
+            decoding="async" />
           <a
+            class="mt-3 inline-flex rounded bg-tslate px-4 py-2 font-semibold text-white"
             aria-label="Download landscape session card"
             download="{{ session.slug }}-wide.jpg"
-            href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="2to1" %}">
-            <img
-              class="border"
-              src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="2to1" %}"
-              alt="" />
-          </a>
+            href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="2to1" %}">Download landscape</a>
         </div>
         <div>
           <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Portrait (4:5)</h3>
+          <img
+            class="h-auto w-full border"
+            src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="4to5" %}"
+            alt="Portrait session card preview"
+            loading="lazy"
+            decoding="async" />
           <a
+            class="mt-3 inline-flex rounded bg-tslate px-4 py-2 font-semibold text-white"
             aria-label="Download portrait session card"
             download="{{ session.slug }}-tall.jpg"
-            href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="4to5" %}">
-            <img
-              class="border"
-              src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="4to5" %}"
-              alt="" />
-          </a>
+            href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="4to5" %}">Download portrait</a>
         </div>
       </div>
     </section>

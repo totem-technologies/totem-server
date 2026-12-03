@@ -1,6 +1,6 @@
 {% extends "img_gen/_base.html" %}
 
-{% block body_class %}session-card{% endblock %}
+{% block body_class %}session-card {{ canvas }}{% endblock %}
 
 {% block custom_styles %}
     .session-card .card {
@@ -11,12 +11,17 @@
     .session-card .layout { flex: 1; min-height: 0; }
     .session-card .header { margin: 0 0 18px; }
     .session-card .header-v { display: block; }
+    .session-card.square .header-v { margin-left: {{ square_text_inset }}px; margin-right: {{ square_text_inset }}px; }
+    .session-card.square .schedule { text-align: left; }
+    .session-card.square .image-wrap { align-self: flex-start; margin-left: {{ square_text_inset }}px; }
+    .session-card.portrait .image-wrap { align-self: flex-start; }
+    .session-card.portrait .schedule { text-align: left; }
     .session-card .category-wrap { overflow: visible; overflow-wrap: anywhere; }
     .session-card .category { font-size: {{ category_font_size }}px; line-height: 1.2; }
     .session-card .image-wrap { max-width: 100%; max-height: {{ art_max_height }}px; }
     .session-card .image { display: block; width: auto; max-width: 100%; max-height: {{ art_max_height }}px; margin: auto; border-radius: 14px; }
     .session-card .avatar-overlay { right: 18px; bottom: 18px; width: 104px; height: 104px; }
-    .session-card .text-side { flex: initial; min-width: 0; padding: 0; overflow: visible; }
+    .session-card .text-side { flex: initial; min-width: 0; padding: 0; overflow: visible; margin-left: {{ square_text_inset }}px; margin-right: {{ square_text_inset }}px; }
     .session-card .header-h { display: none; }
     .session-card .details { display: flex; flex: initial; min-width: 0; flex-direction: column; margin-top: 20px; }
     .session-card .title { font-size: {{ title_font_size }}px; line-height: 1.08; letter-spacing: -0.025em; overflow-wrap: anywhere; }

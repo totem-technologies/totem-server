@@ -65,6 +65,31 @@ def test_evergreen_html_uses_safe_layout_and_fitted_title_for_each_canvas(monkey
             assert rendered["title_width"] == (720 if canvas == "portrait" else 410)
 
 
+def test_name_first_portrait_frequency_chip_aligns_with_safe_content_edge(monkeypatch):
+    captured = {}
+
+    def capture(html, width, height):
+        captured["html"] = html
+        return None
+
+    monkeypatch.setattr(img_gen, "_render", capture)
+    params = img_gen.EvergreenSpaceImageParams(
+        background_path="missing-artwork.jpg",
+        author_img_path="missing-profile.jpg",
+        author_name="Keeper",
+        title="Helping the Helpers",
+        subtitle="A supportive space",
+        recurring="Once a month",
+        width=1080,
+        height=1350,
+        design="2b",
+    )
+
+    img_gen.generate_evergreen_space_image(params)
+
+    assert ".portrait.name-first .frequency { left: 60px; }" in captured["html"]
+
+
 def test_evergreen_art_preparation_crops_to_canvas_without_stretching(tmp_path):
     import base64
     import io
@@ -282,6 +307,38 @@ def test_session_cards_render_all_formats_with_fallbacks_and_fit_long_content():
         with Image.open(io.BytesIO(english)) as image:
             assert image.format == "JPEG"
             assert image.size == (width, height)
+
+
+def test_square_session_text_stays_inside_centered_three_by_four_crop(monkeypatch):
+    rendered = {}
+
+    def capture(template, context):
+        rendered.update(context)
+        return ""
+
+    monkeypatch.setattr(img_gen, "render_to_string", capture)
+    monkeypatch.setattr(img_gen, "_render", lambda *args: None)
+    params = img_gen.SpaceImageParams(
+        background_path="missing-artwork.jpg",
+        author_img_path="missing-profile.jpg",
+        author_name="Keeper",
+        title="Session title",
+        subtitle="Space subtitle",
+        day="Monday",
+        time_pst="7 pm PST",
+        time_est="10 pm EST",
+        width=1080,
+        height=1080,
+    )
+
+    img_gen.generate_space_image(params)
+
+    # A centered 3:4 crop of a square card retains x=135..945. Keep text there,
+    # while allowing artwork to retain the existing wider 60 px safe margin.
+    assert rendered["square_text_inset"] == 75
+    assert rendered["title_width"] == 810
+    assert rendered["art_width"] == 960
+    assert rendered["safe_left"] == rendered["safe_right"] == 60
 
 
 def test_session_secondary_label_truncates_visibly_and_schedule_is_preserved(monkeypatch):

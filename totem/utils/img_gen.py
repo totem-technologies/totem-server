@@ -146,11 +146,13 @@ def _space_html(params: SpaceImageParams) -> str:
     layout_content = safe_area.layout_content
     portrait = params.height >= params.width
     content_width = layout_content.right - layout_content.left
+    square_text_inset = 75 if params.width == params.height else 0
+    text_width = content_width - 2 * square_text_inset
     title = params.title or params.subtitle
     if portrait:
         title_height = 130 if params.width == params.height else 220
         title_size, title_lines = _fit_text(
-            title, content_width, title_height, 76 if params.width == params.height else 84
+            title, text_width, title_height, 76 if params.width == params.height else 84
         )
         art_max_height = 420 if params.width == params.height else 500
         category_height = 64
@@ -159,14 +161,14 @@ def _space_html(params: SpaceImageParams) -> str:
         title_size, title_lines = _fit_text(title, 420, title_height, 54)
         art_max_height = 320
         category_height = 70
-    category_width = content_width if portrait else 420
+    category_width = text_width if portrait else 420
     category = _truncate_to_lines(params.subtitle.upper(), category_width, 2, 30 if portrait else 22, weight=600)
     category_size, category_lines = _fit_text(
         category, category_width, category_height, 30 if portrait else 22, weight=600
     )
     author_label = f"with {params.author_name} @ totem.org"
     author_size, author_lines = _fit_text(
-        author_label, content_width if portrait else 420, 72 if params.width == params.height else 82, 32, weight=500
+        author_label, text_width if portrait else 420, 72 if params.width == params.height else 82, 32, weight=500
     )
     if params.width == params.height and (title_lines > 2 or author_lines > 2):
         art_max_height = 340
@@ -176,7 +178,7 @@ def _space_html(params: SpaceImageParams) -> str:
     schedule = f"{params.day} {params.time_pst} · {params.time_est}".strip()
     schedule_size, schedule_lines = _fit_text(
         schedule,
-        content_width if portrait else 420,
+        text_width if portrait else 420,
         80 if params.width == params.height else 100,
         30 if portrait else 26,
     )
@@ -203,7 +205,7 @@ def _space_html(params: SpaceImageParams) -> str:
         title=title,
         title_font_size=title_size,
         title_lines=title_lines,
-        title_width=content_width if portrait else 420,
+        title_width=text_width if portrait else 420,
         title_height=title_height,
         subtitle=category,
         category_font_size=category_size,
@@ -215,6 +217,7 @@ def _space_html(params: SpaceImageParams) -> str:
         schedule_lines=schedule_lines,
         art_max_height=art_max_height,
         art_width=content_width if portrait else 440,
+        square_text_inset=square_text_inset,
         day=params.day,
         time_pst=params.time_pst,
         time_est=params.time_est,

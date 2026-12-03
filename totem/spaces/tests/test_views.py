@@ -60,7 +60,10 @@ class TestSpaceSocial:
                 "spaces:session_social_img", kwargs={"session_slug": session.slug, "image_format": image_format}
             )
             assert f'href="{image_url}"' in content
+            assert content.count(f'src="{image_url}"') == 1
             assert f'download="{session.slug}-{filename}.jpg"' in content
+        for label in ("Download square", "Download landscape", "Download portrait"):
+            assert label in content
         assert content.index("Art as the Ground") < content.index("Name First")
         for design in ("2a", "2b"):
             for image_format, orientation in (("4to5", "portrait"), ("2to1", "landscape")):

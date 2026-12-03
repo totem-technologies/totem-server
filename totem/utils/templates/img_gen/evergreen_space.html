@@ -51,7 +51,7 @@ body { width: {{ width }}px; height: {{ height }}px; overflow: hidden; font-fami
 .portrait.name-first .heading .identity { margin-top: 18px; }
 
 .portrait.name-first .art-panel { left: 48px; right: 48px; top: 630px; bottom: 220px; }
-.portrait.name-first .frequency { left: 132px; }
+.portrait.name-first .frequency { left: {{ safe_left }}px; }
 .portrait.name-first .footer { left: {{ safe_left }}px; bottom: {{ safe_bottom }}px; }
 
 .portrait.name-first .subtitle { max-height: 120px; }
