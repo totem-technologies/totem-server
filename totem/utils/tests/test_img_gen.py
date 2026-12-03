@@ -1,3 +1,5 @@
+from django.utils import translation
+
 from totem.utils import img_gen
 
 
@@ -46,6 +48,55 @@ def test_evergreen_long_title_keeps_readable_size_and_full_name(monkeypatch):
     img_gen.generate_evergreen_space_image(params)
     assert rendered["title"] == params.title
     assert rendered["title_font_size"] >= 3
+
+
+def test_generated_images_are_locale_independent():
+    import os
+
+    folder_path = os.path.dirname(os.path.realpath(__file__))
+    session_params = img_gen.SpaceImageParams(
+        background_path=f"{folder_path}/img_gen/background.jpg",
+        author_img_path=f"{folder_path}/img_gen/me.jpg",
+        author_name="Bo",
+        title="The Addicted Brain",
+        subtitle="Rediscovering Moderation",
+        day="Jan 10 @ 3:00am PST",
+        time_est="10:00 pm EST",
+        time_pst="10:00 pm PST",
+        width=1080,
+        height=1080,
+    )
+    blog_params = img_gen.BlogImageParams(
+        background_path=session_params.background_path,
+        author_img_path=session_params.author_img_path,
+        author_name="Bo",
+        title="The Addicted Brain",
+        width=1080,
+        height=1080,
+        show_new=True,
+    )
+    evergreen_params = img_gen.EvergreenSpaceImageParams(
+        background_path=session_params.background_path,
+        author_img_path=session_params.author_img_path,
+        author_name="Keeper",
+        title="The Addicted Brain",
+        subtitle="Rediscovering Moderation",
+        recurring="Once a month",
+        width=1280,
+        height=640,
+        design="2a",
+    )
+
+    for params, generate in (
+        (session_params, img_gen.generate_space_image),
+        (blog_params, img_gen.generate_blog_image),
+        (evergreen_params, img_gen.generate_evergreen_space_image),
+    ):
+        with translation.override("en-us"):
+            english = generate(params).to_jpeg()
+        with translation.override("pt-br"):
+            portuguese = generate(params).to_jpeg()
+        assert portuguese == english
 
 
 def test_gen():

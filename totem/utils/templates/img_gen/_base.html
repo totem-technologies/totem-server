@@ -2,7 +2,9 @@
 <html>
 <head>
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+{% load l10n %}
 <style>
+    {% localize off %}
     * { margin: 0; padding: 0; box-sizing: border-box; }
 
     body {
@@ -201,8 +203,9 @@
         }
     }
 
+    {% endlocalize %}
 </style></head>
-<body style="width: {{ width }}px; height: {{ height }}px;">
+{% localize off %}<body style="width: {{ width }}px; height: {{ height }}px;">{% endlocalize %}
     <div class="top-bar"></div>
     <div class="card">
         <div class="layout">
