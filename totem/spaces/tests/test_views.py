@@ -47,6 +47,7 @@ class TestSpaceSocial:
             )
             assert f'href="{image_url}"' in content
             assert f'download="{session.slug}-{filename}.jpg"' in content
+        assert content.index("Art as the Ground") < content.index("Name First")
         for design in ("2a", "2b"):
             for image_format, orientation in (("4to5", "portrait"), ("2to1", "landscape")):
                 image_url = f"{session.space.get_absolute_url()}?social={design}&format={image_format}"
