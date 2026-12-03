@@ -23,6 +23,31 @@ def test_cache_key():
     assert gold not in str(params.__hash__())
 
 
+def test_evergreen_long_title_keeps_readable_size_and_full_name(monkeypatch):
+    params = img_gen.EvergreenSpaceImageParams(
+        background_path="background.jpg",
+        author_img_path="avatar.jpg",
+        author_name="Keeper",
+        title="A long space name " * 12,
+        subtitle="A subtitle",
+        recurring="Once a month",
+        width=1280,
+        height=640,
+        design="2b",
+    )
+    rendered = {}
+
+    def capture(template, context):
+        rendered.update(context)
+        return ""
+
+    monkeypatch.setattr(img_gen, "render_to_string", capture)
+    monkeypatch.setattr(img_gen, "_render", lambda *args: None)
+    img_gen.generate_evergreen_space_image(params)
+    assert rendered["title"] == params.title
+    assert rendered["title_font_size"] >= 3
+
+
 def test_gen():
     import os
 

@@ -59,6 +59,23 @@ class BlogImageParams:
         return _generate_hash(asdict(self))
 
 
+@dataclass
+class EvergreenSpaceImageParams:
+    background_path: str
+    author_img_path: str
+    author_name: str
+    title: str
+    subtitle: str
+    recurring: str
+    width: int
+    height: int
+    design: str
+
+    @override
+    def __hash__(self):
+        return _generate_hash(asdict(self))
+
+
 def _assets_dir() -> str:
     return os.path.join(str(settings.BASE_DIR), "totem")
 
@@ -106,7 +123,7 @@ def _title_font_size(title: str, width: int) -> float:
         return 5.0
 
 
-def _base_context(params: SpaceImageParams | BlogImageParams) -> dict[str, Any]:
+def _base_context(params: SpaceImageParams | BlogImageParams | EvergreenSpaceImageParams) -> dict[str, Any]:
     """Shared template context for all image types."""
     return {
         "width": params.width,
@@ -147,6 +164,20 @@ def generate_space_image(params: SpaceImageParams) -> dynimg.Image:
 
 def generate_blog_image(params: BlogImageParams) -> dynimg.Image:
     html = _blog_html(params)
+    return _render(html, params.width, params.height)
+
+
+def generate_evergreen_space_image(params: EvergreenSpaceImageParams) -> dynimg.Image:
+    ctx = _base_context(params)
+    ctx.update(
+        title=params.title,
+        subtitle=params.subtitle,
+        recurring=params.recurring,
+        design=params.design,
+        title_font_size=max(3.0, min(_title_font_size(params.title, params.width), 240 / max(len(params.title), 1))),
+        author_font_size=2.8 if len(params.author_name) > 24 else 3.8,
+    )
+    html = render_to_string("img_gen/evergreen_space.html", ctx)
     return _render(html, params.width, params.height)
 
 

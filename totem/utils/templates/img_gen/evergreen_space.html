@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+        width: {{ width }}px;
+        height: {{ height }}px;
+        overflow: hidden;
+        background: #f3f1e9;
+        color: #262f37;
+        font-family: 'Montserrat', 'Twemoji COLRv0', sans-serif;
+    }
+    .card { position: relative; width: 100%; height: 100%; overflow: hidden; background: #f3f1e9; }
+    .heading { position: absolute; z-index: 1; top: 6%; left: 7%; right: 7%; }
+    .title { font-size: {{ title_font_size }}vmin; line-height: 1.05; font-weight: 700; letter-spacing: -0.03em; overflow-wrap: anywhere; }
+    .subtitle { margin-top: 1.5vmin; font-size: 2.8vmin; font-weight: 500; }
+    .art-panel {
+        position: absolute;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+        background: #f4dc92;
+        border-radius: 3vmin;
+    }
+    .art { max-width: 100%; max-height: {{ height }}px; }
+    .identity { display: flex; align-items: center; gap: 1.8vmin; min-width: 0; }
+    .avatar {
+        flex: none;
+        width: 10vmin;
+        height: 10vmin;
+        max-width: 120px;
+        max-height: 120px;
+        border-radius: 50%;
+        border: 0.4vmin solid #f3f1e9;
+    }
+    .byline { font-size: {{ author_font_size }}vmin; line-height: 1.1; font-weight: 600; }
+    .org { margin-top: 0.4vmin; font-size: 2.8vmin; font-weight: 600; }
+    .recurring {
+        margin-top: 1.5vmin;
+        color: #987aa5;
+        font-size: 2.8vmin;
+        font-weight: 700;
+    }
+
+    /* 2a: artwork is the focal ground, with the title above and keeper footer below. */
+    .art-ground .heading { top: 6%; background: #f4dc92; padding: 1vmin; }
+    .art-ground .art-panel { top: 0; right: 0; bottom: 19%; left: 0; border-radius: 0; align-items: flex-end; }
+    .art-ground .identity { position: absolute; bottom: 4%; left: 7%; max-width: 86%; }
+    .art-ground .art-ground-recurring { margin-top: 0.5vmin; }
+
+    /* 2b: name and details lead, followed by a dedicated artwork panel. */
+    .name-first .identity { position: absolute; top: 6%; left: 7%; max-width: 86%; }
+    .name-first .heading { top: 21%; }
+    .name-first .art-panel { top: 49%; right: 7%; bottom: 5%; left: 7%; }
+    .name-first .recurring { margin-top: 1vmin; }
+
+    @media (min-width: 1200px) {
+        .heading { top: 8%; left: 6%; right: 48%; }
+        .title { font-size: {{ title_font_size }}vmin; }
+        .subtitle { font-size: 2.6vmin; }
+        .art-ground .heading { top: 8%; right: 48%; }
+        .art-ground .art-panel { top: 4%; right: 3%; bottom: 4%; left: 3%; border-radius: 2vmin; justify-content: flex-end; }
+        .art-ground .identity { z-index: 1; bottom: 7%; left: 6%; max-width: 38%; }
+
+        .name-first .identity { top: 10%; left: 6%; max-width: 42%; }
+        .name-first .heading { top: 30%; right: 50%; }
+        .name-first .art-panel { top: 8%; right: 5%; bottom: 8%; left: 55%; }
+        .name-first .recurring { margin-top: 1.5vmin; }
+        .avatar { width: 8vmin; height: 8vmin; }
+    }
+</style>
+</head>
+<body>
+<div class="card {% if design == '2b' %}name-first{% else %}art-ground{% endif %}">
+    <div class="heading">
+        <div class="title">{{ title }}</div>
+        <div class="subtitle">{{ subtitle|truncatechars:120 }}</div>
+        {% if design == '2b' and recurring %}<div class="recurring">{{ recurring|truncatechars:65 }}</div>{% endif %}
+    </div>
+    <div class="art-panel">
+        <img class="art" src="{{ background_src }}" />
+    </div>
+
+    <div class="identity">
+        <img class="avatar" src="{{ avatar_src }}" />
+        <div>
+            <div class="byline">{{ author_name|truncatechars:60 }}</div>
+            <div class="org">totem.org</div>
+            {% if design == '2a' and recurring %}<div class="recurring art-ground-recurring">{{ recurring|truncatechars:65 }}</div>{% endif %}
+        </div>
+    </div>
+</div>
+</body>
+</html>

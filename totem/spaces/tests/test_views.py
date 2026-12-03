@@ -17,6 +17,79 @@ from ..models import Space
 from .factories import SessionFactory, SpaceFactory
 
 
+class TestSpaceSocial:
+    def test_social_card_uses_space_data_not_session_details(self, client, db):
+        space = SpaceFactory(title="Evergreen Space Title", subtitle="Evergreen Space Subtitle")
+        session = SessionFactory(space=space)
+        session.title = "Session-only title"
+        session.save()
+
+        response = client.get(reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=preview")
+
+        assert response.status_code == 200
+        assert response.context["object"] == space
+        assert "Evergreen Space Title" in response.content.decode()
+        assert "Evergreen Space Subtitle" in response.content.decode()
+        assert "Session-only title" not in response.content.decode()
+
+    def test_session_social_page_includes_evergreen_downloads(self, client, db):
+        session = SessionFactory()
+        response = client.get(reverse("spaces:session_social", kwargs={"session_slug": session.slug}))
+
+        assert response.status_code == 200
+        content = response.content.decode()
+        assert content.index("Session cards") < content.index(f"{session.slug}-square.jpg")
+        assert content.index(f"{session.slug}-tall.jpg") < content.index("Space cards")
+        assert content.index("Space cards") < content.index(f"{session.slug}-evergreen-2a-portrait.jpg")
+        for design in ("2a", "2b"):
+            for image_format, orientation in (("4to5", "portrait"), ("2to1", "landscape")):
+                image_url = f"{session.space.get_absolute_url()}?social={design}&format={image_format}"
+                assert image_url.replace("&", "&amp;") in content
+                assert f'download="{session.slug}-evergreen-{design}-{orientation}.jpg"' in content
+
+    def test_unpublished_social_card_matches_existing_staff_access(self, client, db):
+        space = SpaceFactory(published=False)
+
+        assert client.get(reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=preview").status_code == 403
+        image_url = reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=2a&format=4to5"
+        assert client.get(image_url).status_code == 403
+
+        staff = UserFactory(is_staff=True)
+        client.force_login(staff)
+        assert client.get(reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=preview").status_code == 200
+
+    def test_image_uses_space_information(self, client, db):
+        space = SpaceFactory(title="Space title", subtitle="Space tagline", recurring="Once a month")
+        SessionFactory(space=space, title="Session-only title")
+        url = reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=2b&format=4to5"
+        with patch("totem.spaces.views.generate_evergreen_space_image") as generate:
+            generate.return_value.to_jpeg.return_value = b"image"
+            assert client.get(url).status_code == 200
+        params = generate.call_args.args[0]
+        assert params.title == space.title
+        assert params.subtitle == space.subtitle
+        assert params.recurring == space.recurring
+        assert params.author_name == space.author.name
+
+    def test_invalid_design_and_format_return_404(self, client, db):
+        space = SpaceFactory()
+        for design, image_format in (("invalid", "4to5"), ("2a", "square")):
+            url = reverse("spaces:detail", kwargs={"slug": space.slug}) + f"?social={design}&format={image_format}"
+            assert client.get(url).status_code == 404
+
+    def test_social_card_image_formats_and_designs(self, client, db):
+        space = SpaceFactory(title="Evergreen Space Title")
+
+        for design in ("2a", "2b"):
+            for image_format in ("2to1", "4to5"):
+                response = client.get(
+                    reverse("spaces:detail", kwargs={"slug": space.slug}) + f"?social={design}&format={image_format}"
+                )
+                assert response.status_code == 200
+                assert response["Content-Type"] == "image/jpeg"
+                assert response.content.startswith(b"\xff\xd8")
+
+
 class TestSpaceDetailView:
     def test_past_meet_session_has_no_entry_after_provider_change(self, client, db):
         session = SessionFactory(start=timezone.now() - datetime.timedelta(days=30))

@@ -15,7 +15,12 @@ from sentry_sdk import capture_exception
 from totem.users import analytics
 from totem.users.models import User
 from totem.utils.hash import basic_hash
-from totem.utils.img_gen import SpaceImageParams, generate_space_image
+from totem.utils.img_gen import (
+    EvergreenSpaceImageParams,
+    SpaceImageParams,
+    generate_evergreen_space_image,
+    generate_space_image,
+)
 from totem.utils.utils import is_ajax
 
 from .actions import JoinSessionAction, SubscribeSpaceAction
@@ -55,6 +60,13 @@ def session_detail(request, session_slug):
 
 def detail(request, slug):
     space = _get_space(slug)
+    if "social" in request.GET:
+        if not space.can_view(request.user):
+            raise PermissionDenied
+        design = request.GET["social"]
+        if design == "preview":
+            return render(request, "spaces/space_social.html", {"object": space})
+        return _space_social_img(space, design, request.GET.get("format", ""))
     session = space.next_session(request.user)
     if not session:
         return _space_detail(request, request.user, space, session)
@@ -227,6 +239,37 @@ def calendar(request: HttpRequest, session_slug: str):
         raise PermissionDenied
 
     return render(request, "spaces/calendaradd.html", {"event": session, "session": session})
+
+
+def _space_social_img(space: Space, design: str, image_format: str) -> HttpResponse:
+    sizes = {"2to1": (1280, 640), "4to5": (1080, 1350)}
+    if design not in ("2a", "2b") or image_format not in sizes:
+        raise Http404
+    background = f"{settings.BASE_DIR}/totem/static/images/spaces/default-bg.jpg"
+    if space.image:
+        background = space.image.url
+        if background.startswith("/"):
+            background = f"totem/{background}"
+    avatar = f"{settings.BASE_DIR}/totem/static/images/default-avatar.jpg"
+    if space.author.profile_image:
+        avatar = space.author.profile_image.url
+        if avatar.startswith("/"):
+            avatar = f"totem/{avatar}"
+    width, height = sizes[image_format]
+    params = EvergreenSpaceImageParams(
+        background_path=background,
+        author_img_path=avatar,
+        author_name=space.author.name,
+        title=space.title,
+        subtitle=space.subtitle,
+        recurring=space.recurring,
+        width=width,
+        height=height,
+        design=design,
+    )
+    response = HttpResponse(generate_evergreen_space_image(params).to_jpeg(), content_type="image/jpeg")
+    response["Cache-Control"] = "max-age=600"
+    return response
 
 
 def session_social(request: HttpRequest, session_slug: str):

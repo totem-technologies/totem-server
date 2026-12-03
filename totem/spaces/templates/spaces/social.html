@@ -6,39 +6,104 @@
   <meta name="robots" content="noindex" />
 {% endblock meta %}
 {% block content %}
-  <div class="m-auto flex max-w-3xl flex-col gap-10 px-5 pt-10">
-    <div>
-      <h2>Square Post</h2>
-      <a
-        download="{{ session.slug }}-square.jpg"
-        href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="square" %}">
-        <img
-          class="border"
-          src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="square" %}"
-          alt="" />
-      </a>
-    </div>
-    <div>
-      <h2>2:1 Post</h2>
-      <a
-        download="{{ session.slug }}-wide.jpg"
-        href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="2to1" %}">
-        <img
-          class="border"
-          src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="2to1" %}"
-          alt="" />
-      </a>
-    </div>
-    <div>
-      <h2>4:5 Post</h2>
-      <a
-        download="{{ session.slug }}-tall.jpg"
-        href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="4to5" %}">
-        <img
-          class="border"
-          src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="4to5" %}"
-          alt="" />
-      </a>
-    </div>
+  <div class="m-auto max-w-5xl px-5 py-10">
+    <h1 class="h1 leading-tight">Social cards</h1>
+    <p class="mt-3 max-w-2xl leading-relaxed text-gray-700">Choose an image to download and share.</p>
+    <section class="mt-10" aria-labelledby="session-cards">
+      <h2 id="session-cards" class="text-2xl font-semibold leading-tight text-tslate md:text-3xl">Session cards</h2>
+      <p class="mt-2 max-w-2xl leading-relaxed text-gray-700">Share this session, including its date and time.</p>
+      <div class="mt-6 grid grid-cols-1 gap-8 md:grid-cols-2">
+        <div>
+          <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Square</h3>
+          <a
+            aria-label="Download square session card"
+            download="{{ session.slug }}-square.jpg"
+            href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="square" %}">
+            <img
+              class="border"
+              src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="square" %}"
+              alt="" />
+          </a>
+        </div>
+        <div>
+          <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Landscape (2:1)</h3>
+          <a
+            aria-label="Download landscape session card"
+            download="{{ session.slug }}-wide.jpg"
+            href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="2to1" %}">
+            <img
+              class="border"
+              src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="2to1" %}"
+              alt="" />
+          </a>
+        </div>
+        <div>
+          <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Portrait (4:5)</h3>
+          <a
+            aria-label="Download portrait session card"
+            download="{{ session.slug }}-tall.jpg"
+            href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="4to5" %}">
+            <img
+              class="border"
+              src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="4to5" %}"
+              alt="" />
+          </a>
+        </div>
+      </div>
+    </section>
+    <section class="mt-12 border-t pt-10" aria-labelledby="space-cards">
+      <h2 id="space-cards" class="text-2xl font-semibold leading-tight text-tslate md:text-3xl">Space cards</h2>
+      <p class="mt-2 max-w-2xl leading-relaxed text-gray-700">Share this Space any time with an evergreen design.</p>
+      <div class="mt-6 grid grid-cols-1 gap-8 md:grid-cols-2">
+        <div>
+          <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Art as the ground — portrait</h3>
+          <a
+            aria-label="Download portrait Space card, art as the ground"
+            download="{{ session.slug }}-evergreen-2a-portrait.jpg"
+            href="{{ object.get_absolute_url }}?social=2a&amp;format=4to5">
+            <img
+              class="border"
+              src="{{ object.get_absolute_url }}?social=2a&amp;format=4to5"
+              alt="Evergreen portrait post, design 2a" />
+          </a>
+        </div>
+        <div>
+          <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Art as the ground — landscape</h3>
+          <a
+            aria-label="Download landscape Space card, art as the ground"
+            download="{{ session.slug }}-evergreen-2a-landscape.jpg"
+            href="{{ object.get_absolute_url }}?social=2a&amp;format=2to1">
+            <img
+              class="border"
+              src="{{ object.get_absolute_url }}?social=2a&amp;format=2to1"
+              alt="Evergreen landscape post, design 2a" />
+          </a>
+        </div>
+        <div>
+          <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Name first — portrait</h3>
+          <a
+            aria-label="Download portrait Space card, name first"
+            download="{{ session.slug }}-evergreen-2b-portrait.jpg"
+            href="{{ object.get_absolute_url }}?social=2b&amp;format=4to5">
+            <img
+              class="border"
+              src="{{ object.get_absolute_url }}?social=2b&amp;format=4to5"
+              alt="Evergreen portrait post, design 2b" />
+          </a>
+        </div>
+        <div>
+          <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Name first — landscape</h3>
+          <a
+            aria-label="Download landscape Space card, name first"
+            download="{{ session.slug }}-evergreen-2b-landscape.jpg"
+            href="{{ object.get_absolute_url }}?social=2b&amp;format=2to1">
+            <img
+              class="border"
+              src="{{ object.get_absolute_url }}?social=2b&amp;format=2to1"
+              alt="Evergreen landscape post, design 2b" />
+          </a>
+        </div>
+      </div>
+    </section>
   </div>
 {% endblock content %}

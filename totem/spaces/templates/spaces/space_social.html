@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}{{ object.title }} social cards{% endblock title %}
+{% block meta %}<meta name="robots" content="noindex" />{% endblock meta %}
+{% block content %}
+  <div class="m-auto flex max-w-3xl flex-col gap-8 px-5 py-10">
+    <h1>Social cards for {{ object.title }}</h1>
+    <p>{{ object.subtitle }}</p>
+    <p>Choose a design and size to download.</p>
+    {% url 'spaces:detail' slug=object.slug as space_url %}
+    <h2>Art as the ground</h2>
+    <a class="link" download="{{ object.slug }}-2a-portrait.jpg" href="{{ space_url }}?social=2a&amp;format=4to5">Download portrait</a>
+    <img class="border" src="{{ space_url }}?social=2a&amp;format=4to5" alt="Art as the ground portrait social card for {{ object.title }}" />
+    <a class="link" download="{{ object.slug }}-2a-landscape.jpg" href="{{ space_url }}?social=2a&amp;format=2to1">Download landscape</a>
+    <img class="border" src="{{ space_url }}?social=2a&amp;format=2to1" alt="Art as the ground landscape social card for {{ object.title }}" />
+    <h2>Name first</h2>
+    <a class="link" download="{{ object.slug }}-2b-portrait.jpg" href="{{ space_url }}?social=2b&amp;format=4to5">Download portrait</a>
+    <img class="border" src="{{ space_url }}?social=2b&amp;format=4to5" alt="Name first portrait social card for {{ object.title }}" />
+    <a class="link" download="{{ object.slug }}-2b-landscape.jpg" href="{{ space_url }}?social=2b&amp;format=2to1">Download landscape</a>
+    <img class="border" src="{{ space_url }}?social=2b&amp;format=2to1" alt="Name first landscape social card for {{ object.title }}" />
+  </div>
+{% endblock content %}
