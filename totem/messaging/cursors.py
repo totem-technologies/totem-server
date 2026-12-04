@@ -1,0 +1,56 @@
+from datetime import datetime
+from typing import Any
+
+from django.core import signing
+from django.utils import timezone
+
+
+class InvalidCursor(ValueError):
+    pass
+
+
+def encode_inbox_cursor(*, user_id: int, search: str, activity_at: datetime, conversation_pk: int) -> str:
+    return signing.dumps(
+        {"user_id": user_id, "search": search, "activity_at": activity_at.isoformat(), "pk": conversation_pk},
+        salt="totem.messaging.inbox",
+    )
+
+
+def decode_inbox_cursor(cursor: str, *, user_id: int, search: str) -> tuple[datetime, int]:
+    data = _load(cursor, "totem.messaging.inbox")
+    try:
+        activity_at = datetime.fromisoformat(data["activity_at"])
+        conversation_pk = int(data["pk"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise InvalidCursor from error
+    if data.get("user_id") != user_id or data.get("search") != search or not timezone.is_aware(activity_at):
+        raise InvalidCursor
+    return activity_at, conversation_pk
+
+
+def encode_message_cursor(*, user_id: int, conversation_id: str, sequence: int) -> str:
+    return signing.dumps(
+        {"user_id": user_id, "conversation_id": conversation_id, "sequence": sequence},
+        salt="totem.messaging.history",
+    )
+
+
+def decode_message_cursor(cursor: str, *, user_id: int, conversation_id: str) -> int:
+    data = _load(cursor, "totem.messaging.history")
+    try:
+        sequence = int(data["sequence"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise InvalidCursor from error
+    if data.get("user_id") != user_id or data.get("conversation_id") != conversation_id or sequence < 1:
+        raise InvalidCursor
+    return sequence
+
+
+def _load(cursor: str, salt: str) -> dict[str, Any]:
+    try:
+        data = signing.loads(cursor, salt=salt, max_age=60 * 60 * 24 * 90)
+    except (signing.BadSignature, TypeError, ValueError) as error:
+        raise InvalidCursor from error
+    if not isinstance(data, dict):
+        raise InvalidCursor
+    return data

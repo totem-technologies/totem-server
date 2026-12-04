@@ -29,6 +29,13 @@ def can_message(user: User, peer: User) -> bool:
     return _has_unrestricted_relationship(keeper, participant)
 
 
+def _has_keeper_profile(user: User) -> bool:
+    profile_cache = user._state.fields_cache
+    if "keeper_profile" in profile_cache:
+        return profile_cache["keeper_profile"] is not None
+    return KeeperProfile.objects.filter(user_id=user.pk).exists()
+
+
 def can_access_conversation(user: User, conversation: Conversation) -> bool:
     """Authorize a member, including a legitimate conversation with history."""
     if user.pk not in {conversation.keeper_id, conversation.participant_id}:
@@ -40,11 +47,11 @@ def can_access_conversation(user: User, conversation: Conversation) -> bool:
         not keeper.is_active
         or not participant.is_active
         or keeper.pk == participant.pk
-        or not KeeperProfile.objects.filter(user_id=keeper.pk).exists()
-        or KeeperProfile.objects.filter(user_id=participant.pk).exists()
+        or not _has_keeper_profile(keeper)
+        or _has_keeper_profile(participant)
     ):
         return False
 
-    if conversation.messages.exists():
+    if conversation.latest_message_id is not None or conversation.messages.exists():
         return True
     return can_message(user, participant if user.pk == keeper.pk else keeper)
