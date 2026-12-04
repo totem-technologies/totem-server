@@ -1,11 +1,23 @@
 import datetime
 from dataclasses import dataclass
 
-from django.db.models import Count, Exists, OuterRef, Prefetch, Q, prefetch_related_objects
+from django.db.models import (
+    BooleanField,
+    Count,
+    Exists,
+    IntegerField,
+    OuterRef,
+    Prefetch,
+    Q,
+    Value,
+    prefetch_related_objects,
+)
 from django.urls import reverse
 from django.utils import timezone
 
 from totem.onboard.models import OnboardModel
+from totem.rooms.admission import can_join, join_window
+from totem.rooms.models import AdmissionEvent, SessionAdmission
 from totem.spaces.schemas import (
     NextSessionSchema,
     SessionConflictSchema,
@@ -20,9 +32,35 @@ from .models import Session, SessionQuerySet, SessionTimeConflict, Space
 
 
 def author_circle_count_prefetch(author_path: str = "author") -> Prefetch:
-    """User.circle_count reads sessions_joined from the prefetch cache, so any
-    list that serialises an author needs this. Ids are all the count needs."""
-    return Prefetch(f"{author_path}__sessions_joined", queryset=Session.objects.only("id"))
+    """Prefetch JOINED admission events so author circle counts avoid N+1 queries."""
+    return Prefetch(
+        f"{author_path}__session_admissions",
+        queryset=SessionAdmission.objects.filter(event=AdmissionEvent.JOINED).only("id", "user_id", "session_id"),
+    )
+
+
+def annotate_joined_status(queryset, user: User | None):
+    user_id = user.pk if user is not None and user.is_authenticated else None
+    joined = (
+        Exists(SessionAdmission.objects.filter(session_id=OuterRef("pk"), user_id=user_id, event=AdmissionEvent.JOINED))
+        if user_id is not None
+        else Value(False, output_field=BooleanField())
+    )
+    return queryset.annotate(
+        _joined_by_user=joined,
+        _joined_by_user_id=Value(user_id, output_field=IntegerField()),
+    )
+
+
+def prefetch_joined_status(sessions: list[Session], user: User) -> None:
+    joined_ids = set(
+        SessionAdmission.objects.filter(
+            session_id__in=[session.pk for session in sessions], user_id=user.pk, event=AdmissionEvent.JOINED
+        ).values_list("session_id", flat=True)
+    )
+    for session in sessions:
+        session._joined_by_user = session.pk in joined_ids
+        session._joined_by_user_id = user.pk if user.is_authenticated else None
 
 
 def upcoming_sessions_queryset(user: User | None = None) -> SessionQuerySet:
@@ -31,7 +69,8 @@ def upcoming_sessions_queryset(user: User | None = None) -> SessionQuerySet:
     Sessions stay visible until they end (even when full) so attendees can
     find them.
     """
-    return Session.objects.visible_to(user).not_ended().order_by("start").prefetch_related("attendees", "joined")
+    sessions = Session.objects.visible_to(user).not_ended().order_by("start").prefetch_related("attendees")
+    return annotate_joined_status(sessions, user)
 
 
 def get_upcoming_spaces_list(
@@ -137,7 +176,7 @@ def spaces_summary_data(user: User) -> SpacesSummary:
     spaces = get_upcoming_spaces_list(user)
 
     # Sessions the user has registered for that haven't ended yet.
-    upcoming = list(
+    upcoming_queryset = (
         Session.objects.visible_to(user)
         .filter(attendees=user)
         .not_ended()
@@ -147,11 +186,11 @@ def spaces_summary_data(user: User) -> SpacesSummary:
             author_circle_count_prefetch("space__author"),
             "space__categories",
             "attendees",
-            "joined",
             "space__subscribed",
         )
         .order_by("start")
     )
+    upcoming = list(annotate_joined_status(upcoming_queryset, user))
     upcoming_space_slugs = {session.space.slug for session in upcoming}
 
     # Personalization signal: onboarding hopes plus categories of subscribed
@@ -201,7 +240,13 @@ def _next_session_schema(user: User, session: Session) -> UpcomingSessionSchema 
     )
 
 
-def session_detail_schema(session: Session, user: User, *, include_next_session: bool = True):
+def session_detail_schema(
+    session: Session,
+    user: User,
+    *,
+    include_next_session: bool = True,
+    join_state: tuple[datetime.datetime, datetime.datetime | None, bool] | None = None,
+):
     space: Space = session.space
     start = session.start
     subscribed = space.subscribed.contains(user) if user.is_authenticated else None
@@ -209,7 +254,18 @@ def session_detail_schema(session: Session, user: User, *, include_next_session:
     ended = session.ended()
 
     attending = session.attendees.contains(user) if user.is_authenticated else False
-    join_opens_at, join_closes_at = session.join_window(user)
+    if join_state is not None:
+        join_opens_at, join_closes_at, joinable = join_state
+    elif user.is_authenticated:
+        join_opens_at, join_closes_at = session.join_window(user)
+        joinable = can_join(
+            session,
+            user,
+            attending=attending,
+        )
+    else:
+        join_opens_at, join_closes_at = join_window(session, user)
+        joinable = can_join(session, user, attending=False)
 
     # When this session can no longer be attended, point people at the
     # space's next one.
@@ -236,7 +292,7 @@ def session_detail_schema(session: Session, user: User, *, include_next_session:
         open=session.open,
         started=started,
         cancelled=session.cancelled,
-        joinable=session.can_join(user),
+        joinable=joinable,
         ended=ended,
         next_session=next_session,
         rsvp_url=reverse("spaces:rsvp", kwargs={"session_slug": session.slug}),
@@ -257,7 +313,6 @@ def prefetch_session_detail_relations(
 ) -> None:
     relations: list[str | Prefetch] = [
         "attendees",
-        "joined",
         "room",
         author_circle_count_prefetch("space__author"),
         "space__categories",
@@ -277,12 +332,36 @@ def prefetch_session_detail_relations(
     prefetch_related_objects(sessions, *relations)
 
 
+def _conflict_join_state(
+    session: Session, user: User, *, is_joined: bool
+) -> tuple[datetime.datetime, datetime.datetime | None, bool]:
+    attendees = session._prefetched_objects_cache.get("attendees", ())
+    attending = any(attendee.pk == user.pk for attendee in attendees)
+    session._joined_by_user = is_joined
+    session._joined_by_user_id = user.pk
+    opens, closes = join_window(session, user)
+    joinable = can_join(session, user, attending=attending)
+    return opens, closes, joinable
+
+
 def session_conflict_schema(conflicting_sessions: list[Session], user: User) -> SessionConflictSchema:
     prefetch_session_detail_relations(conflicting_sessions, user)
+    joined_ids = set(
+        SessionAdmission.objects.filter(
+            session_id__in=[session.pk for session in conflicting_sessions],
+            user=user,
+            event=AdmissionEvent.JOINED,
+        ).values_list("session_id", flat=True)
+    )
+    join_states = {
+        session.pk: _conflict_join_state(session, user, is_joined=session.pk in joined_ids)
+        for session in conflicting_sessions
+    }
     return SessionConflictSchema(
         message=SessionTimeConflict.message,
         conflicting_sessions=[
-            session_detail_schema(conflict, user, include_next_session=False) for conflict in conflicting_sessions
+            session_detail_schema(conflict, user, include_next_session=False, join_state=join_states[conflict.pk])
+            for conflict in conflicting_sessions
         ],
     )
 

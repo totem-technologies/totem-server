@@ -99,7 +99,7 @@ class SessionQuerySet(models.QuerySet["Session"]):
         user), and a site-wide ban doesn't scrub it. Unpublished spaces are
         staff-only drafts, so they drop out for everyone else.
         """
-        qs = self.filter(joined=user)
+        qs = self.filter(admissions__user=user, admissions__event="joined").distinct()
         if not user.is_staff:
             qs = qs.filter(space__published=True)
         return qs.order_by("-start")
@@ -467,27 +467,22 @@ class Session(AdminURLMixin, MarkdownMixin, SluggedModel):
         return room is not None and room.date_created < self.end()
 
     def join_window(self, user: "User | AnonymousUser") -> tuple[datetime.datetime, datetime.datetime | None]:
-        """Absolute times between which `user` may join, the single source of
-        truth for join timing. A None close means the room stays open for
-        rejoining until the session ends, including the overrun backstop."""
-        is_joined = user in self.joined.all()
-        wide = user.is_staff or is_joined
-        opens = self.start - datetime.timedelta(minutes=60 if wide else 15)
-        if is_joined and self._livekit_room_opened_in_time():
-            return opens, None
-        grace_after = datetime.timedelta(minutes=self.duration_minutes) if wide else _default_grace_period
-        return opens, self.start + grace_after
+        from totem.rooms.admission import join_window
 
-    def can_join(self, user: "User | AnonymousUser"):
-        if self.cancelled or user not in self.attendees.all():
-            return False
-        opens, closes = self.join_window(user)
-        now = timezone.now()
-        if self.ended():
-            return False
-        if closes is None:
-            return opens < now
-        return opens < now < closes
+        return join_window(self, user)
+
+    def can_join(self, user: "User | AnonymousUser") -> bool:
+        from totem.rooms.admission import can_join
+
+        return can_join(self, user)
+
+    def record_join(self, user: "User") -> bool:
+        """Persist the user's first attendance, for LiveKit and external providers."""
+        from totem.rooms.admission import record_joined
+
+        with transaction.atomic():
+            session = Session.objects.select_for_update().get(pk=self.pk)
+            return record_joined(session, user)
 
     def ended(self):
         # Mirrors SessionQuerySet.not_ended: rooms opened before the scheduled
@@ -566,7 +561,10 @@ class Session(AdminURLMixin, MarkdownMixin, SluggedModel):
             return
         assert not self.cancelled
         assert self.ended()
-        recipients = self.active_attendees().exclude(pk=self.space.author_id).exclude(sessions_joined=self)
+        from totem.rooms.models import AdmissionEvent, SessionAdmission
+
+        joined_user_ids = SessionAdmission.objects.filter(session=self, event=AdmissionEvent.JOINED).values("user_id")
+        recipients = self.active_attendees().exclude(pk=self.space.author_id).exclude(pk__in=joined_user_ids)
         self._send_reminders(MISSED_REMINDER, force, recipients)
 
     def advertise(self, force=False):

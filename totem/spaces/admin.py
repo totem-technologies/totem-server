@@ -73,7 +73,8 @@ class SpaceCategoryAdmin(admin.ModelAdmin):
 class SessionInline(StaleDataCheckAdminMixin, admin.StackedInline):
     model = Session
     extra = 0
-    autocomplete_fields = ["attendees", "joined"]
+    autocomplete_fields = ["attendees"]
+    readonly_fields = ("attendance_summary", "participants_link")
     fieldsets = [
         (
             None,
@@ -86,7 +87,8 @@ class SessionInline(StaleDataCheckAdminMixin, admin.StackedInline):
                     "cancelled",
                     "seats",
                     "attendees",
-                    "joined",
+                    "attendance_summary",
+                    "participants_link",
                 ]
             },
         ),
@@ -104,7 +106,28 @@ class SessionInline(StaleDataCheckAdminMixin, admin.StackedInline):
     def get_queryset(self, request):
         qs = super().get_queryset(request)
         now_minus_2_hour = timezone.now() - datetime.timedelta(hours=2)
-        return qs.filter(start__gte=now_minus_2_hour).order_by("start").prefetch_related("attendees", "joined")
+        return (
+            qs.filter(start__gte=now_minus_2_hour)
+            .order_by("start")
+            .prefetch_related("attendees")
+            .annotate(
+                _admin_registered_count=Count("attendees", distinct=True),
+                _admin_joined_count=Count("admissions__user", filter=Q(admissions__event="joined"), distinct=True),
+            )
+        )
+
+    @admin.display(description="Attendance")
+    def attendance_summary(self, obj: Session) -> str:
+        if not obj.pk:
+            return "Save the session first"
+        return f"{obj._admin_registered_count} registered · {obj._admin_joined_count} joined"
+
+    @admin.display(description="Participants")
+    def participants_link(self, obj: Session) -> str:
+        if not obj.pk:
+            return "Save the session first"
+        url = reverse("admin:spaces_session_participants", args=[obj.pk])
+        return format_html('<a href="{}">View participant insights</a>', url)
 
     @override
     def get_formset(self, request, obj=None, **kwargs):
@@ -310,14 +333,29 @@ class SessionAdmin(StaleDataCheckAdminMixin, admin.ModelAdmin):
     search_fields = ("title", "space__title", "slug")
     ordering = ("-start",)
     list_filter = [AuthorDropdownFilter, SpaceDropdownFilter, "start", "listed", "open", "cancelled"]
-    autocomplete_fields = ["attendees", "joined"]
-    readonly_fields = ("attendee_email_list", "participants_link", "date_created", "date_modified", "room_link")
+    autocomplete_fields = ["attendees"]
+    readonly_fields = (
+        "attendee_email_list",
+        "attendance_summary",
+        "participants_link",
+        "date_created",
+        "date_modified",
+        "room_link",
+    )
     actions = [copy_session]
     inlines = [SessionPromptInline, SessionFeedbackInline]
 
     @override
     def get_queryset(self, request: HttpRequest) -> QuerySet[Session]:
-        return super().get_queryset(request).select_related("space")
+        return (
+            super()
+            .get_queryset(request)
+            .select_related("space", "space__author")
+            .annotate(
+                _admin_registered_count=Count("attendees", distinct=True),
+                _admin_joined_count=Count("admissions__user", filter=Q(admissions__event="joined"), distinct=True),
+            )
+        )
 
     @override
     def save_formset(self, request: HttpRequest, form: Any, formset: Any, change: bool) -> None:
@@ -395,15 +433,64 @@ class SessionAdmin(StaleDataCheckAdminMixin, admin.ModelAdmin):
         session = self.get_object(request, str(object_id))
         if session is None or not self.has_view_permission(request, session):
             raise Http404("Session not found")
+        is_keeper = request.user.is_keeper()
+        room = getattr(session, "room", None)
+        if (
+            is_keeper
+            and not request.user.is_superuser
+            and session.space.author_id != request.user.pk
+            and (room is None or room.keeper != request.user.slug)
+        ):
+            raise Http404("Session not found")
+        insights = participant_insights(session)
+        query = request.GET.get("q", "").strip()
+        status = request.GET.get("status", "").strip()
+        ordering = request.GET.get("ordering", "name")
+        participants = list(insights)
+        if query:
+            query_lower = query.casefold()
+            participants = [
+                participant
+                for participant in participants
+                if query_lower in participant.name.casefold()
+                or query_lower in participant.email.casefold()
+                or query_lower in participant.slug.casefold()
+            ]
+        if status == "joined":
+            participants = [participant for participant in participants if participant.joined_this_session]
+        elif status == "not_joined":
+            participants = [
+                participant
+                for participant in participants
+                if participant.registered and not participant.joined_this_session
+            ]
+        elif status:
+            participants = [participant for participant in participants if participant.status == status]
+        if ordering == "status":
+            participants.sort(key=lambda participant: (participant.status or "", participant.name.casefold()))
+        else:
+            participants.sort(key=lambda participant: (participant.name.casefold(), participant.email.casefold()))
+        participants = type(insights)(participants, approval_required=insights.approval_required)
         context = {
             **self.admin_site.each_context(request),
             "title": f"Participants: {session.session_title_or_title()}",
             "opts": self.model._meta,
             "session": session,
-            "participants": participant_insights(session),
+            "insights": insights,
+            "participants": participants,
+            "is_livekit": session.space.meeting_provider == Space.MeetingProviderChoices.LIVEKIT,
+            "q": query,
+            "status": status,
+            "ordering": ordering,
             "session_change_url": reverse("admin:spaces_session_change", args=[session.pk]),
         }
         return render(request, "admin/spaces/session_participants.html", context)
+
+    @admin.display(description="Attendance")
+    def attendance_summary(self, obj: Session) -> str:
+        if not obj.pk:
+            return "Save the session first"
+        return f"{obj._admin_registered_count} registered · {obj._admin_joined_count} joined"
 
     @admin.display(description="Participants")
     def participants_link(self, obj: Session) -> str:
@@ -431,8 +518,8 @@ class SessionAdmin(StaleDataCheckAdminMixin, admin.ModelAdmin):
                     "content",
                     "attendees",
                     "attendee_email_list",
+                    "attendance_summary",
                     "participants_link",
-                    "joined",
                     "meeting_url",
                 )
             },

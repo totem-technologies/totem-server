@@ -3,6 +3,8 @@ import datetime
 import io
 
 import pytest
+from django.contrib import admin
+from django.contrib.auth.models import Permission
 from django.test import Client
 from django.urls import reverse, reverse_lazy
 from django.utils import timezone
@@ -10,17 +12,22 @@ from django.utils.html import escape
 
 from totem.reporting.metrics import session_metrics
 from totem.reporting.periods import ReportPeriod
-from totem.rooms.models import Room
+from totem.rooms.models import AdmissionEvent, Room, SessionAdmission
 from totem.rooms.schemas import RoomStatus
-from totem.spaces.admin import SessionPromptInlineForm
+from totem.spaces.admin import SessionInline, SessionPromptInlineForm
 from totem.spaces.models import Session, SessionFeedback, SessionPrompt, SessionRound, SessionRoundState
-from totem.users.models import User
+from totem.users.models import KeeperProfile, User
 from totem.users.tests.factories import UserFactory
 
 from .factories import SessionFactory, SpaceFactory
 
 
 class TestSessionAdmin:
+    def test_inline_attendance_summary_handles_unsaved_session(self):
+        inline = SessionInline(Session, admin.site)
+
+        assert inline.attendance_summary(Session()) == "Save the session first"
+
     def test_blank_prompt_inline_row_is_ignored(self):
         form = SessionPromptInlineForm(
             data={"prompt": "", "position": "1"},
@@ -60,11 +67,18 @@ class TestSessionAdmin:
             assert str(titled) == "Finding connection — Quiet Space — 2025-01-15 12:00 UTC"
             assert str(untitled) == "Quiet Space — 2025-01-15 12:00 UTC"
 
-    def test_change_page_links_to_participants(self, admin_client):
+    def test_change_page_shows_attendance_and_participant_link(self, admin_client):
         session = SessionFactory()
-        url = reverse("admin:spaces_session_change", kwargs={"object_id": session.pk})
-        response = admin_client.get(url)
-        assert reverse("admin:spaces_session_participants", args=[session.pk]) in response.content.decode()
+        joined, registered = UserFactory(), UserFactory()
+        session.attendees.add(joined, registered)
+        session.record_join(joined)
+
+        response = admin_client.get(reverse("admin:spaces_session_change", args=[session.pk]))
+        content = response.content.decode()
+
+        assert "2 registered · 1 joined" in content
+        assert reverse("admin:spaces_session_participants", args=[session.pk]) in content
+        assert f"session__id__exact={session.pk}" not in content
 
     def test_add_page_renders(self, admin_client):
         # The participants link can't be built before the session has a pk.
@@ -156,13 +170,16 @@ class TestSessionAdmin:
         assert completed_round.prompt == "Historical prompt"
 
     @pytest.mark.django_db
-    def test_space_admin_session_inline_allows_prompts(self, admin_client):
+    def test_space_admin_session_inline_shows_attendance_and_participants(self, admin_client):
         space = SpaceFactory()
-        SessionFactory(space=space)
+        session = SessionFactory(space=space)
         response = admin_client.get(reverse("admin:spaces_space_change", args=[space.pk]))
 
         assert response.status_code == 200
-        assert 'name="sessions-0-discussion_prompts"' not in response.content.decode()
+        content = response.content.decode()
+        assert "0 registered · 0 joined" in content
+        assert reverse("admin:spaces_session_participants", args=[session.pk]) in content
+        assert 'name="sessions-0-discussion_prompts"' not in content
 
     def test_copy_session_copies_discussion_prompts(self, admin_client):
         session = SessionFactory()
@@ -216,7 +233,7 @@ class TestSessionParticipantsView:
         session.attendees.add(user)
         past = SessionFactory(start=timezone.now() - datetime.timedelta(days=7))
         past.attendees.add(user)
-        past.joined.add(user)
+        past.record_join(user)
 
         url = reverse("admin:spaces_session_participants", args=[session.pk])
         response = admin_client.get(url)
@@ -250,6 +267,195 @@ class TestSessionParticipantsView:
         url = reverse("admin:spaces_session_participants", args=[session.pk])
         assert client.get(url).status_code == 404
 
+    def test_current_room_keeper_can_view_participant_insights(self, client):
+        session = SessionFactory()
+        keeper = UserFactory(is_staff=True)
+        KeeperProfile.objects.create(user=keeper)
+        keeper.user_permissions.add(Permission.objects.get(codename="view_session", content_type__app_label="spaces"))
+        room = Room.objects.get_or_create_for_session(session)
+        room.keeper = keeper.slug
+        room.save(update_fields=["keeper"])
+        client.force_login(keeper)
+
+        response = client.get(reverse("admin:spaces_session_participants", args=[session.pk]))
+
+        assert response.status_code == 200
+
+    def test_keeper_can_only_view_owned_session_insights(self, client):
+        session = SessionFactory()
+        other_session = SessionFactory()
+        keeper = session.space.author
+        keeper.is_staff = True
+        keeper.save(update_fields=["is_staff"])
+        KeeperProfile.objects.create(user=keeper)
+        keeper.user_permissions.add(Permission.objects.get(codename="view_session", content_type__app_label="spaces"))
+        client.force_login(keeper)
+
+        owned_url = reverse("admin:spaces_session_participants", args=[session.pk])
+        other_url = reverse("admin:spaces_session_participants", args=[other_session.pk])
+        keeper.user_permissions.add(Permission.objects.get(codename="change_session", content_type__app_label="spaces"))
+        assert client.get(owned_url).status_code == 200
+        assert client.get(other_url).status_code == 404
+
+    def test_participant_view_filters_and_exposes_attendance_summary(self, admin_client):
+        session = SessionFactory()
+        matching = UserFactory(name="Avery Example", email="avery@example.com")
+        other = UserFactory(name="Other Person")
+        session.attendees.add(matching, other)
+        session.space.meeting_provider = session.space.MeetingProviderChoices.LIVEKIT
+        session.space.save(update_fields=["meeting_provider"])
+        SessionAdmission.objects.create(session=session, user=matching, event=AdmissionEvent.ADMITTED)
+
+        response = admin_client.get(
+            reverse("admin:spaces_session_participants", args=[session.pk]), {"q": "avery", "status": "admitted"}
+        )
+
+        assert response.status_code == 200
+        assert [participant.pk for participant in response.context["participants"]] == [matching.pk]
+        assert response.context["q"] == "avery"
+        assert response.context["status"] == "admitted"
+        assert response.context["ordering"] == "name"
+        assert response.context["is_livekit"] is True
+        insights = response.context["insights"]
+        assert (insights.registered, insights.unique_joined, insights.waiting, insights.not_joined) == (2, 0, 0, 2)
+        assert insights.approval_required is True
+        assert response.context["participants"].registered == 1
+        assert response.context["participants"].not_joined == 1
+
+    def test_keeper_without_admission_log_permission_sees_no_log_link(self, client):
+        session = SessionFactory()
+        keeper = session.space.author
+        keeper.is_staff = True
+        keeper.save(update_fields=["is_staff"])
+        KeeperProfile.objects.create(user=keeper)
+        keeper.user_permissions.add(Permission.objects.get(codename="change_session", content_type__app_label="spaces"))
+        client.force_login(keeper)
+
+        response = client.get(reverse("admin:spaces_session_change", args=[session.pk]))
+
+        assert response.status_code == 200
+        assert f"session__id__exact={session.pk}" not in response.content.decode()
+
+    def test_livekit_zero_overview_is_rendered(self, admin_client):
+        session = SessionFactory()
+        session.space.meeting_provider = session.space.MeetingProviderChoices.LIVEKIT
+        session.space.save(update_fields=["meeting_provider"])
+
+        content = admin_client.get(reverse("admin:spaces_session_participants", args=[session.pk])).content.decode()
+
+        assert "<strong>0</strong><span>Registered</span>" in content
+        assert "<strong>0</strong><span>Joined</span>" in content
+        assert "<strong>0</strong><span>Waiting</span>" in content
+        assert "<strong>0</strong><span>Not joined</span>" in content
+
+    def test_joined_and_revoked_status_history_is_rendered(self, admin_client):
+        session = SessionFactory()
+        session.space.meeting_provider = session.space.MeetingProviderChoices.LIVEKIT
+        session.space.save(update_fields=["meeting_provider"])
+        joined, revoked = UserFactory(name="Joined person"), UserFactory(name="Revoked person")
+        session.attendees.add(joined, revoked)
+        session.record_join(joined)
+        SessionAdmission.objects.create(session=session, user=revoked, event=AdmissionEvent.REVOKED)
+
+        content = admin_client.get(reverse("admin:spaces_session_participants", args=[session.pk])).content.decode()
+
+        assert "Joined person" in content
+        assert "Access revoked" in content
+        assert "Request declined" not in content
+
+    def test_cancelled_request_label_is_rendered(self, admin_client):
+        session = SessionFactory()
+        session.space.meeting_provider = session.space.MeetingProviderChoices.LIVEKIT
+        session.space.save(update_fields=["meeting_provider"])
+        user = UserFactory(name="Cancelled requester")
+        SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.REQUESTED)
+        SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.CANCELLED)
+
+        content = admin_client.get(reverse("admin:spaces_session_participants", args=[session.pk])).content.decode()
+
+        assert "Cancelled requester" in content
+        assert "Request cancelled" in content
+
+    def test_imported_history_shows_timestamp_and_unknown_original_date(self, admin_client):
+        session = SessionFactory()
+        user = UserFactory(name="Imported participant")
+        admission = SessionAdmission.objects.create(
+            session=session, user=user, event=AdmissionEvent.JOINED, actor="historical_import"
+        )
+        imported_at = datetime.datetime(2025, 3, 4, 12, tzinfo=datetime.UTC)
+        SessionAdmission.objects.filter(pk=admission.pk).update(date_created=imported_at)
+
+        with timezone.override(datetime.UTC):
+            content = admin_client.get(reverse("admin:spaces_session_participants", args=[session.pk])).content.decode()
+
+        assert "Imported historical record" in content
+        assert "imported Tue Mar 4, 2025" in content
+        assert "original date unknown" in content
+
+    def test_multiple_declines_show_only_their_request_history(self, admin_client):
+        session = SessionFactory()
+        session.space.meeting_provider = session.space.MeetingProviderChoices.LIVEKIT
+        session.space.save(update_fields=["meeting_provider"])
+        user = UserFactory(name="Declined twice")
+        for _ in range(2):
+            SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.REQUESTED)
+            SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.DECLINED)
+
+        content = admin_client.get(reverse("admin:spaces_session_participants", args=[session.pk])).content.decode()
+        row_start = content.rfind("<tr", 0, content.index(user.email))
+        row_end = content.index("</tr>", row_start)
+        row = content[row_start:row_end]
+        assert row.count("Request declined") >= 2
+        assert row.count("Requested access") == 2
+        assert "Access revoked" not in row
+        assert "Diagnostic request ID" not in row
+
+    def test_filter_form_persists_search_and_status(self, admin_client):
+        session = SessionFactory()
+        user = UserFactory(name="Filter persistence")
+        session.attendees.add(user)
+        session.record_join(user)
+
+        content = admin_client.get(
+            reverse("admin:spaces_session_participants", args=[session.pk]),
+            {"q": "Filter persistence", "status": "joined"},
+        ).content.decode()
+
+        assert 'name="q" value="Filter persistence"' in content
+        assert '<option value="joined" selected>Joined</option>' in content
+        assert "Filter persistence" in content
+
+    def test_non_livekit_page_hides_waiting_approval(self, admin_client):
+        session = SessionFactory()
+        session.attendees.add(UserFactory(name="Google Meet attendee"))
+
+        content = admin_client.get(reverse("admin:spaces_session_participants", args=[session.pk])).content.decode()
+
+        assert "Registered" in content
+        assert ">Waiting</span>" not in content
+        assert "Waiting for approval" not in content
+        assert "Approval required:" not in content
+
+    def test_participant_status_filters_separate_joined_and_not_joined(self, admin_client):
+        session = SessionFactory()
+        joined = UserFactory(name="Joined")
+        registered = UserFactory(name="Registered")
+        declined = UserFactory(name="Declined")
+        session.attendees.add(joined, registered, declined)
+        session.record_join(joined)
+        session.space.meeting_provider = session.space.MeetingProviderChoices.LIVEKIT
+        session.space.save(update_fields=["meeting_provider"])
+        SessionAdmission.objects.create(session=session, user=declined, event=AdmissionEvent.BLOCKED)
+        url = reverse("admin:spaces_session_participants", args=[session.pk])
+
+        joined_response = admin_client.get(url, {"status": "joined"})
+        not_joined_response = admin_client.get(url, {"status": "not_joined"})
+        declined_response = admin_client.get(url, {"status": "permanently_declined"})
+
+        assert [item.pk for item in joined_response.context["participants"]] == [joined.pk]
+        assert [item.pk for item in not_joined_response.context["participants"]] == [declined.pk, registered.pk]
+        assert [item.pk for item in declined_response.context["participants"]] == [declined.pk]
+
     def test_requires_staff(self, client):
         session = SessionFactory()
         client.force_login(UserFactory())
@@ -267,7 +473,7 @@ def ended_session(**kwargs) -> Session:
 def give_feedback(session: Session, feedback: str, message: str = "", user: User | None = None) -> SessionFeedback:
     """Feedback from a participant who joined the session, so it counts toward the report."""
     user = user or UserFactory()
-    session.joined.add(user)
+    session.record_join(user)
     return SessionFeedback.objects.create(session=session, user=user, feedback=feedback, message=message)
 
 
@@ -388,7 +594,7 @@ class TestSessionFeedbackReport:
     def test_downvote_messages_are_paginated_without_limiting_totals_or_export(self, admin_client: Client) -> None:
         session = ended_session()
         users = [UserFactory(email=f"respondent{i}@example.com") for i in range(201)]
-        session.joined.add(*users)
+        [session.record_join(user) for user in users]
         SessionFeedback.objects.bulk_create(
             [
                 SessionFeedback(session=session, user=user, feedback="down", message=f"Concern {i}")

@@ -32,7 +32,11 @@ class RoomManager(models.Manager["Room"]):
             session=session,
             defaults={
                 "keeper": session.space.author.slug,
-                "talking_order": [a.slug for a in session.attendees.all()],
+                "talking_order": (
+                    []
+                    if session.space.meeting_provider == session.space.MeetingProviderChoices.LIVEKIT
+                    else [a.slug for a in session.attendees.all()]
+                ),
             },
         )
         return room
@@ -46,9 +50,8 @@ class Room(BaseModel):
     User references are stored as slugs (short public IDs) rather than
     FKs, since this is transient state and we don't need referential integrity.
 
-    current_speaker and next_speaker are null only when the room is not active
-    (lobby or ended). While active, both are always set — if there's only one
-    participant, they can be the same person.
+    current_speaker and next_speaker are normally set while the room is active.
+    They can be the same person in a solo room or temporarily unset after revocation.
     """
 
     objects: ClassVar[RoomManager] = RoomManager()  # type: ignore[assignment]
@@ -75,6 +78,7 @@ class Room(BaseModel):
     banned_participants = ArrayField(models.CharField(max_length=50), default=list)  # user slugs
     round_number = models.PositiveIntegerField(default=0)
     state_version = models.PositiveIntegerField(default=0)
+    approval_required = models.BooleanField(default=True)
     end_reason = models.CharField(
         max_length=20,
         choices=[(r.value, r.value) for r in EndReason],
@@ -117,7 +121,52 @@ class Room(BaseModel):
             round_number=self.round_number,
             round_message=round.prompt or None if round else None,
             round_prompt_id=round.prepared_prompt_id if round else None,
+            approval_required=self.approval_required,
+            admission_revision=(
+                SessionAdmission.objects.filter(session_id=self.session_id)
+                .order_by("-pk")
+                .values_list("pk", flat=True)
+                .first()
+                or 0
+            ),
         )
+
+
+class AdmissionEvent(models.TextChoices):
+    JOINED = "joined"
+    REQUESTED = "requested"
+    ADMITTED = "admitted"
+    REVOKED = "revoked"
+    BLOCKED = "blocked"
+    DECLINED = "declined"
+    CANCELLED = "cancelled"
+    ALLOWED = "allowed"
+
+
+class SessionAdmission(models.Model):
+    """Append-only record of a session admission event."""
+
+    if TYPE_CHECKING:
+        session_id: int
+        user_id: int
+
+    date_created = models.DateTimeField(auto_now_add=True)
+    session = models.ForeignKey("spaces.Session", on_delete=models.CASCADE, related_name="admissions")
+    user = models.ForeignKey("users.User", on_delete=models.CASCADE, related_name="session_admissions")
+    event = models.CharField(max_length=24, choices=AdmissionEvent.choices)
+
+    actor = models.CharField(max_length=50, blank=True)
+
+    class Meta:
+        ordering = ["date_created", "pk"]
+        indexes = [models.Index(fields=["session", "user", "event", "-date_created"], name="admsessusr_evt_dt_idx")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["session", "user"],
+                condition=models.Q(event=AdmissionEvent.JOINED),
+                name="unique_joined_admission_per_session_user",
+            ),
+        ]
 
 
 class RoomEventLog(BaseModel):

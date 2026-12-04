@@ -1,12 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event
+from unittest.mock import patch
 
 import pytest
 from django.db import connections, transaction
 from django.utils import timezone
 
-from totem.rooms.models import Room, RoomEventLog
+from totem.rooms.models import AdmissionEvent, Room, RoomEventLog, SessionAdmission
 from totem.rooms.schemas import (
     AcceptStickEvent,
     BanParticipantEvent,
@@ -29,10 +30,11 @@ from totem.rooms.state_machine import (
     _reconcile_talking_order,
     _require_keeper_in_room,
     apply_event,
+    publish_latest_state,
     record_join,
 )
 from totem.spaces.models import SessionPrompt, SessionRound, SessionRoundState
-from totem.spaces.tests.factories import SessionFactory
+from totem.spaces.tests.factories import SessionFactory, mark_joined
 from totem.users.models import User
 from totem.users.tests.factories import UserFactory
 
@@ -243,6 +245,33 @@ class TestRequireKeeperInRoom:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.django_db
+class TestRoomStateAdmissionMetadata:
+    def test_to_state_includes_approval_policy_and_latest_admission_id(self):
+        keeper = UserFactory()
+        room, _ = _setup_room(keeper, [keeper])
+        user = UserFactory()
+        first = SessionAdmission.objects.create(session=room.session, user=user, event=AdmissionEvent.REQUESTED)
+        latest = SessionAdmission.objects.create(session=room.session, user=user, event=AdmissionEvent.ADMITTED)
+        room.approval_required = False
+        room.save(update_fields=["approval_required"])
+
+        state = room.to_state()
+
+        assert state.approval_required is False
+        assert state.admission_revision == latest.pk
+        assert latest.pk > first.pk
+
+    def test_to_state_has_zero_revision_without_admission_events(self):
+        keeper = UserFactory()
+        room, _ = _setup_room(keeper, [keeper])
+
+        state = room.to_state()
+
+        assert state.approval_required is True
+        assert state.admission_revision == 0
+
+
 def _setup_room(keeper: User, attendees: list[User]):
     """
     Create a Session + Room with the given keeper and attendees.
@@ -275,12 +304,26 @@ class TestRecordJoin:
 
         for _ in range(2):
             previous = SessionFactory(start=timezone.now() - timedelta(days=1))
-            previous.joined.add(experienced1, experienced2)
+            mark_joined(previous, experienced1, experienced2)
 
         record_join(room.session, novice)
 
         room.refresh_from_db()
         assert room.talking_order == [keeper.slug, experienced1.slug, experienced2.slug, novice.slug]
+
+    def test_current_session_join_does_not_add_experience(self):
+        keeper, novice, current_joiner, late = (UserFactory() for _ in range(4))
+        room, _ = _setup_room(keeper, [keeper, novice, current_joiner, late])
+        room.session.start = timezone.now() - timedelta(days=1)
+        room.session.save(update_fields=["start"])
+        mark_joined(room.session, current_joiner)
+        unrelated = SessionFactory(start=timezone.now() - timedelta(days=1))
+        SessionAdmission.objects.create(session=unrelated, user=current_joiner, event=AdmissionEvent.REVOKED)
+
+        record_join(room.session, late)
+
+        room.refresh_from_db()
+        assert room.talking_order == [keeper.slug, novice.slug, current_joiner.slug, late.slug]
 
     def test_active_late_join_is_added_to_end_of_order(self):
         keeper = UserFactory()
@@ -294,6 +337,19 @@ class TestRecordJoin:
         room.refresh_from_db()
         assert room.talking_order == [keeper.slug, user1.slug, late.slug]
 
+    def test_active_join_restores_missing_keeper_first(self):
+        keeper, participant = UserFactory(), UserFactory()
+        room, _ = _setup_room(keeper, [keeper, participant])
+        room.status = RoomStatus.ACTIVE
+        room.talking_order = [participant.slug]
+        room.save(update_fields=["status", "talking_order"])
+        mark_joined(room.session, keeper)
+
+        assert record_join(room.session, keeper) is False
+
+        room.refresh_from_db()
+        assert room.talking_order == [keeper.slug, participant.slug]
+
     def test_active_rejoin_preserves_existing_position(self):
         keeper = UserFactory()
         user1 = UserFactory()
@@ -302,7 +358,7 @@ class TestRecordJoin:
         room.status = RoomStatus.ACTIVE
         room.talking_order = [keeper.slug, user2.slug, user1.slug]
         room.save(update_fields=["status", "talking_order"])
-        room.session.joined.add(user1)
+        mark_joined(room.session, user1)
 
         record_join(room.session, user1)
 
@@ -334,7 +390,7 @@ class TestRecordJoin:
         keeper, novice, experienced, late = UserFactory(), UserFactory(), UserFactory(), UserFactory()
         room, slug = _setup_room(keeper, [keeper, experienced, novice, late])
         previous = SessionFactory(start=timezone.now() - timedelta(days=1))
-        previous.joined.add(experienced, late)
+        mark_joined(previous, experienced, late)
         connected = {keeper.slug, novice.slug, experienced.slug}
         apply_event(
             slug, keeper.slug, ReorderEvent(talking_order=[keeper.slug, novice.slug, experienced.slug]), 0, connected
@@ -356,7 +412,9 @@ class TestRecordJoin:
             record_join(room.session, participant)
 
         assert exc_info.value.code == ErrorCode.ROOM_ALREADY_ENDED
-        assert not room.session.joined.filter(pk=participant.pk).exists()
+        assert not SessionAdmission.objects.filter(
+            session=room.session, user=participant, event=AdmissionEvent.JOINED
+        ).exists()
 
     def test_rejects_join_when_participant_banned_after_joinability_check(self):
         keeper = UserFactory()
@@ -369,7 +427,9 @@ class TestRecordJoin:
             record_join(room.session, participant)
 
         assert exc_info.value.code == ErrorCode.BANNED
-        assert not room.session.joined.filter(pk=participant.pk).exists()
+        assert not SessionAdmission.objects.filter(
+            session=room.session, user=participant, event=AdmissionEvent.JOINED
+        ).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1331,6 +1391,17 @@ class TestBanParticipant:
 
         assert user1.slug not in state.talking_order
 
+    def test_ban_persists_when_livekit_presence_is_unknown(self):
+        keeper = UserFactory()
+        user1 = UserFactory()
+        room, slug = _setup_room(keeper, [keeper, user1])
+        room.session.space.meeting_provider = room.session.space.MeetingProviderChoices.LIVEKIT
+        room.session.space.save(update_fields=["meeting_provider"])
+        state = apply_event(slug, keeper.slug, BanParticipantEvent(participantSlug=user1.slug), 0, None)
+
+        assert user1.slug in state.banned_participants
+        assert user1.slug not in state.talking_order
+
     def test_ban_current_speaker_transfers_stick(self):
         keeper = UserFactory()
         user1 = UserFactory()
@@ -1656,6 +1727,35 @@ class TestFullTurnCycle:
 # ---------------------------------------------------------------------------
 # Event log
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+class TestPublishLatestState:
+    @pytest.mark.django_db
+    def test_publishes_fresh_snapshot_while_session_lock_is_held(self):
+        keeper = UserFactory()
+        room, session_slug = _setup_room(keeper, [keeper])
+        room.approval_required = False
+        room.save(update_fields=["approval_required"])
+        admission = SessionAdmission.objects.create(
+            session=room.session,
+            user=keeper,
+            event=AdmissionEvent.ADMITTED,
+        )
+        published = []
+
+        def capture_publish(slug, state):
+            published.append((slug, state, connections["default"].in_atomic_block))
+
+        with patch("totem.rooms.state_machine.publish_state", side_effect=capture_publish):
+            publish_latest_state(session_slug)
+
+        assert len(published) == 1
+        slug, state, lock_transaction_open = published[0]
+        assert slug == session_slug
+        assert state.approval_required is False
+        assert state.admission_revision == admission.pk
+        assert lock_transaction_open
 
 
 @pytest.mark.django_db

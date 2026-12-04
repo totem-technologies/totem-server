@@ -5,7 +5,7 @@ from django.core import mail
 from django.utils import timezone
 
 from totem.email.exceptions import EmailBounced
-from totem.rooms.models import Room
+from totem.rooms.models import AdmissionEvent, Room, SessionAdmission
 from totem.spaces.models import Session, Space
 from totem.spaces.tasks import notify_missed_session
 from totem.spaces.tests.factories import SessionFactory, SpaceFactory
@@ -37,7 +37,10 @@ class TestMissedSessionTask:
         event.attendees.add(user)
         event.attendees.add(joined_user)
         event.attendees.add(author)
-        event.joined.add(joined_user)
+        event.record_join(joined_user)
+        history = SessionFactory(start=timezone.now() - timedelta(days=7))
+        SessionAdmission.objects.create(session=history, user=user, event=AdmissionEvent.JOINED)
+        SessionAdmission.objects.create(session=event, user=user, event=AdmissionEvent.REVOKED)
         event.save()
         assert event.notified_missed is False
         with django_capture_on_commit_callbacks(execute=True):

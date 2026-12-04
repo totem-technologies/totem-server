@@ -8,6 +8,7 @@ from typing import Any
 from django.db.models import Count, Q, QuerySet, Sum
 from django.utils import timezone
 
+from totem.rooms.models import AdmissionEvent, SessionAdmission
 from totem.spaces.models import Session
 
 UTC = dttz.utc
@@ -171,16 +172,14 @@ def compute_session_stats(
     )
 
     # Participants (users who actually attended)
-    participant_through = Session.joined.through
-    participant_session_field = _session_fk_field_name(participant_through)
-    participant_links = participant_through.objects.filter(
-        **{f"{participant_session_field}__in": sessions.values("id")}
+    participant_links = SessionAdmission.objects.filter(
+        event=AdmissionEvent.JOINED, session_id__in=sessions.values("id")
     )
-    total_participants = participant_links.count()
+    total_participants = participant_links.values("session_id", "user_id").distinct().count()
     unique_participants = participant_links.values("user_id").distinct().count()
 
-    participants_per_session = participant_links.values(participant_session_field).annotate(
-        participant_count=Count("user_id")
+    participants_per_session = participant_links.values("session_id").annotate(
+        participant_count=Count("user_id", distinct=True)
     )
     participants_per_session_with_people = participants_per_session.filter(participant_count__gt=1)
     sessions_with_participants = participants_per_session_with_people.count()
@@ -198,7 +197,9 @@ def compute_session_stats(
             sessions.select_related("space")
             .annotate(
                 signup_count=Count("attendees", distinct=True),
-                participant_count=Count("joined", distinct=True),
+                participant_count=Count(
+                    "admissions__user", filter=Q(admissions__event=AdmissionEvent.JOINED), distinct=True
+                ),
             )
             .filter(signup_count__gt=0)
             .order_by("-signup_count", "-participant_count", "start")[:top_sessions]

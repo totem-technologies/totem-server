@@ -8,11 +8,19 @@ import pytest
 from totem.reporting.metrics import session_metrics
 from totem.reporting.periods import ReportPeriod
 from totem.reporting.types import MetricResult, ReportFilters
-from totem.spaces.models import SessionFeedback, SessionFeedbackOptions
+from totem.rooms.models import AdmissionEvent, SessionAdmission
+from totem.spaces.models import Session, SessionFeedback, SessionFeedbackOptions
 from totem.spaces.tests.factories import SessionFactory, SpaceCategoryFactory, SpaceFactory
+from totem.users.models import User
 from totem.users.tests.factories import UserFactory
 
 pytestmark = pytest.mark.django_db
+
+
+def _record_join(session: Session, *users: User) -> None:
+    SessionAdmission.objects.bulk_create(
+        [SessionAdmission(session=session, user=user, event=AdmissionEvent.JOINED) for user in users]
+    )
 
 
 def _metrics_by_name(*, period: ReportPeriod, as_of: datetime, filters: ReportFilters | None = None):
@@ -36,7 +44,7 @@ def test_collapses_session_delivery_without_using_ended_at():
         ended_at=None,
     )
     keeper_only.attendees.add(keeper)
-    keeper_only.joined.add(keeper)
+    _record_join(keeper_only, keeper)
 
     beneficiary_only = SessionFactory(
         space=space,
@@ -45,10 +53,10 @@ def test_collapses_session_delivery_without_using_ended_at():
         ended_at=as_of + timedelta(days=30),
     )
     beneficiary_only.attendees.add(participant)
-    beneficiary_only.joined.add(participant)
+    _record_join(beneficiary_only, participant)
 
     cancelled = SessionFactory(space=space, start=as_of - timedelta(days=3), cancelled=True)
-    cancelled.joined.add(participant)
+    _record_join(cancelled, participant)
 
     in_progress = SessionFactory(
         space=space,
@@ -56,7 +64,7 @@ def test_collapses_session_delivery_without_using_ended_at():
         duration_minutes=60,
         ended_at=as_of - timedelta(minutes=20),
     )
-    in_progress.joined.add(participant)
+    _record_join(in_progress, participant)
     SessionFactory(space=space, start=as_of + timedelta(days=1))
 
     metrics = _metrics_by_name(period=period, as_of=as_of)
@@ -87,15 +95,15 @@ def test_computes_engagement_rsvp_and_feedback_metrics():
 
     previous = SessionFactory(space=space, start=period.start - timedelta(days=7))
     previous.attendees.add(keeper, returning)
-    previous.joined.add(keeper, returning)
+    _record_join(previous, keeper, returning)
 
     first = SessionFactory(space=space, start=as_of - timedelta(days=2))
     first.attendees.add(keeper, returning, newcomer, no_show)
-    first.joined.add(keeper, returning, newcomer)
+    _record_join(first, keeper, returning, newcomer)
 
     second = SessionFactory(space=space, start=as_of - timedelta(days=1))
     second.attendees.add(keeper, returning)
-    second.joined.add(returning, walk_in)
+    _record_join(second, returning, walk_in)
 
     SessionFeedback.objects.create(session=first, user=returning, feedback=SessionFeedbackOptions.UP)
     SessionFeedback.objects.create(session=first, user=newcomer, feedback=SessionFeedbackOptions.DOWN)
@@ -136,8 +144,8 @@ def test_filters_by_human_readable_slugs():
     second_space = SpaceFactory(author=second_keeper, slug="second-space")
     first_session = SessionFactory(space=first_space, slug="first-session", start=as_of - timedelta(days=2))
     second_session = SessionFactory(space=second_space, slug="second-session", start=as_of - timedelta(days=1))
-    first_session.joined.add(participant)
-    second_session.joined.add(participant)
+    _record_join(first_session, participant)
+    _record_join(second_session, participant)
 
     filter_cases = (
         ReportFilters(session_slugs=(first_session.slug,)),

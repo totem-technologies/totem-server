@@ -85,7 +85,6 @@ def rsvp_resolve_conflicts(request: HttpRequest, event_slug: str, payload: Resol
     session = get_object_or_404(
         Session.objects.select_related("space", "space__author", "room").prefetch_related(
             "attendees",
-            "joined",
             "space__categories",
             "space__subscribed",
         ),

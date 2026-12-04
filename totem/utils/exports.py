@@ -5,6 +5,7 @@ from typing import Any, Callable
 
 from django import forms
 from django.contrib.admin.views.decorators import staff_member_required
+from django.db.models import Exists, OuterRef
 from django.http import HttpRequest, HttpResponse
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
@@ -127,13 +128,16 @@ def text_response(filename: str, content: str) -> HttpResponse:
 
 
 def _onboarded_no_session_90_days() -> HttpResponse:
+    from totem.rooms.models import AdmissionEvent, SessionAdmission
     from totem.users.models import User
 
     cutoff = timezone.now() - timedelta(days=90)
+    recent_join = SessionAdmission.objects.filter(
+        user_id=OuterRef("pk"), event=AdmissionEvent.JOINED, session__start__gte=cutoff
+    )
     users = (
         User.objects.filter(onboard__onboarded=True, newsletter_consent=True)
-        .exclude(sessions_joined__start__gte=cutoff)
-        .distinct()
+        .filter(~Exists(recent_join))
         .order_by("email")
         .values_list("email", "name", "date_joined")
     )

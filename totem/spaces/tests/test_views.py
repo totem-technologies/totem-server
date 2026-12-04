@@ -10,6 +10,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from totem.email.exceptions import EmailBounced
+from totem.rooms.models import SessionAdmission
 from totem.users.tests.factories import UserFactory
 
 from ..actions import JoinSessionAction
@@ -22,7 +23,7 @@ class TestSpaceDetailView:
         session = SessionFactory(start=timezone.now() - datetime.timedelta(days=30))
         user = session.space.author
         session.attendees.add(user)
-        session.joined.add(user)
+        session.record_join(user)
         session.space.meeting_provider = Space.MeetingProviderChoices.LIVEKIT
         session.space.save()
         client.force_login(user)
@@ -45,9 +46,11 @@ class TestSpaceDetailView:
     def test_detail(self, client, db):
         session = SessionFactory()
         url = reverse("spaces:session_detail", kwargs={"session_slug": session.slug})
-        response = client.get(url)
+        with CaptureQueriesContext(connection) as queries:
+            response = client.get(url)
         assert response.status_code == 200
         assert "About this Session" not in response.content.decode()
+        assert not any(SessionAdmission._meta.db_table in query["sql"] for query in queries)
 
     def test_detail_space(self, client, db):
         session = SessionFactory()
@@ -238,7 +241,7 @@ class TestJoinView:
         response = client.get(reverse("spaces:join", kwargs={"session_slug": event.slug}))
         assert response.status_code == 302
         assert event.slug in response.url
-        assert user not in event.joined.all()
+        assert not event.admissions.filter(user=user, event="joined").exists()
 
     def test_join_attending(self, client, db):
         event = SessionFactory(
@@ -252,7 +255,7 @@ class TestJoinView:
         response = client.get(reverse("spaces:join", kwargs={"session_slug": event.slug}))
         assert response.status_code == 302
         assert event.room_url() in response.url
-        assert user in event.joined.all()
+        assert event.admissions.filter(user=user, event="joined").exists()
 
     def test_join_attending_late(self, client, db):
         event = SessionFactory(start=timezone.now() + datetime.timedelta(minutes=20))
@@ -266,7 +269,7 @@ class TestJoinView:
         response = client.get(reverse("spaces:join", kwargs={"session_slug": event.slug}))
         assert response.status_code == 302
         assert event.slug in response.url
-        assert user not in event.joined.all()
+        assert not event.admissions.filter(user=user, event="joined").exists()
 
     def test_join_with_token(self, client, db):
         event = SessionFactory(start=timezone.now() + datetime.timedelta(minutes=14))
@@ -279,7 +282,7 @@ class TestJoinView:
         response = client.get(url)
         assert response.status_code == 302
         assert event.room_url() in response.url
-        assert user in event.joined.all()
+        assert event.admissions.filter(user=user, event="joined").exists()
 
 
 class AnonSubscribeViewTest(TestCase):
@@ -378,7 +381,7 @@ class TestRSVPView:
         response = client.post(reverse("spaces:rsvp", kwargs={"session_slug": event.slug}), data={"action": "no"})
         assert response.status_code == 302
         assert event.slug in response.url
-        assert user not in event.joined.all()
+        assert not event.admissions.filter(user=user, event="joined").exists()
 
     def test_rsvp_unpublished_draft_rejected(self, client, db):
         user = UserFactory()
@@ -492,7 +495,7 @@ class TestRSVPView:
         assert message[0].message == "We couldn't update your RSVP right now. Please try again."
         assert response.status_code == 302
         assert event.slug in response.url
-        assert user not in event.joined.all()
+        assert not event.admissions.filter(user=user, event="joined").exists()
         assert user not in event.attendees.all()
 
     def test_rsvp_remove_redirects_to_next(self, client, db):

@@ -1,14 +1,19 @@
+import datetime
 import io
 
 import pytest
+from django.contrib.auth.models import AnonymousUser
 from django.core import mail
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from PIL import Image, ImageOps
 
-from totem.rooms.models import Room
+from totem.rooms.admission import can_join, join_window
+from totem.rooms.models import Room, SessionAdmission
 from totem.users.models import User
 from totem.users.tests.factories import UserFactory
 from totem.utils.testing import email_text
@@ -225,7 +230,7 @@ class TestSessionHistoryFor(TestCase):
         self.cancelled = SessionFactory(space=self.space, start=start + 2 * step, cancelled=True)
         self.banned_from = SessionFactory(space=self.space, start=start + step)
         for session in (self.listed, self.unlisted, self.cancelled, self.banned_from):
-            session.joined.add(self.user)
+            session.record_join(self.user)
         _ban_user(self.banned_from, self.user)
         # Attended but never joined: not part of the record.
         self.not_joined = SessionFactory(space=self.space, start=start)
@@ -238,7 +243,8 @@ class TestSessionHistoryFor(TestCase):
     def test_unpublished_is_staff_only(self):
         staff = UserFactory(is_staff=True)
         draft = SessionFactory(space=SpaceFactory(published=False), start=timezone.now() - timezone.timedelta(days=1))
-        draft.joined.add(self.user, staff)
+        draft.record_join(self.user)
+        draft.record_join(staff)
         self.assertNotIn(draft, Session.objects.history_for(self.user))
         self.assertIn(draft, Session.objects.history_for(staff))
 
@@ -257,7 +263,7 @@ class TestCanView(TestCase):
         self.assertFalse(session.can_view(None))
         user = UserFactory()
         session.attendees.add(user)
-        session.joined.add(user)
+        session.record_join(user)
         self.assertFalse(session.can_view(user))
         self.assertTrue(session.can_view(UserFactory(is_staff=True)))
 
@@ -275,7 +281,8 @@ class TestCanView(TestCase):
                     start += timezone.timedelta(hours=1)
                     session = SessionFactory(space=space, listed=listed, cancelled=cancelled, start=start)
                     session.attendees.add(attendee)
-                    session.joined.add(attendee, staff)
+                    session.record_join(attendee)
+                    session.record_join(staff)
         for viewer in (None, attendee, staff):
             for session in Session.objects.visible_to(viewer):
                 self.assertTrue(session.can_view(viewer))
@@ -440,7 +447,7 @@ class TestSessionModel:
         assert closes == session.start + timezone.timedelta(minutes=60)
 
         # Once someone has joined, they get the wide window so they can rejoin.
-        session.joined.add(user)
+        session.record_join(user)
         opens, closes = session.join_window(user)
         assert opens == session.start - timezone.timedelta(minutes=60)
         assert closes == session.start + timezone.timedelta(minutes=60)
@@ -451,6 +458,38 @@ class TestSessionModel:
         Room.objects.get_or_create_for_session(session)
         opens, closes = session.join_window(user)
         assert closes is None
+
+    def test_join_window_anonymous_user_skips_admission_query(self, db):
+        session = SessionFactory(start=timezone.now() + timezone.timedelta(days=1))
+        anonymous = AnonymousUser()
+        with CaptureQueriesContext(connection) as queries:
+            opens, closes = join_window(session, anonymous)
+        assert opens == session.start - datetime.timedelta(minutes=15)
+        assert closes == session.start + datetime.timedelta(minutes=10)
+        assert not any(SessionAdmission._meta.db_table in query["sql"] for query in queries)
+
+    def test_joined_annotation_is_not_reused_for_another_user(self, db):
+        session = SessionFactory(start=timezone.now() + timezone.timedelta(days=1), duration_minutes=60)
+        first_user = UserFactory()
+        other_user = UserFactory()
+        session._joined_by_user = True
+        session._joined_by_user_id = first_user.pk
+
+        opens, closes = join_window(session, other_user)
+
+        assert opens == session.start - datetime.timedelta(minutes=15)
+        assert closes == session.start + datetime.timedelta(minutes=10)
+
+    def test_precomputed_join_state_uses_shared_policy_without_admission_queries(self, db):
+        session = SessionFactory(start=timezone.now() + timezone.timedelta(minutes=5), duration_minutes=60)
+        user = UserFactory()
+        with CaptureQueriesContext(connection) as queries:
+            opens, closes = join_window(session, user, is_joined=True)
+            joinable = can_join(session, user, is_joined=True, attending=True)
+        assert opens == session.start - datetime.timedelta(minutes=60)
+        assert closes == session.start + datetime.timedelta(minutes=60)
+        assert joinable is True
+        assert not any(SessionAdmission._meta.db_table in query["sql"] for query in queries)
 
     def test_can_join_matches_join_window(self, db):
         user = UserFactory()
@@ -473,7 +512,7 @@ class TestSessionModel:
         session = SessionFactory(start=timezone.now() - timezone.timedelta(hours=hours_ago))
         user = session.space.author if is_keeper else UserFactory()
         session.attendees.add(user)
-        session.joined.add(user)
+        session.record_join(user)
         assert session.ended()
         assert not session.can_join(user)
 
@@ -511,7 +550,7 @@ class TestSessionModel:
             duration_minutes=60,
         )
         session.attendees.add(user)
-        session.joined.add(user)
+        session.record_join(user)
         room = Room.objects.get_or_create_for_session(session)
         room.date_created = session.start
         room.save(update_fields=["date_created"])

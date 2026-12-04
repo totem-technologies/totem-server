@@ -41,7 +41,7 @@ def user_detail_view(request, slug):
         user = User.objects.get(slug=slug)
         if user.keeper_profile:
             sessions = upcoming_sessions_by_author(request.user, user)[:10]
-            space_count = user.sessions_joined.count()
+            space_count = user.circle_count
             return render(
                 request,
                 "users/user_detail.html",
@@ -62,7 +62,7 @@ def profiles(request, name):
         user = KeeperProfile.objects.get(username=name).user
         if user.keeper_profile:
             sessions = upcoming_sessions_by_author(request.user, user)[:10]
-            space_count = user.sessions_joined.count()
+            space_count = user.circle_count
             return render(
                 request,
                 "users/user_detail.html",

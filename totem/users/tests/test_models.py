@@ -295,9 +295,9 @@ class TestCircleCount:
 
         user = UserFactory()
         for _ in range(3):
-            SessionFactory().joined.add(user)
+            SessionFactory().record_join(user)
 
-        fetched = User.objects.prefetch_related("sessions_joined").get(pk=user.pk)
+        fetched = User.objects.prefetch_related("session_admissions").get(pk=user.pk)
         with django_assert_num_queries(0):
             assert fetched.circle_count == 3
 

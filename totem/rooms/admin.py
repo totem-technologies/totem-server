@@ -2,15 +2,48 @@ from typing import final, override
 
 from django.contrib import admin
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 from django.utils.safestring import mark_safe
 
-from totem.rooms.models import Room, RoomEventLog
+from totem.rooms.admission import notify_changed
+from totem.rooms.models import Room, RoomEventLog, SessionAdmission
 from totem.rooms.schemas import RoomStatus
 from totem.spaces.models import Session
 from totem.users.models import User
 from totem.utils.admin import StaleDataCheckAdminMixin
+
+
+@admin.register(SessionAdmission)
+class SessionAdmissionAdmin(admin.ModelAdmin):
+    list_display = ("date_created", "session", "user", "event", "actor")
+    list_filter = (
+        ("session", admin.RelatedOnlyFieldListFilter),
+        ("user", admin.RelatedOnlyFieldListFilter),
+        "event",
+    )
+    search_fields = ("session__slug", "session__title", "user__slug", "user__email", "user__name")
+    date_hierarchy = "date_created"
+    list_select_related = ("session", "user")
+    readonly_fields = ("date_created", "session", "user", "event", "actor")
+
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request).select_related("session__space", "session__room", "user")
+        if request.user.is_keeper() and not request.user.is_superuser:
+            queryset = queryset.filter(
+                Q(session__space__author=request.user) | Q(session__room__keeper=request.user.slug)
+            )
+        return queryset
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 class RoomEventLogInline(admin.TabularInline):
@@ -116,7 +149,19 @@ class RoomAdmin(StaleDataCheckAdminMixin, admin.ModelAdmin):
         with transaction.atomic():
             # The Session lock serializes this save with room events and prompt edits.
             session = Session.objects.select_for_update().get(pk=obj.session_id)
+            # This field is not in the admin form; preserve a concurrent Keeper setting change.
+            original_status, obj.approval_required = Room.objects.values_list("status", "approval_required").get(
+                pk=obj.pk
+            )
+            if not change:
+                original_status = None
             super().save_model(request, obj, form, change)
+            if (
+                session.space.meeting_provider == session.space.MeetingProviderChoices.LIVEKIT
+                and original_status != obj.status
+                and (original_status == RoomStatus.ENDED or obj.status == RoomStatus.ENDED)
+            ):
+                notify_changed(session)
             # Sync session.ended_at when room status changes
             if obj.status == RoomStatus.ENDED and session.ended_at is None:
                 session.ended_at = timezone.now()

@@ -11,6 +11,7 @@ from enum import StrEnum
 
 from django.db.models import Q
 
+from totem.rooms.models import AdmissionEvent, SessionAdmission
 from totem.users.models import User
 
 from .models import Session, SessionFeedback
@@ -86,13 +87,15 @@ class SessionHistory:
 
 def session_history(user: User) -> SessionHistory:
     sessions = (
-        Session.objects.filter(Q(attendees=user) | Q(joined=user))
+        Session.objects.filter(Q(attendees=user) | Q(admissions__user=user, admissions__event=AdmissionEvent.JOINED))
         .distinct()
         .select_related("space__author", "room")
         .order_by("-start")
     )
     signed_up = set(user.sessions_attending.values_list("pk", flat=True))
-    joined = set(user.sessions_joined.values_list("pk", flat=True))
+    joined = set(
+        SessionAdmission.objects.filter(user=user, event=AdmissionEvent.JOINED).values_list("session_id", flat=True)
+    )
     feedback = {f.session_id: f for f in SessionFeedback.objects.filter(user=user)}
 
     entries: list[SessionHistoryEntry] = []

@@ -2,7 +2,8 @@ from django.db.models import Count, F, Prefetch, Q
 from django.urls import reverse
 from django.utils import timezone
 
-from totem.spaces.filters import author_circle_count_prefetch, upcoming_sessions_queryset
+from totem.rooms.admission import can_join
+from totem.spaces.filters import annotate_joined_status, author_circle_count_prefetch, upcoming_sessions_queryset
 from totem.spaces.mobile_api.mobile_schemas import (
     MobileSpaceDetailSchema,
     NextSessionSchema,
@@ -16,7 +17,7 @@ def upcoming_recommended_sessions(user: User | None, categories: list[str] | Non
     # Annotate before visible_to: filtering on a multi-valued relation
     # (attendees) before annotating would constrain the Count to the
     # filtered rows.
-    events = (
+    events = annotate_joined_status(
         Session.objects.annotate(attendee_count=Count("attendees", distinct=True))
         .filter(attendee_count__lt=F("seats"))
         .visible_to(user)
@@ -24,7 +25,6 @@ def upcoming_recommended_sessions(user: User | None, categories: list[str] | Non
         .select_related("space")
         .prefetch_related(
             "attendees",
-            "joined",
             "space__author",
             author_circle_count_prefetch("space__author"),
             "space__categories",
@@ -34,7 +34,8 @@ def upcoming_recommended_sessions(user: User | None, categories: list[str] | Non
                 queryset=upcoming_sessions_queryset(user),
                 to_attr="upcoming_sessions",
             ),
-        )
+        ),
+        user,
     )
     if categories:
         events = events.filter(Q(space__categories__slug__in=categories) | Q(space__categories__name__in=categories))
@@ -73,7 +74,11 @@ def session_detail_schema(session: Session, user: User):
         open=session.open,
         started=session.started(),
         cancelled=session.cancelled,
-        joinable=session.can_join(user),
+        joinable=can_join(
+            session,
+            user,
+            attending=attending,
+        ),
         ended=ended,
         rsvp_url=reverse("spaces:rsvp", kwargs={"session_slug": session.slug}),
         join_url=reverse("spaces:join", kwargs={"session_slug": session.slug}),
@@ -105,7 +110,11 @@ def next_session_schema(next_session: Session, user: User):
         attending=attending,
         cancelled=next_session.cancelled,
         open=next_session.open,
-        joinable=next_session.can_join(user),
+        joinable=can_join(
+            next_session,
+            user,
+            attending=attending,
+        ),
     )
 
 

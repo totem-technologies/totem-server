@@ -19,7 +19,7 @@ from totem.onboard.models import OnboardModel, ReferralChoices
 from totem.pages.models import Redirect
 from totem.plans.models import CirclePlan
 from totem.repos.models import Prompt
-from totem.rooms.models import Room, RoomEventLog
+from totem.rooms.models import AdmissionEvent, Room, RoomEventLog, SessionAdmission
 from totem.rooms.schemas import EndReason, RoomStatus, TurnState
 from totem.spaces.models import Session, SessionFeedback, SessionFeedbackOptions, Space, SpaceCategory
 from totem.users.models import Feedback, KeeperProfile, User
@@ -101,7 +101,10 @@ def load_fixtures_impl(*, now: datetime | None = None) -> dict[str, int]:
         "onboarding profiles": OnboardModel.objects.count(),
         "spaces": Space.objects.count(),
         "sessions": Session.objects.count(),
-        "joined sessions": Session.objects.filter(joined__isnull=False).distinct().count(),
+        "joined sessions": SessionAdmission.objects.filter(event=AdmissionEvent.JOINED)
+        .values("session_id")
+        .distinct()
+        .count(),
         "session feedback": SessionFeedback.objects.count(),
     }
 
@@ -229,7 +232,9 @@ def _create_sessions(now: datetime, spaces: list[Space], participants: list[User
                 continue
 
             joined = _joined_users(interaction, space.author, selected)
-            session.joined.add(*joined)
+            SessionAdmission.objects.bulk_create(
+                SessionAdmission(session=session, user=user, event=AdmissionEvent.JOINED) for user in joined
+            )
             _create_session_feedback(session, space.author, joined, session_index)
             if space.meeting_provider == Space.MeetingProviderChoices.LIVEKIT:
                 _create_ended_room(session, joined)

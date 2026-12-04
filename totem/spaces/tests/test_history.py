@@ -27,7 +27,7 @@ class TestSessionHistory:
         older = past_session(days_ago=14)
         older.attendees.add(user)
         newer = past_session(days_ago=7)
-        newer.joined.add(user)
+        newer.record_join(user)
         upcoming = future_session()
         upcoming.attendees.add(user)
         past_session().attendees.add(UserFactory())
@@ -40,7 +40,7 @@ class TestSessionHistory:
         user = UserFactory()
         attended = past_session()
         attended.attendees.add(user)
-        attended.joined.add(user)
+        attended.record_join(user)
         no_show = past_session()
         no_show.attendees.add(user)
         cancelled = past_session(cancelled=True)
@@ -71,7 +71,7 @@ class TestSessionHistory:
         # Someone can be dropped from attendees after joining.
         user = UserFactory()
         session = past_session()
-        session.joined.add(user)
+        session.record_join(user)
 
         (entry,) = session_history(user).entries
 
@@ -95,7 +95,7 @@ class TestSessionHistory:
         user = UserFactory()
         session = past_session()
         session.attendees.add(user)
-        session.joined.add(user)
+        session.record_join(user)
         SessionFeedback.objects.create(
             session=session, user=user, feedback=SessionFeedbackOptions.DOWN, message="Too noisy"
         )
@@ -118,7 +118,7 @@ class TestSessionHistory:
         for _ in range(2):
             session = past_session(space=space_a)
             session.attendees.add(user)
-            session.joined.add(user)
+            session.record_join(user)
         no_show = past_session(space=space_a)
         no_show.attendees.add(user)
         past_session(space=space_a, cancelled=True).attendees.add(user)
@@ -140,7 +140,7 @@ class TestSessionHistory:
         user = UserFactory()
         attended = past_session()
         attended.attendees.add(user)
-        attended.joined.add(user)
+        attended.record_join(user)
         past_session().attendees.add(user)
         past_session().attendees.add(user)
 

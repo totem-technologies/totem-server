@@ -7,11 +7,15 @@ from the rest of the app. Everything else imports from here.
 
 from __future__ import annotations
 
+from datetime import datetime
 from enum import Enum
-from typing import Annotated, Literal, Optional, Union
+from typing import TYPE_CHECKING, Annotated, Literal, Optional, Union
 
 from ninja import Field, Schema, Status
 from pydantic import ConfigDict
+
+if TYPE_CHECKING:
+    from totem.users.schemas import PublicUserSchema
 
 MAX_PROMPT_LENGTH = 2000
 
@@ -44,6 +48,7 @@ class ErrorCode(str, Enum):
     NOT_CURRENT_SPEAKER = "not_current_speaker"
     NOT_NEXT_SPEAKER = "not_next_speaker"
     BANNED = "banned"
+    PERMANENTLY_DECLINED = "permanently_declined"
 
     # Invalid state transitions
     INVALID_TRANSITION = "invalid_transition"
@@ -57,6 +62,7 @@ class ErrorCode(str, Enum):
 
     # Concurrency
     STALE_VERSION = "stale_version"
+    STALE_REQUEST = "stale_request"
 
     # Join
     NOT_JOINABLE = "not_joinable"
@@ -77,6 +83,7 @@ class EndReason(str, Enum):
 class RemoveReason(str, Enum):
     REMOVE = "remove"
     BAN = "ban"
+    DECLINED = "declined"
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +140,8 @@ class RoomState(Schema):
     session_slug: str
     version: int
     status: RoomStatus
+    approval_required: bool = True
+    admission_revision: int = 0
     turn_state: TurnState
     status_detail: StatusDetail
     current_speaker: Optional[str] = None  # user slug
@@ -249,6 +258,31 @@ class EventRequest(Schema):
     last_seen_version: int
 
 
+class AdmissionView(Schema):
+    state: Literal[
+        "waiting", "admitted", "blocked", "closed", "declined", "cancelled", "expired", "removed", "not_waiting"
+    ]
+    # EligibilityReason or RequestOutcome, plus requires_reapproval, expired, or revoked.
+    reason: str | None = None
+    event_id: int | None = None
+    expires_at: datetime | None = None
+
+
+class AdmissionEntry(Schema):
+    user: PublicUserSchema
+    event_id: int
+    reason: Literal["requires_reapproval"] | None = None
+    requested_at: datetime | None = None
+    expires_at: datetime | None = None
+
+
+class AdmissionSnapshot(Schema):
+    approval_required: bool
+    admission_revision: int
+    waiting: list[AdmissionEntry]
+    permanently_declined: list[AdmissionEntry]
+
+
 class JoinResponse(Schema):
     """Token for connecting to a LiveKit room."""
 
@@ -266,7 +300,7 @@ class RoomErrorResponse(Schema):
     message: str
     detail: Optional[str] = None
 
-    def as_http_response(self) -> tuple[int, RoomErrorResponse]:
+    def as_http_response(self) -> Status[RoomErrorResponse]:
         """Map error codes to HTTP statuses. Defaults to 400."""
         match self.code:
             case (
@@ -276,12 +310,13 @@ class RoomErrorResponse(Schema):
                 | ErrorCode.NOT_NEXT_SPEAKER
                 | ErrorCode.NOT_JOINABLE
                 | ErrorCode.BANNED
+                | ErrorCode.PERMANENTLY_DECLINED
                 | ErrorCode.ROOM_ALREADY_ENDED
             ):
                 return Status(403, self)
             case ErrorCode.NOT_FOUND:
                 return Status(404, self)
-            case ErrorCode.STALE_VERSION:
+            case ErrorCode.STALE_VERSION | ErrorCode.STALE_REQUEST:
                 return Status(409, self)
             case ErrorCode.LIVEKIT_ERROR:
                 return Status(500, self)
@@ -311,3 +346,15 @@ class TransitionError(Exception):
         self.message = message
         self.detail = detail
         super().__init__(message)
+
+
+class AdmissionAction(str, Enum):
+    APPROVE = "approve"
+    DECLINE = "decline"
+    PERMANENTLY_DECLINE = "permanently_decline"
+    ALLOW = "allow"
+
+
+class AdmissionDecisionInput(Schema):
+    event_ids: list[int] = Field(min_length=1, max_length=50)
+    decision: AdmissionAction

@@ -601,7 +601,7 @@ class TestMobileApiSpaces:
         client, user = client_with_user
         event = SessionFactory(space__published=False)
         event.attendees.add(user)
-        event.joined.add(user)
+        event.record_join(user)
 
         url = reverse("mobile-api:session_detail", kwargs={"event_slug": event.slug})
         response = client.get(url)
@@ -745,7 +745,7 @@ class TestMobileApiSpaces:
         client, user = client_with_user
         for _ in range(5):
             event = SessionFactory(space__published=True, cancelled=False)
-            event.joined.add(user)
+            event.record_join(user)
 
         url = reverse("mobile-api:sessions_history")
         response = client.get(url)
@@ -766,7 +766,7 @@ class TestMobileApiSpaces:
         client, user = client_with_user
         space = SpaceFactory(published=True)
         joined_session = SessionFactory(space=space)
-        joined_session.joined.add(user)
+        joined_session.record_join(user)
 
         banned_session = SessionFactory(space=space, start=timezone.now() + timedelta(days=1))
         room = Room.objects.get_or_create_for_session(banned_session)
@@ -788,13 +788,13 @@ class TestMobileApiSpaces:
         client, user = client_with_user
 
         event1 = SessionFactory(space__published=True, cancelled=False)
-        event1.joined.add(user)
+        event1.record_join(user)
 
         draft = SessionFactory(space__published=False, cancelled=False)
-        draft.joined.add(user)
+        draft.record_join(user)
 
         cancelled = SessionFactory(space__published=True, cancelled=True)
-        cancelled.joined.add(user)
+        cancelled.record_join(user)
 
         url = reverse("mobile-api:sessions_history")
         response = client.get(url)
@@ -807,7 +807,7 @@ class TestMobileApiSpaces:
         client, user = client_with_user
         for _ in range(12):
             event = SessionFactory(space__published=True, cancelled=False)
-            event.joined.add(user)
+            event.record_join(user)
 
         url = reverse("mobile-api:sessions_history")
         response = client.get(url)
@@ -1879,7 +1879,7 @@ class TestListQueryCounts:
         for _ in range(n):
             session = SessionFactory(space=SpaceFactory(author=UserFactory()))
             session.attendees.add(UserFactory())
-            session.joined.add(attendee)
+            session.record_join(attendee)
 
     @pytest.mark.parametrize(
         "url_name",

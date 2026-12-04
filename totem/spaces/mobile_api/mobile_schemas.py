@@ -5,16 +5,9 @@ from typing import Annotated, Literal
 from ninja import Field, ModelSchema, Schema
 from pydantic import StringConstraints
 
-from totem.spaces.models import MAX_PREPARED_PROMPT_LENGTH, Session, SessionFeedbackOptions, Space
+from totem.spaces.models import MAX_PREPARED_PROMPT_LENGTH, Session, SessionFeedbackOptions
+from totem.spaces.schemas import SpaceSchema
 from totem.users.schemas import PublicUserSchema
-
-
-class SpaceSchema(ModelSchema):
-    author: PublicUserSchema
-
-    class Meta:
-        model = Space
-        fields = ["title", "slug", "date_created", "date_modified", "subtitle"]
 
 
 class SessionListSchema(ModelSchema):

@@ -1,9 +1,10 @@
 from datetime import datetime, timedelta
 
-from django.db.models import DurationField, ExpressionWrapper, F, Prefetch, QuerySet
+from django.db.models import DurationField, Exists, ExpressionWrapper, F, OuterRef, Prefetch, QuerySet
 
 from totem.reporting.periods import ReportPeriod
 from totem.reporting.types import ReportFilters, SessionFact
+from totem.rooms.models import AdmissionEvent, SessionAdmission
 from totem.spaces.models import Session, SessionFeedback, SessionFeedbackOptions
 from totem.users.models import User
 
@@ -11,6 +12,7 @@ from totem.users.models import User
 def load_session_facts(*, period: ReportPeriod, filters: ReportFilters) -> tuple[SessionFact, ...]:
     feedback = SessionFeedback.objects.only("session_id", "user_id", "feedback")
     participant_ids = User.objects.only("id")
+    joined_events = SessionAdmission.objects.filter(event=AdmissionEvent.JOINED).only("session_id", "user_id")
     sessions = (
         Session.objects.filter(start__gte=period.start, start__lt=period.end)
         .select_related("space", "space__author")
@@ -26,7 +28,7 @@ def load_session_facts(*, period: ReportPeriod, filters: ReportFilters) -> tuple
         )
         .prefetch_related(
             Prefetch("attendees", queryset=participant_ids),
-            Prefetch("joined", queryset=participant_ids),
+            Prefetch("admissions", queryset=joined_events, to_attr="joined_events"),
             Prefetch("feedback", queryset=feedback),
         )
     )
@@ -44,7 +46,7 @@ def load_session_facts(*, period: ReportPeriod, filters: ReportFilters) -> tuple
     for session in sessions:
         keeper_id = session.space.author_id
         rsvp_ids = frozenset(user.id for user in session.attendees.all() if user.id != keeper_id)
-        joined_ids = frozenset(user.id for user in session.joined.all())
+        joined_ids = frozenset(event.user_id for event in session.joined_events)
         beneficiary_ids = joined_ids - {keeper_id}
         valid_feedback = tuple(item for item in session.feedback.all() if item.user_id in beneficiary_ids)
         facts.append(
@@ -71,11 +73,12 @@ def load_session_facts(*, period: ReportPeriod, filters: ReportFilters) -> tuple
 def previous_beneficiary_ids(*, before) -> frozenset[int]:
     """Participants recorded as joining any non-cancelled session before a period."""
 
-    joined = Session.joined.through.objects.filter(
+    joined = SessionAdmission.objects.filter(
+        event=AdmissionEvent.JOINED,
         session__cancelled=False,
         session__start__lt=before,
     ).exclude(user_id=F("session__space__author_id"))
-    return frozenset(joined.values_list("user_id", flat=True))
+    return frozenset(joined.values_list("user_id", flat=True).distinct())
 
 
 def beneficiary_feedback(*, as_of: datetime) -> QuerySet[SessionFeedback]:
@@ -86,8 +89,12 @@ def beneficiary_feedback(*, as_of: datetime) -> QuerySet[SessionFeedback]:
     """
 
     duration = ExpressionWrapper(F("session__duration_minutes") * timedelta(minutes=1), output_field=DurationField())
+    joined = SessionAdmission.objects.filter(
+        session_id=OuterRef("session_id"), user_id=OuterRef("user_id"), event=AdmissionEvent.JOINED
+    )
     return (
         SessionFeedback.objects.alias(scheduled_end=F("session__start") + duration)
-        .filter(session__cancelled=False, session__joined=F("user"), scheduled_end__lte=as_of)
+        .filter(session__cancelled=False, scheduled_end__lte=as_of)
+        .filter(Exists(joined))
         .exclude(user=F("session__space__author"))
     )
