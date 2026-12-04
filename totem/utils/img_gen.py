@@ -152,35 +152,51 @@ def _space_html(params: SpaceImageParams) -> str:
     if portrait:
         title_height = 130 if params.width == params.height else 220
         title_size, title_lines = _fit_text(
-            title, text_width, title_height, 76 if params.width == params.height else 84
+            title,
+            text_width,
+            title_height,
+            76 if params.width == params.height else 84,
+            line_height=1.08,
+            letter_spacing_em=-0.025,
         )
         art_max_height = 420 if params.width == params.height else 500
         category_height = 64
     else:
         title_height = 170
-        title_size, title_lines = _fit_text(title, 420, title_height, 54)
+        title_size, title_lines = _fit_text(title, 684, title_height, 54, line_height=1.08, letter_spacing_em=-0.025)
         art_max_height = 320
         category_height = 70
-    category_width = text_width if portrait else 420
-    category = _truncate_to_lines(params.subtitle.upper(), category_width, 2, 30 if portrait else 22, weight=600)
+    category_width = text_width if portrait else 684
+    category_size_default = 30 if portrait else 22
+    category = _truncate_to_lines(params.subtitle.upper(), category_width, 2, category_size_default, weight=600)
     category_size, category_lines = _fit_text(
-        category, category_width, category_height, 30 if portrait else 22, weight=600
+        category, category_width, category_height, 30 if portrait else 22, weight=600, line_height=1.2
     )
+    title_width = text_width if portrait else 684
+    title = _wrapped_text(title, title_size, title_width, letter_spacing_em=-0.025)
+    category = _wrapped_text(category, category_size, category_width, weight=600)
     author_label = f"with {params.author_name} @ totem.org"
     author_size, author_lines = _fit_text(
-        author_label, text_width if portrait else 420, 72 if params.width == params.height else 82, 32, weight=500
+        author_label,
+        text_width if portrait else 684,
+        72 if params.width == params.height else 82,
+        32,
+        weight=500,
+        line_height=1.2,
     )
+    author_label = _wrapped_text(author_label, author_size, title_width, weight=500)
     if params.width == params.height and (title_lines > 2 or author_lines > 2):
         art_max_height = 340
     elif params.height > params.width and (title_lines > 3 or author_lines > 3):
         art_max_height = 440
 
-    schedule = f"{params.day} {params.time_pst} · {params.time_est}".strip()
+    schedule = f"{params.day}\n{params.time_pst} · {params.time_est}".strip()
     schedule_size, schedule_lines = _fit_text(
         schedule,
-        text_width if portrait else 420,
+        text_width if portrait else 684,
         80 if params.width == params.height else 100,
         30 if portrait else 26,
+        line_height=1.2,
     )
 
     safe_context = safe_area.template_context()
@@ -205,7 +221,7 @@ def _space_html(params: SpaceImageParams) -> str:
         title=title,
         title_font_size=title_size,
         title_lines=title_lines,
-        title_width=text_width if portrait else 420,
+        title_width=title_width,
         title_height=title_height,
         subtitle=category,
         category_font_size=category_size,
@@ -218,7 +234,8 @@ def _space_html(params: SpaceImageParams) -> str:
         art_max_height=art_max_height,
         art_width=content_width if portrait else 440,
         square_text_inset=square_text_inset,
-        day=params.day,
+        day=_wrapped_text(params.day, schedule_size, title_width),
+        schedule_times=_wrapped_text(f"{params.time_pst} · {params.time_est}", schedule_size, title_width),
         time_pst=params.time_pst,
         time_est=params.time_est,
     )
@@ -290,7 +307,7 @@ def _text_units(text: str) -> list[str]:
     return units
 
 
-def _wrap_text(text: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]:
+def _wrap_text(text: str, font: ImageFont.FreeTypeFont, width: int, *, letter_spacing_em: float = 0) -> list[str]:
     lines: list[str] = []
     for paragraph in text.splitlines() or [text]:
         line = ""
@@ -299,7 +316,7 @@ def _wrap_text(text: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]
             pieces: list[str] = []
             piece = ""
             for unit in word_units:
-                if piece and font.getlength(piece + unit) > width:
+                if piece and _text_width(piece + unit, font, letter_spacing_em) > width:
                     pieces.append(piece)
                     piece = ""
                 piece += unit
@@ -307,7 +324,7 @@ def _wrap_text(text: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]
                 pieces.append(piece)
             for part in pieces:
                 candidate = f"{line} {part}".strip()
-                if line and font.getlength(candidate) > width:
+                if line and _text_width(candidate, font, letter_spacing_em) > width:
                     lines.append(line)
                     line = part
                 else:
@@ -315,6 +332,18 @@ def _wrap_text(text: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]
         if line:
             lines.append(line)
     return lines or [""]
+
+
+def _text_width(text: str, font: ImageFont.FreeTypeFont, letter_spacing_em: float = 0) -> float:
+    tracking = font.size * letter_spacing_em * max(0, len(_text_units(text)) - 1)
+    return font.getlength(text) + tracking
+
+
+def _wrapped_text(text: str, size: int, width: int, *, weight: int = 700, letter_spacing_em: float = 0) -> str:
+    font_path = os.path.join(_assets_dir(), "static/fonts/Montserrat-VariableFont_wght.ttf")
+    font = ImageFont.truetype(font_path, size)
+    font.set_variation_by_axes([weight])
+    return "\n".join(_wrap_text(text, font, width, letter_spacing_em=letter_spacing_em))
 
 
 def _truncate_to_lines(text: str, width: int, max_lines: int, size: int, *, weight: int = 700) -> str:
@@ -337,41 +366,53 @@ def _fit_text(
     max_size: int,
     *,
     weight: int = 700,
+    line_height: float = 1.08,
+    letter_spacing_em: float = 0,
+    min_size: int = 16,
 ) -> tuple[int, int]:
     font_path = os.path.join(_assets_dir(), "static/fonts/Montserrat-VariableFont_wght.ttf")
-    for size in range(max_size, 15, -1):
+    for size in range(max_size, min_size - 1, -1):
         font = ImageFont.truetype(font_path, size)
         font.set_variation_by_axes([weight])
-        lines = _wrap_text(text, font, width)
-        bounds = font.getbbox("Ag")
-        line_height = bounds[3] - bounds[1]
-        if len(lines) * line_height * 1.08 <= max_height:
+        lines = _wrap_text(text, font, width, letter_spacing_em=letter_spacing_em)
+        if len(lines) * size * line_height <= max_height and all(
+            _text_width(line, font, letter_spacing_em) <= width for line in lines
+        ):
             return size, len(lines)
-    font = ImageFont.truetype(font_path, 16)
+    font = ImageFont.truetype(font_path, min_size)
     font.set_variation_by_axes([weight])
-    return 16, len(_wrap_text(text, font, width))
+    return min_size, len(_wrap_text(text, font, width, letter_spacing_em=letter_spacing_em))
 
 
-def _fit_title(title: str, width: int, max_height: int, max_size: int) -> tuple[int, int]:
+def _fit_title(
+    title: str,
+    width: int,
+    max_height: int,
+    max_size: int,
+    *,
+    line_height: float = 1.04,
+    letter_spacing_em: float = -0.035,
+    min_size: int = 18,
+) -> tuple[int, int]:
     font_path = os.path.join(_assets_dir(), "static/fonts/Montserrat-VariableFont_wght.ttf")
-    for size in range(max_size, 17, -1):
+    for size in range(max_size, min_size - 1, -1):
         font = ImageFont.truetype(font_path, size)
         font.set_variation_by_axes([700])
-        lines = _wrap_text(title, font, width)
-        bounds = font.getbbox("Ag")
-        line_height = bounds[3] - bounds[1]
-        if len(lines) * line_height * 1.08 <= max_height:
+        lines = _wrap_text(title, font, width, letter_spacing_em=letter_spacing_em)
+        if len(lines) * size * line_height <= max_height and all(
+            _text_width(line, font, letter_spacing_em) <= width for line in lines
+        ):
             return size, len(lines)
-    font = ImageFont.truetype(font_path, 18)
+    font = ImageFont.truetype(font_path, min_size)
     font.set_variation_by_axes([700])
-    return 18, len(_wrap_text(title, font, width))
+    return min_size, len(_wrap_text(title, font, width, letter_spacing_em=letter_spacing_em))
 
 
 def generate_evergreen_space_image(params: EvergreenSpaceImageParams) -> dynimg.Image:
     portrait = params.height > params.width
     design = params.design if params.design in ("2a", "2b") else "2a"
     safe_area = safe_area_for(params.width, params.height)
-    title_width = 720 if portrait else 410
+    title_width = 960 if portrait else 420
     title_height = (270 if design == "2a" else 220) if portrait else 170
     title_size, title_lines = _fit_title(params.title, title_width, title_height, 112 if portrait else 68)
     art_size = {
@@ -381,11 +422,44 @@ def generate_evergreen_space_image(params: EvergreenSpaceImageParams) -> dynimg.
         (False, "2b"): (590, 532),
     }[(portrait, design)]
     ctx = _base_context(params)
+    if design == "2a":
+        subtitle_width = 960 if portrait else 420
+        author_width = 224 if portrait else 142
+        frequency_width = 320 if portrait else 180
+    else:
+        subtitle_width = 960 if portrait else 420
+        author_width = 700 if portrait else 370
+        frequency_width = 372 if portrait else 372
+    subtitle = _truncate_to_lines(
+        params.subtitle,
+        subtitle_width,
+        2 if not portrait or design == "2b" else 3,
+        29 if portrait else 24,
+        weight=500,
+    )
+    author_name = _truncate_to_lines(
+        params.author_name,
+        author_width,
+        2,
+        24 if design == "2a" and portrait else 23 if not portrait else 34,
+        weight=600,
+    )
+    recurring = (
+        _truncate_to_lines(
+            params.recurring, frequency_width, 2, 20 if design == "2b" else 24 if portrait else 16, weight=700
+        )
+        if params.recurring
+        else ""
+    )
     ctx.update(
         **safe_area.template_context(),
-        title=params.title,
-        subtitle=params.subtitle,
-        recurring=params.recurring,
+        portrait_heading_top=safe_area.top + 12,
+        title=_wrapped_text(params.title, title_size, title_width, letter_spacing_em=-0.035),
+        subtitle=_wrapped_text(subtitle, 29 if portrait else 24, subtitle_width, weight=500),
+        recurring=recurring,
+        author_name=_wrapped_text(
+            author_name, 24 if design == "2a" and portrait else 23 if not portrait else 34, author_width, weight=600
+        ),
         design=design,
         canvas="portrait" if portrait else "landscape",
         portrait=portrait,
@@ -393,9 +467,6 @@ def generate_evergreen_space_image(params: EvergreenSpaceImageParams) -> dynimg.
         title_lines=title_lines,
         title_width=title_width,
         title_height=title_height,
-        subtitle_limit=120 if portrait else 40,
-        author_limit=55 if portrait else 30,
-        recurrence_limit=35 if portrait else 24,
         art_src=_prepared_image(params.background_path, art_size, (0.5, 0.62)),
         avatar_crop_src=_prepared_image(params.author_img_path, (180, 180), (0.5, 0.5)),
         author_font_size=34 if portrait else 23,

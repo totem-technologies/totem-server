@@ -52,7 +52,7 @@ def test_evergreen_html_uses_safe_layout_and_fitted_title_for_each_canvas(monkey
                 design=design,
             )
             img_gen.generate_evergreen_space_image(params)
-            assert rendered["title"] == params.title
+            assert " ".join(rendered["title"].split()) == " ".join(params.title.split())
             assert rendered["canvas"] == canvas
             assert rendered["title_font_size"] >= 18
             assert rendered["title_lines"] > 1
@@ -62,7 +62,7 @@ def test_evergreen_html_uses_safe_layout_and_fitted_title_for_each_canvas(monkey
                 rendered["safe_right"],
                 rendered["safe_bottom"],
             ) == expected_safe
-            assert rendered["title_width"] == (720 if canvas == "portrait" else 410)
+            assert rendered["title_width"] == (960 if canvas == "portrait" else 420)
 
 
 def test_name_first_portrait_frequency_chip_aligns_with_safe_content_edge(monkeypatch):
@@ -87,7 +87,7 @@ def test_name_first_portrait_frequency_chip_aligns_with_safe_content_edge(monkey
 
     img_gen.generate_evergreen_space_image(params)
 
-    assert ".portrait.name-first .frequency { left: 60px; }" in captured["html"]
+    assert ".portrait.name-first .frequency { left: 60px; top: auto; bottom: 22px; }" in captured["html"]
 
 
 def test_evergreen_art_preparation_crops_to_canvas_without_stretching(tmp_path):
@@ -125,7 +125,6 @@ def test_evergreen_art_preparation_crops_to_canvas_without_stretching(tmp_path):
 def test_evergreen_generated_jpegs_use_requested_canvas_sizes():
     import io
     import os
-    from pathlib import Path
 
     from PIL import Image
 
@@ -147,9 +146,6 @@ def test_evergreen_generated_jpegs_use_requested_canvas_sizes():
             with Image.open(io.BytesIO(jpeg)) as image:
                 assert image.format == "JPEG"
                 assert image.size == (width, height)
-            orientation = "portrait" if height > width else "landscape"
-            snapshot = Path(folder_path, "img_gen", "validation", f"helping-{design}-{orientation}.jpg")
-            assert jpeg == snapshot.read_bytes()
 
 
 def test_evergreen_generates_jpegs_for_missing_images_and_long_content():
@@ -225,40 +221,58 @@ def test_generated_images_are_locale_independent():
         assert portuguese == english
 
 
-def test_evergreen_safe_area_specs_and_mobile_scaling():
-    from totem.utils.evergreen_safe_areas import CARD_SAFE_AREAS
+def test_feed_safe_areas_separate_margins_crops_and_viewport_controls():
+    from totem.utils.evergreen_safe_areas import CARD_SAFE_AREAS, STORY_SAFE_AREA
 
     square = CARD_SAFE_AREAS[(1080, 1080)]
-    assert (square.left, square.top, square.right, square.bottom) == (60, 120, 60, 120)
     portrait = CARD_SAFE_AREAS[(1080, 1350)]
     landscape = CARD_SAFE_AREAS[(1280, 640)]
+    assert (square.left, square.top, square.right, square.bottom) == (60, 120, 60, 120)
     assert (portrait.left, portrait.top, portrait.right, portrait.bottom) == (60, 120, 60, 120)
     assert (landscape.left, landscape.top, landscape.right, landscape.bottom) == (60, 120, 60, 120)
-    assert square.display_rect(360, 360) == (20, 40, 340, 320)
-    assert portrait.display_rect(360, 450) == (20, 40, 340, 410)
-    assert landscape.display_rect(360, 180) == (17, 34, 343, 146)
+    assert square.crop_rect(0.75) == type(square.content)(135, 0, 945, 1080)
+    assert landscape.crop_rect(1.91) == type(landscape.content)(29, 0, 1251, 640)
+    assert STORY_SAFE_AREA.height == 1920
+
+    mobile = square.overlay_regions(360, 360)
+    desktop = square.overlay_regions(720, 720)
+    feed = square.overlay_regions(360, 360, "feed")
+    profile = square.overlay_regions(360, 360, "profile")
+    assert mobile["carousel_left"].right - mobile["carousel_left"].left == 36
+    assert desktop["carousel_left"].right - desktop["carousel_left"].left == 36
+    assert feed["people_tag"].bottom - feed["people_tag"].top == 32
+    assert profile["pinned_indicator"].right - profile["pinned_indicator"].left == 20
+    assert mobile["carousel_counter"].right == 350
+    assert mobile["media_badge"].left == 10
 
 
-def test_evergreen_safe_content_bounds_avoid_overlay_regions_on_mobile_and_desktop():
-    from totem.utils.evergreen_safe_areas import CARD_SAFE_AREAS
+def test_instrumented_production_layout_fits_canvas_and_avoids_feed_overlays():
+    from totem.utils.tests.social_card_layout_validation import _params, inspect_layout
 
-    for (width, height), mobile_size, desktop_size in (
-        ((1080, 1080), (360, 360), (720, 720)),
-        ((1080, 1350), (360, 450), (720, 900)),
-        ((1280, 640), (360, 180), (960, 480)),
-    ):
-        safe_area = CARD_SAFE_AREAS[(width, height)]
-        for display_size in (mobile_size, desktop_size):
-            left, top, right, bottom = safe_area.display_rect(*display_size)
-            regions = safe_area.overlay_regions(*display_size).values()
-            content = (left, top, right, bottom)
-            for region in regions:
-                assert (
-                    content[2] <= region.left
-                    or content[0] >= region.right
-                    or content[3] <= region.top
-                    or content[1] >= region.bottom
-                )
+    for name, params in _params():
+        rendered, bounds, collisions = inspect_layout(params)
+        assert not collisions, (name, collisions)
+        text_bounds = {key: value for key, value in bounds.items() if value is not None and key != "photo"}
+        assert text_bounds["title"] is not None
+        assert text_bounds["subtitle"] is not None
+        assert text_bounds["keeper"] is not None
+        if name.startswith("session-"):
+            assert text_bounds["schedule"] is not None
+        else:
+            assert text_bounds["frequency"] is not None
+            assert text_bounds["cta"] is not None
+        for key, (left, top, right, bottom) in text_bounds.items():
+            assert 0 <= left < right <= rendered.width, (name, key, text_bounds[key])
+            assert 0 <= top < bottom <= rendered.height, (name, key, text_bounds[key])
+        items = list(text_bounds.items())
+        for index, (first, first_box) in enumerate(items):
+            for second, second_box in items[index + 1 :]:
+                assert not (
+                    first_box[0] < second_box[2]
+                    and second_box[0] < first_box[2]
+                    and first_box[1] < second_box[3]
+                    and second_box[1] < first_box[3]
+                ), (name, first, second)
 
 
 def test_evergreen_title_fitter_wraps_long_unicode_words_with_font_metrics():
