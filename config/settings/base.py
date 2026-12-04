@@ -100,6 +100,7 @@ LOCAL_APPS = [
     "totem.users",
     "totem.utils",
     "totem.notifications",
+    "totem.messaging",
 ]
 
 # https://docs.djangoproject.com/en/dev/ref/settings/#installed-apps
