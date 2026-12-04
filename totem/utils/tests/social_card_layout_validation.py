@@ -72,9 +72,34 @@ def _params() -> list[tuple[str, img_gen.SpaceImageParams | img_gen.EvergreenSpa
         "subtitle": "The weight of the world feels lighter when we hold it together.",
         "recurring": "Once a month",
     }
+    short_session_values = {
+        **session_values,
+        "title": "",
+        "subtitle": "A place to connect",
+        "day": "Tuesday, July 7",
+        "time_pst": "6:00 pm PT",
+        "time_est": "9:00 pm ET",
+    }
+    long_session_values = {
+        **session_values,
+        "background_path": "missing-artwork.jpg",
+        "author_img_path": "missing-profile.jpg",
+        "author_name": "A Keeper With a Deliberately Long Display Name " * 3,
+        "title": "A session title with many words and a deliberately long unbroken word " + "Extraordinary" * 8,
+        "subtitle": "A long Space subtitle for people who want to care for others together " * 5,
+        "day": "Monday, December 31, 2026",
+        "time_pst": "11:30 pm PST",
+        "time_est": "2:30 am EST the next day",
+    }
     params: list[tuple[str, img_gen.SpaceImageParams | img_gen.EvergreenSpaceImageParams]] = []
     for name, (width, height) in (("square", (1080, 1080)), ("portrait", (1080, 1350)), ("landscape", (1280, 640))):
         params.append((f"session-{name}", img_gen.SpaceImageParams(**session_values, width=width, height=height)))
+        params.append(
+            (f"session-short-{name}", img_gen.SpaceImageParams(**short_session_values, width=width, height=height))
+        )
+        params.append(
+            (f"session-long-{name}", img_gen.SpaceImageParams(**long_session_values, width=width, height=height))
+        )
     for design in ("2a", "2b"):
         for name, (width, height) in (("portrait", (1080, 1350)), ("landscape", (1280, 640))):
             params.append(

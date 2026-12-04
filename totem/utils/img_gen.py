@@ -144,60 +144,82 @@ def _base_context(params: SpaceImageParams | BlogImageParams | EvergreenSpaceIma
 def _space_html(params: SpaceImageParams) -> str:
     safe_area = safe_area_for(params.width, params.height)
     layout_content = safe_area.layout_content
+    square = params.width == params.height
     portrait = params.height >= params.width
     content_width = layout_content.right - layout_content.left
-    square_text_inset = 75 if params.width == params.height else 0
+    square_text_inset = 90 if square else 0
+    square_art_inset = 75 if square else 0
     text_width = content_width - 2 * square_text_inset
     title = params.title or params.subtitle
-    if portrait:
-        title_height = 130 if params.width == params.height else 220
-        title_size, title_lines = _fit_text(
-            title,
-            text_width,
-            title_height,
-            76 if params.width == params.height else 84,
-            line_height=1.08,
-            letter_spacing_em=-0.025,
-        )
-        art_max_height = 420 if params.width == params.height else 500
-        category_height = 64
+    if square:
+        title_height, category_height = 130, 64
+        art_width = content_width - 2 * square_art_inset
+        title_max_size, category_size_default = 76, 30
+    elif portrait:
+        title_height, category_height = 220, 64
+        art_width = content_width
+        title_max_size, category_size_default = 84, 30
     else:
-        title_height = 170
-        title_size, title_lines = _fit_text(title, 684, title_height, 54, line_height=1.08, letter_spacing_em=-0.025)
-        art_max_height = 320
-        category_height = 70
-    category_width = text_width if portrait else 684
-    category_size_default = 30 if portrait else 22
+        title_height, category_height = 170, 70
+        art_width = 460
+        title_max_size, category_size_default = 54, 22
+    landscape_text_gutter = 100 if not portrait else 0
+    title_width = text_width if portrait else content_width - art_width - 36 - landscape_text_gutter
+    category_width = title_width
+    if square:
+        category_width -= 60
+    elif not portrait:
+        category_width = min(title_width, 500)
     category = _truncate_to_lines(params.subtitle.upper(), category_width, 2, category_size_default, weight=600)
     category_size, category_lines = _fit_text(
-        category, category_width, category_height, 30 if portrait else 22, weight=600, line_height=1.2
+        category, category_width, category_height, category_size_default, weight=600, line_height=1.2
     )
-    title_width = text_width if portrait else 684
+    title_size, title_lines = _fit_text(
+        title,
+        title_width,
+        title_height,
+        title_max_size,
+        line_height=1.08,
+        letter_spacing_em=-0.025,
+    )
     title = _wrapped_text(title, title_size, title_width, letter_spacing_em=-0.025)
     category = _wrapped_text(category, category_size, category_width, weight=600)
     author_label = f"with {params.author_name} @ totem.org"
     author_size, author_lines = _fit_text(
         author_label,
-        text_width if portrait else 684,
+        title_width,
         72 if params.width == params.height else 82,
         32,
         weight=500,
         line_height=1.2,
     )
     author_label = _wrapped_text(author_label, author_size, title_width, weight=500)
-    if params.width == params.height and (title_lines > 2 or author_lines > 2):
-        art_max_height = 340
-    elif params.height > params.width and (title_lines > 3 or author_lines > 3):
-        art_max_height = 440
-
     schedule = f"{params.day}\n{params.time_pst} · {params.time_est}".strip()
     schedule_size, schedule_lines = _fit_text(
         schedule,
-        text_width if portrait else 684,
-        80 if params.width == params.height else 100,
-        30 if portrait else 26,
+        title_width,
+        80 if params.width == params.height else 120,
+        32 if portrait else 30,
         line_height=1.2,
     )
+
+    if portrait:
+        top_bar_height = round(params.height * 0.008)
+        available_height = params.height - top_bar_height - safe_area.top - safe_area.bottom
+
+        text_height = (
+            category_size * 1.2 * category_lines
+            + title_size * 1.08 * title_lines
+            + author_size * 1.2 * author_lines
+            + schedule_size * 1.2 * schedule_lines
+            + 18
+            + 20
+            + 10
+            + 22
+        )
+        art_max_height = round(max(180, available_height - text_height - 80))
+    else:
+        art_max_height = params.height - safe_area.top - safe_area.bottom - 40
 
     safe_context = safe_area.template_context()
     safe_context.update(
@@ -209,9 +231,7 @@ def _space_html(params: SpaceImageParams) -> str:
     ctx = _base_context(params)
     ctx.update(
         **safe_context,
-        background_src=_prepared_image(
-            params.background_path, (content_width if portrait else 440, art_max_height), (0.5, 0.5), crop=False
-        ),
+        background_src=_prepared_image(params.background_path, (art_width, art_max_height), (0.5, 0.5)),
         avatar_src=_prepared_image(params.author_img_path, (128, 128), (0.5, 0.5)),
         canvas="portrait"
         if params.height > params.width
@@ -232,8 +252,10 @@ def _space_html(params: SpaceImageParams) -> str:
         schedule_font_size=schedule_size,
         schedule_lines=schedule_lines,
         art_max_height=art_max_height,
-        art_width=content_width if portrait else 440,
+        art_width=art_width,
         square_text_inset=square_text_inset,
+        square_art_inset=square_art_inset,
+        landscape_text_gutter=landscape_text_gutter,
         day=_wrapped_text(params.day, schedule_size, title_width),
         schedule_times=_wrapped_text(f"{params.time_pst} · {params.time_est}", schedule_size, title_width),
         time_pst=params.time_pst,

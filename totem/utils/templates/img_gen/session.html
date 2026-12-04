@@ -13,7 +13,7 @@
     .session-card .header-v { display: block; }
     .session-card.square .header-v { margin-left: {{ square_text_inset }}px; margin-right: {{ square_text_inset }}px; }
     .session-card.square .schedule { text-align: left; }
-    .session-card.square .image-wrap { align-self: flex-start; margin-left: {{ square_text_inset }}px; }
+    .session-card.square .image-wrap { align-self: flex-start; margin-left: {{ square_art_inset }}px; }
     .session-card.portrait .image-wrap { align-self: flex-start; }
     .session-card.portrait .schedule { text-align: left; }
     .session-card .category-wrap { overflow: visible; overflow-wrap: anywhere; white-space: pre-line; }
@@ -21,23 +21,26 @@
     .session-card .image-wrap { max-width: 100%; max-height: {{ art_max_height }}px; }
     .session-card .image { display: block; width: auto; max-width: 100%; max-height: {{ art_max_height }}px; margin: auto; border-radius: 14px; }
     .session-card .avatar-overlay { right: 18px; bottom: 18px; width: 104px; height: 104px; }
-    .session-card .text-side { flex: initial; min-width: 0; padding: 0; overflow: visible; margin-left: {{ square_text_inset }}px; margin-right: {{ square_text_inset }}px; }
+    .session-card .text-side { flex: 1 1 auto; min-width: 0; padding: 0; overflow: visible; margin-left: {{ square_text_inset }}px; margin-right: {{ square_text_inset }}px; }
     .session-card .header-h { display: none; }
-    .session-card .details { display: flex; flex: initial; min-width: 0; flex-direction: column; margin-top: 20px; }
+    .session-card .details { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; margin-top: 20px; }
     .session-card .title { font-size: {{ title_font_size }}px; line-height: 1.08; letter-spacing: -0.025em; overflow-wrap: anywhere; white-space: pre-line; }
     .session-card .author-line { margin-top: 10px; font-size: {{ author_font_size }}px; line-height: 1.2; overflow-wrap: anywhere; white-space: pre-line; }
-    .session-card .schedule { margin-top: 22px; text-align: right; overflow-wrap: anywhere; white-space: pre-line; }
+    .session-card .schedule { margin-top: auto; padding-top: 22px; text-align: right; overflow-wrap: anywhere; white-space: pre-line; }
     .session-card .schedule-day,
     .session-card .schedule-times { font-size: {{ schedule_font_size }}px; line-height: 1.2; }
     .session-card .schedule-times { margin-top: 4px; }
+
+    .session-card.portrait .avatar-overlay { right: 100px; }
     .session-card .image-fallback { width: {{ art_width }}px; height: {{ art_max_height }}px; background: #d9d4c8; border-radius: 14px; }
     .session-card .avatar-fallback { background: #987aa5; }
+    .session-card.landscape .text-side { margin-right: {{ landscape_text_gutter }}px; }
 
     @media (min-width: 1200px) {
         .session-card .card { padding: {{ safe_top }}px {{ safe_left }}px {{ safe_bottom }}px; }
         .session-card .layout { flex-direction: row; align-items: center; gap: 36px; }
         .session-card .header-v { display: none; }
-        .session-card .image-wrap { flex: 0 1 auto; min-width: 180px; max-width: 440px; max-height: {{ art_max_height }}px; }
+        .session-card .image-wrap { flex: 0 1 {{ art_width }}px; min-width: 180px; max-width: {{ art_width }}px; max-height: {{ art_max_height }}px; }
         .session-card .image { max-width: 100%; max-height: {{ art_max_height }}px; }
         .session-card .avatar-overlay { right: 18px; bottom: 18px; width: 88px; height: 88px; }
         .session-card .text-side { flex: 1 1 0; }

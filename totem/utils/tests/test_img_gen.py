@@ -347,11 +347,11 @@ def test_square_session_text_stays_inside_centered_three_by_four_crop(monkeypatc
 
     img_gen.generate_space_image(params)
 
-    # A centered 3:4 crop of a square card retains x=135..945. Keep text there,
-    # while allowing artwork to retain the existing wider 60 px safe margin.
-    assert rendered["square_text_inset"] == 75
-    assert rendered["title_width"] == 810
-    assert rendered["art_width"] == 960
+    # A centered 3:4 crop retains x=135..945; text uses a small inset while
+    # artwork keeps a wider bleed into the crop.
+    assert rendered["square_text_inset"] == 90
+    assert rendered["title_width"] == 780
+    assert rendered["art_width"] == 810
     assert rendered["safe_left"] == rendered["safe_right"] == 60
 
 
