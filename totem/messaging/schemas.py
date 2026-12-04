@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from ninja import Field, Schema
@@ -49,6 +50,61 @@ class MessagePageSchema(Schema):
     items: list[MessageSchema]
     before_cursor: str | None
     after_cursor: str | None
+
+
+class RelevantSessionSchema(Schema):
+    slug: str
+    title: str
+    start: datetime
+    cancelled: bool
+
+
+class RecipientSchema(PeerSummarySchema):
+    role: Literal["keeper", "participant"]
+    can_message: bool
+    relevant_session: RelevantSessionSchema | None
+
+
+class RecipientPageSchema(Schema):
+    items: list[RecipientSchema]
+    next_cursor: str | None
+    total_count: int
+
+
+class SessionParticipantSchema(PeerSummarySchema):
+    registered: bool
+    attended_this_session: bool
+    rsvps: int
+    attended: int
+    attendance_percent: int
+    first_time: bool
+    banned: bool
+    can_message: bool
+
+
+class SessionParticipantProfileSchema(SessionParticipantSchema):
+    email: str
+
+
+class SessionParticipantsPageSchema(Schema):
+    items: list[SessionParticipantSchema]
+    next_cursor: str | None
+    total_eligible_participant_count: int
+    audience_version: str
+
+
+class BulkSessionMessageSchema(Schema):
+    body: str = Field(min_length=1, max_length=4000)
+    client_request_id: UUID
+    audience_version: str = Field(min_length=1, max_length=64)
+    audience: Literal["attendees", "joined"] = "attendees"
+    recipient_slugs: list[str] | None = Field(default=None, max_length=100)
+    all_recipients: bool = False
+    excluded_recipient_slugs: list[str] = Field(default_factory=list, max_length=100)
+
+
+class BulkSessionMessageResponseSchema(Schema):
+    sent_count: int
 
 
 class SyncResponseSchema(Schema):

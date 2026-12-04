@@ -53,6 +53,19 @@ class Message(SluggedModel):
         indexes = [models.Index(fields=["conversation", "sequence"], name="messaging_history_idx")]
 
 
+class BulkMessageRequest(models.Model):
+    keeper = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="bulk_message_requests")
+    client_request_id = models.UUIDField()
+    request_hash = models.CharField(max_length=64)
+    sent_count = models.PositiveIntegerField(default=0)
+    date_created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["keeper", "client_request_id"], name="messaging_unique_bulk_request")
+        ]
+
+
 class InboxState(models.Model):
     user = models.OneToOneField(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="messaging_inbox_state"

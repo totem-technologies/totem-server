@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Any, Literal
 
 from django.db import transaction
 from django.db.models import Q
@@ -7,20 +7,28 @@ from django.shortcuts import get_object_or_404
 from ninja import Query, Router, Status
 from ninja.errors import HttpError
 
+from totem.spaces.models import Session
+from totem.spaces.participants import ParticipantInsight, participant_insights
 from totem.users.models import KeeperProfile, User
 
 from .cursors import (
     InvalidCursor,
     decode_inbox_cursor,
     decode_message_cursor,
+    decode_recipient_cursor,
+    decode_session_participant_cursor,
     decode_sync_cursor,
     encode_inbox_cursor,
     encode_message_cursor,
+    encode_recipient_cursor,
+    encode_session_participant_cursor,
     encode_sync_cursor,
 )
 from .models import Conversation, InboxState, Message
 from .policy import can_access_conversation, can_message
 from .schemas import (
+    BulkSessionMessageResponseSchema,
+    BulkSessionMessageSchema,
     ConversationCreateSchema,
     ConversationPageSchema,
     ConversationSummarySchema,
@@ -29,7 +37,13 @@ from .schemas import (
     PeerSummarySchema,
     ReadMessageSchema,
     ReadStateSchema,
+    RecipientPageSchema,
+    RecipientSchema,
+    RelevantSessionSchema,
     SendMessageSchema,
+    SessionParticipantProfileSchema,
+    SessionParticipantSchema,
+    SessionParticipantsPageSchema,
     SyncResponseSchema,
 )
 from .services import (
@@ -41,6 +55,15 @@ from .services import (
     mark_read,
     send_message,
 )
+from .workflows import (
+    AudienceChanged,
+    BulkRequestConflict,
+    InvalidAudience,
+    SessionForbidden,
+    SessionNotFound,
+    send_session_message,
+    session_audience,
+)
 
 router = Router(tags=["messages"])
 DEFAULT_INBOX_PAGE_SIZE = 20
@@ -50,6 +73,11 @@ MAX_MESSAGE_PAGE_SIZE = 100
 MAX_PEER_SEARCH_LENGTH = 100
 DEFAULT_SYNC_PAGE_SIZE = 50
 MAX_SYNC_PAGE_SIZE = 100
+DEFAULT_RECIPIENT_PAGE_SIZE = 20
+MAX_RECIPIENT_PAGE_SIZE = 50
+DEFAULT_SESSION_PARTICIPANT_PAGE_SIZE = 30
+MAX_SESSION_PARTICIPANT_PAGE_SIZE = 100
+MAX_RECIPIENT_SEARCH_LENGTH = 100
 
 
 def _authorized_conversation(user: User, conversation_id: str) -> Conversation:
@@ -434,3 +462,302 @@ def post_read_marker(request: HttpRequest, conversation_id: str, payload: ReadMe
         total_unread_count=state.total_unread_count,
         revision=state.revision,
     )
+
+
+def _peer_schema(user: User) -> PeerSummarySchema:
+    return PeerSummarySchema(
+        slug=user.slug,
+        name=user.name,
+        avatar_type=user.profile_avatar_type,
+        avatar_seed=user.profile_avatar_seed,
+        avatar_url=user.profile_image.url if user.profile_image else None,
+    )
+
+
+def _authorized_session(keeper: User, session_slug: str) -> Session:
+    if not keeper.is_active or not KeeperProfile.objects.filter(user_id=keeper.pk).exists():
+        raise Http404
+    session = get_object_or_404(Session.objects.select_related("space", "room"), slug=session_slug)
+    if session.space.author_id != keeper.pk:
+        raise Http404
+    return session
+
+
+def _relevant_session(session_data: dict[str, Any]) -> RelevantSessionSchema:
+    return RelevantSessionSchema(
+        slug=str(session_data["slug"]),
+        title=str(session_data["title"]),
+        start=session_data["start"],  # type: ignore[arg-type]
+        cancelled=bool(session_data["cancelled"]),
+    )
+
+
+def _recipient_rows(
+    user: User, search: str
+) -> tuple[Literal["keeper", "participant"], list[tuple[User, dict[str, Any]]]]:
+    relevant_by_user: dict[int, dict[str, Any]] = {}
+    if KeeperProfile.objects.filter(user_id=user.pk).exists():
+        role: Literal["keeper", "participant"] = "participant"
+        for relation in ("attendees", "joined"):
+            rows = Session.objects.filter(space__author_id=user.pk).values(
+                "slug", "title", "start", "cancelled", "room__banned_participants", f"{relation}__pk"
+            )
+            for row in rows:
+                peer_id = row[f"{relation}__pk"]
+                if peer_id is None or peer_id == user.pk or peer_id in (row["room__banned_participants"] or []):
+                    continue
+                existing = relevant_by_user.get(peer_id)
+                if existing is None or row["start"] > existing["start"]:
+                    relevant_by_user[peer_id] = row
+        peers = User.objects.filter(pk__in=relevant_by_user, is_active=True, keeper_profile__isnull=True)
+    else:
+        role = "keeper"
+        rows = (
+            Session.objects.filter(Q(attendees__pk=user.pk) | Q(joined__pk=user.pk))
+            .filter(space__author__is_active=True, space__author__keeper_profile__isnull=False)
+            .exclude(room__banned_participants__contains=[user.slug])
+            .values("space__author_id", "slug", "title", "start", "cancelled")
+            .distinct()
+        )
+        for row in rows:
+            peer_id = row["space__author_id"]
+            existing = relevant_by_user.get(peer_id)
+            if existing is None or row["start"] > existing["start"]:
+                relevant_by_user[peer_id] = {
+                    "slug": row["slug"],
+                    "title": row["title"],
+                    "start": row["start"],
+                    "cancelled": row["cancelled"],
+                }
+        peers = User.objects.filter(pk__in=relevant_by_user, is_active=True, keeper_profile__isnull=False)
+
+    if not user.is_active:
+        peers = peers.none()
+    if search:
+        peers = peers.filter(name__icontains=search)
+    return role, [(peer, relevant_by_user[peer.pk]) for peer in peers if relevant_by_user[peer.pk]["start"]]
+
+
+@router.get("/recipients", response=RecipientPageSchema, url_name="messages_recipients")
+def list_recipients(
+    request: HttpRequest,
+    limit: int = Query(DEFAULT_RECIPIENT_PAGE_SIZE, ge=1, le=MAX_RECIPIENT_PAGE_SIZE),
+    search: str | None = None,
+    cursor: str | None = None,
+) -> RecipientPageSchema:
+    user: User = request.user  # type: ignore
+    normalized_search = (search or "").strip()
+    if len(normalized_search) > MAX_RECIPIENT_SEARCH_LENGTH:
+        raise HttpError(422, "Recipient search is too long.")
+    role, candidates = _recipient_rows(user, normalized_search)
+    candidates.sort(key=lambda item: (-item[1]["start"].timestamp(), item[0].name, item[0].pk))
+    total_count = len(candidates)
+    if cursor:
+        try:
+            marker = decode_recipient_cursor(cursor, user_id=user.pk, role=role, search=normalized_search)
+        except InvalidCursor as error:
+            raise _message_cursor_error() from error
+        marker_key = (-marker.relevant_at.timestamp(), marker.name, marker.user_pk)
+        candidates = [
+            item for item in candidates if (-item[1]["start"].timestamp(), item[0].name, item[0].pk) > marker_key
+        ]
+    page = candidates[: limit + 1]
+    has_more = len(page) > limit
+    page = page[:limit]
+    next_cursor = None
+    if has_more and page:
+        peer, relevant = page[-1]
+        next_cursor = encode_recipient_cursor(
+            user_id=user.pk,
+            role=role,
+            search=normalized_search,
+            relevant_at=relevant["start"],
+            name=peer.name,
+            user_pk=peer.pk,
+        )
+    return RecipientPageSchema(
+        items=[
+            RecipientSchema(
+                **_peer_schema(peer).dict(),
+                role=role,
+                can_message=True,
+                relevant_session=_relevant_session(relevant),
+            )
+            for peer, relevant in page
+        ],
+        next_cursor=next_cursor,
+        total_count=total_count,
+    )
+
+
+def _participant_stats(
+    insight: ParticipantInsight, registered: bool, attended_this_session: bool
+) -> tuple[int, int, int, bool]:
+    attended = insight.attended + int(attended_this_session)
+    rsvps = max(insight.rsvps + int(registered), attended)
+    attendance_percent = round(100 * attended / rsvps) if rsvps else 0
+    return rsvps, attended, attendance_percent, attended == 0
+
+
+def _session_participant_page(
+    request: HttpRequest,
+    session_slug: str,
+    *,
+    audience: Literal["attendees", "joined"],
+    limit: int,
+    search: str | None,
+    cursor: str | None,
+) -> tuple[list[SessionParticipantSchema], str, str | None, int]:
+    keeper: User = request.user  # type: ignore
+    session = _authorized_session(keeper, session_slug)
+    user_ids, version = session_audience(session, audience)
+    normalized_search = (search or "").strip()
+    if len(normalized_search) > MAX_RECIPIENT_SEARCH_LENGTH:
+        raise HttpError(422, "Participant search is too long.")
+    users = User.objects.filter(pk__in=user_ids, is_active=True, keeper_profile__isnull=True)
+    if normalized_search:
+        users = users.filter(name__icontains=normalized_search)
+    total_count = users.count()
+    if cursor:
+        try:
+            name, user_pk = decode_session_participant_cursor(
+                cursor,
+                user_id=keeper.pk,
+                session_slug=session.slug,
+                audience=audience,
+                search=normalized_search,
+                version=version,
+            )
+        except InvalidCursor as error:
+            raise _message_cursor_error() from error
+        users = users.filter(Q(name__gt=name) | Q(name=name, pk__gt=user_pk))
+    page = list(users.order_by("name", "pk")[: limit + 1])
+    has_more = len(page) > limit
+    page = page[:limit]
+    next_cursor = None
+    if has_more and page:
+        last = page[-1]
+        next_cursor = encode_session_participant_cursor(
+            user_id=keeper.pk,
+            session_slug=session.slug,
+            audience=audience,
+            search=normalized_search,
+            version=version,
+            name=last.name,
+            user_pk=last.pk,
+        )
+
+    insights = {insight.pk: insight for insight in participant_insights(session, [user.pk for user in page])}
+    joined_ids = set(session.joined.filter(pk__in=[user.pk for user in page]).values_list("pk", flat=True))
+    registered_ids = set(session.attendees.filter(pk__in=[user.pk for user in page]).values_list("pk", flat=True))
+    items = []
+    for participant in page:
+        insight = insights[participant.pk]
+        registered = participant.pk in registered_ids
+        attended_this_session = participant.pk in joined_ids
+        rsvps, attended, attendance_percent, first_time = _participant_stats(insight, registered, attended_this_session)
+        items.append(
+            SessionParticipantSchema(
+                **_peer_schema(participant).dict(),
+                registered=registered,
+                attended_this_session=attended_this_session,
+                rsvps=rsvps,
+                attended=attended,
+                attendance_percent=attendance_percent,
+                first_time=first_time,
+                banned=insight.banned,
+                can_message=participant.is_active,
+            )
+        )
+    return items, version, next_cursor, total_count
+
+
+@router.get(
+    "/sessions/{session_slug}/participants",
+    response=SessionParticipantsPageSchema,
+    url_name="messages_session_participants",
+)
+def list_session_participants(
+    request: HttpRequest,
+    session_slug: str,
+    audience: Literal["attendees", "joined"] = "attendees",
+    limit: int = Query(DEFAULT_SESSION_PARTICIPANT_PAGE_SIZE, ge=1, le=MAX_SESSION_PARTICIPANT_PAGE_SIZE),
+    search: str | None = None,
+    cursor: str | None = None,
+) -> SessionParticipantsPageSchema:
+    items, version, next_cursor, total_count = _session_participant_page(
+        request, session_slug, audience=audience, limit=limit, search=search, cursor=cursor
+    )
+    return SessionParticipantsPageSchema(
+        items=items,
+        next_cursor=next_cursor,
+        total_eligible_participant_count=total_count,
+        audience_version=version,
+    )
+
+
+@router.get(
+    "/sessions/{session_slug}/participants/{user_slug}",
+    response=SessionParticipantProfileSchema,
+    url_name="messages_session_participant_profile",
+)
+def get_session_participant_profile(
+    request: HttpRequest,
+    session_slug: str,
+    user_slug: str,
+    audience: Literal["attendees", "joined"] = "attendees",
+) -> SessionParticipantProfileSchema:
+    keeper: User = request.user  # type: ignore
+    session = _authorized_session(keeper, session_slug)
+    user_ids, _version = session_audience(session, audience)
+    participant = get_object_or_404(
+        User.objects.filter(pk__in=user_ids, is_active=True, keeper_profile__isnull=True), slug=user_slug
+    )
+    insight = next(
+        insight for insight in participant_insights(session, [participant.pk]) if insight.pk == participant.pk
+    )
+    registered = session.attendees.filter(pk=participant.pk).exists()
+    attended_this_session = session.joined.filter(pk=participant.pk).exists()
+    rsvps, attended, attendance_percent, first_time = _participant_stats(insight, registered, attended_this_session)
+    return SessionParticipantProfileSchema(
+        **_peer_schema(participant).dict(),
+        registered=registered,
+        attended_this_session=attended_this_session,
+        rsvps=rsvps,
+        attended=attended,
+        attendance_percent=attendance_percent,
+        first_time=first_time,
+        banned=insight.banned,
+        can_message=participant.is_active,
+        email=participant.email,
+    )
+
+
+@router.post(
+    "/sessions/{session_slug}/messages",
+    response=BulkSessionMessageResponseSchema,
+    url_name="messages_session_send",
+)
+def post_session_message(
+    request: HttpRequest, session_slug: str, payload: BulkSessionMessageSchema
+) -> BulkSessionMessageResponseSchema:
+    keeper: User = request.user  # type: ignore
+    try:
+        result = send_session_message(
+            keeper,
+            session_slug,
+            body=payload.body,
+            client_request_id=payload.client_request_id,
+            audience_version=payload.audience_version,
+            audience=payload.audience,
+            recipient_slugs=payload.recipient_slugs,
+            all_recipients=payload.all_recipients,
+            excluded_recipient_slugs=payload.excluded_recipient_slugs,
+        )
+    except (SessionNotFound, SessionForbidden) as error:
+        raise Http404 from error
+    except (AudienceChanged, BulkRequestConflict) as error:
+        raise HttpError(409, "The audience changed or this request ID was already used differently.") from error
+    except InvalidAudience as error:
+        raise HttpError(422, str(error)) from error
+    return BulkSessionMessageResponseSchema(sent_count=result.sent_count)
