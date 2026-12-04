@@ -1,0 +1,83 @@
+{% url 'spaces:detail' slug=object.slug as space_url %}
+<section class="mt-10 border-t pt-8" aria-labelledby="evergreen-{{ design }}-heading" data-evergreen-design="{{ design }}">
+  <div class="flex flex-wrap items-end justify-between gap-4">
+    <h2 id="evergreen-{{ design }}-heading" class="text-2xl font-semibold leading-tight text-tslate md:text-3xl">{{ design_title }}</h2>
+    <label class="flex items-center gap-2 text-sm font-semibold text-tslate">
+      Background
+      <select class="rounded border border-gray-300 bg-white px-3 py-2" data-evergreen-color data-default-color="{% if design == '2a' %}yellow{% else %}cream{% endif %}">
+        <option value="cream" {% if design == '2b' %}selected{% endif %}>Cream</option>
+        <option value="yellow" {% if design == '2a' %}selected{% endif %}>Yellow</option>
+        <option value="pink">Pink</option>
+      </select>
+    </label>
+  </div>
+  <div class="mt-5 grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-3">
+    <article>
+      <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Portrait (4:5)</h3>
+      <img
+        class="mx-auto h-auto max-h-[32rem] max-w-full border object-contain"
+        src="{{ space_url }}?social={{ design }}&amp;format=4to5"
+        data-card-url="{{ space_url }}?social={{ design }}&amp;format=4to5"
+        data-card-name="{{ object.slug }}-evergreen-{{ design }}-portrait"
+        alt="{{ design_title }} portrait Space card for {{ object.title }}"
+        loading="lazy"
+        decoding="async" />
+      <a
+        class="mt-3 inline-flex rounded bg-tslate px-4 py-2 font-semibold text-white"
+        data-card-download="{{ object.slug }}-evergreen-{{ design }}-portrait.jpg"
+        download="{{ object.slug }}-evergreen-{{ design }}-portrait.jpg"
+        href="{{ space_url }}?social={{ design }}&amp;format=4to5">Download portrait</a>
+    </article>
+    <article>
+      <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Landscape (2:1)</h3>
+      <img
+        class="mx-auto h-auto max-h-[32rem] max-w-full border object-contain"
+        src="{{ space_url }}?social={{ design }}&amp;format=2to1"
+        data-card-url="{{ space_url }}?social={{ design }}&amp;format=2to1"
+        data-card-name="{{ object.slug }}-evergreen-{{ design }}-landscape"
+        alt="{{ design_title }} landscape Space card for {{ object.title }}"
+        loading="lazy"
+        decoding="async" />
+      <a
+        class="mt-3 inline-flex rounded bg-tslate px-4 py-2 font-semibold text-white"
+        data-card-download="{{ object.slug }}-evergreen-{{ design }}-landscape.jpg"
+        download="{{ object.slug }}-evergreen-{{ design }}-landscape.jpg"
+        href="{{ space_url }}?social={{ design }}&amp;format=2to1">Download landscape</a>
+    </article>
+    <article>
+      <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Instagram Story (9:16)</h3>
+      <img
+        class="mx-auto h-auto max-h-[32rem] max-w-full border object-contain"
+        src="{{ space_url }}?social={{ design }}&amp;format=9to16"
+        data-card-url="{{ space_url }}?social={{ design }}&amp;format=9to16"
+        data-card-name="{{ object.slug }}-evergreen-{{ design }}-story"
+        alt="{{ design_title }} Instagram Story card for {{ object.title }}"
+        loading="lazy"
+        decoding="async" />
+      <a
+        class="mx-auto mt-3 inline-flex rounded bg-tslate px-4 py-2 font-semibold text-white"
+        data-card-download="{{ object.slug }}-evergreen-{{ design }}-story.jpg"
+        download="{{ object.slug }}-evergreen-{{ design }}-story.jpg"
+        href="{{ space_url }}?social={{ design }}&amp;format=9to16">Download Story</a>
+    </article>
+  </div>
+  <script>
+    (() => {
+      const section = document.currentScript.closest("section");
+      const select = section.querySelector("[data-evergreen-color]");
+      const defaultColor = select.dataset.defaultColor;
+      select.addEventListener("change", () => {
+        section.querySelectorAll("[data-card-url]").forEach((image) => {
+          const url = new URL(image.dataset.cardUrl, window.location.href);
+          if (select.value === defaultColor) url.searchParams.delete("color");
+          else url.searchParams.set("color", select.value);
+          image.src = url;
+          const link = image.parentElement.querySelector("a[data-card-download]");
+          link.href = url;
+          const colorSuffix = select.value === defaultColor ? "" : `-${select.value}`;
+          link.download = `${image.dataset.cardName}${colorSuffix}.jpg`;
+        });
+      });
+    })();
+  </script>
+</section>

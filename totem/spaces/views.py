@@ -1,10 +1,13 @@
 import datetime
+import hashlib
+import os
 from dataclasses import dataclass
 
 import pytz
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.views import redirect_to_login
+from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.http import Http404, HttpRequest, HttpResponse, JsonResponse
@@ -15,7 +18,14 @@ from sentry_sdk import capture_exception
 from totem.users import analytics
 from totem.users.models import User
 from totem.utils.hash import basic_hash
-from totem.utils.img_gen import SpaceImageParams, generate_space_image
+from totem.utils.img_gen import (
+    EVERGREEN_BACKGROUND_COLORS,
+    EVERGREEN_DEFAULT_COLORS,
+    EvergreenSpaceImageParams,
+    SpaceImageParams,
+    generate_evergreen_space_image,
+    generate_space_image,
+)
 from totem.utils.utils import is_ajax
 
 from .actions import JoinSessionAction, SubscribeSpaceAction
@@ -55,6 +65,11 @@ def session_detail(request, session_slug):
 
 def detail(request, slug):
     space = _get_space(slug)
+    if "social" in request.GET:
+        if not space.can_view(request.user):
+            raise PermissionDenied
+        design = request.GET["social"]
+        return _space_social_img(space, design, request.GET.get("format", ""), request.GET.get("color", ""))
     session = space.next_session(request.user)
     if not session:
         return _space_detail(request, request.user, space, session)
@@ -229,6 +244,74 @@ def calendar(request: HttpRequest, session_slug: str):
     return render(request, "spaces/calendaradd.html", {"event": session, "session": session})
 
 
+def _evergreen_image_cache_key(space: Space, params: EvergreenSpaceImageParams) -> str:
+    template_path = os.path.join(settings.BASE_DIR, "totem/utils/templates/img_gen/evergreen_space.html")
+    renderer_path = os.path.join(settings.BASE_DIR, "totem/utils/img_gen.py")
+    safe_area_path = os.path.join(settings.BASE_DIR, "totem/utils/evergreen_safe_areas.py")
+    font_path = os.path.join(settings.BASE_DIR, "totem/static/fonts/Montserrat-VariableFont_wght.ttf")
+    default_art_path = os.path.join(settings.BASE_DIR, "totem/static/images/spaces/default-bg.jpg")
+    default_avatar_path = os.path.join(settings.BASE_DIR, "totem/static/images/default-avatar.jpg")
+    cache_values = (
+        space.pk,
+        params.design,
+        params.width,
+        params.height,
+        params.title,
+        params.subtitle,
+        params.recurring,
+        params.author_name,
+        params.background_color,
+        space.image.name if space.image else "",
+        space.author.profile_image.name if space.author.profile_image else "",
+        os.stat(template_path).st_mtime_ns,
+        os.stat(renderer_path).st_mtime_ns,
+        os.stat(safe_area_path).st_mtime_ns,
+        os.stat(font_path).st_mtime_ns,
+        os.stat(default_art_path).st_mtime_ns,
+        os.stat(default_avatar_path).st_mtime_ns,
+    )
+    digest = hashlib.sha256(repr(cache_values).encode("utf-8")).hexdigest()
+    return f"evergreen-space-image:{digest}"
+
+
+def _space_social_img(space: Space, design: str, image_format: str, color: str = "") -> HttpResponse:
+    sizes = {"2to1": (1280, 640), "4to5": (1080, 1350), "9to16": (1080, 1920)}
+    color = color or EVERGREEN_DEFAULT_COLORS.get(design, "")
+    if design not in ("2a", "2b") or image_format not in sizes or color not in EVERGREEN_BACKGROUND_COLORS:
+        raise Http404
+    background = f"{settings.BASE_DIR}/totem/static/images/spaces/default-bg.jpg"
+    if space.image:
+        background = space.image.url
+        if background.startswith("/"):
+            background = f"totem/{background}"
+    avatar = f"{settings.BASE_DIR}/totem/static/images/default-avatar.jpg"
+    if space.author.profile_image:
+        avatar = space.author.profile_image.url
+        if avatar.startswith("/"):
+            avatar = f"totem/{avatar}"
+    width, height = sizes[image_format]
+    params = EvergreenSpaceImageParams(
+        background_path=background,
+        author_img_path=avatar,
+        author_name=space.author.name,
+        title=space.title,
+        subtitle=space.subtitle,
+        recurring=space.recurring,
+        width=width,
+        height=height,
+        design=design,
+        background_color=color,
+    )
+    jpeg = cache.get_or_set(
+        _evergreen_image_cache_key(space, params),
+        lambda: generate_evergreen_space_image(params).to_jpeg(),
+        timeout=600,
+    )
+    response = HttpResponse(jpeg, content_type="image/jpeg")
+    response["Cache-Control"] = "private, no-store"
+    return response
+
+
 def session_social(request: HttpRequest, session_slug: str):
     session = _get_session(session_slug)
     user: User = request.user  # type: ignore
@@ -264,6 +347,7 @@ def session_social_img(request: HttpRequest, session_slug: str, image_format: st
         "square": SocialImage(height=1080, width=1080),
         "2to1": SocialImage(width=1280, height=640),
         "4to5": SocialImage(width=1080, height=1350),
+        "9to16": SocialImage(width=1080, height=1920),
     }.get(image_format)
     if not image_size:
         raise Http404

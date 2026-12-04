@@ -1,5 +1,58 @@
 {% extends "img_gen/_base.html" %}
 
+{% block body_class %}session-card {{ canvas }}{% endblock %}
+
+{% block custom_styles %}
+    .session-card .card {
+        padding: {{ safe_top }}px {{ safe_left }}px {{ safe_bottom }}px;
+        align-items: stretch;
+    }
+
+    .session-card .layout { flex: 1; min-height: 0; }
+    .session-card .header { margin: 0 0 18px; }
+    .session-card .header-v { display: block; }
+    .session-card.square .header-v { margin-left: {{ square_text_inset }}px; margin-right: {{ square_text_inset }}px; }
+    .session-card.square .schedule { text-align: left; }
+    .session-card.square .image-wrap { align-self: flex-start; margin-left: {{ square_art_inset }}px; }
+    .session-card.portrait .image-wrap,
+    .session-card.story .image-wrap { align-self: flex-start; }
+    .session-card.portrait .schedule,
+    .session-card.story .schedule { text-align: left; }
+    .session-card .category-wrap { overflow: visible; overflow-wrap: anywhere; white-space: pre-line; }
+    .session-card .category { font-size: {{ category_font_size }}px; line-height: 1.2; }
+    .session-card .image-wrap { max-width: 100%; max-height: {{ art_max_height }}px; }
+    .session-card .image { display: block; width: auto; max-width: 100%; max-height: {{ art_max_height }}px; margin: auto; border-radius: 14px; }
+    .session-card .avatar-overlay { right: 18px; bottom: 18px; width: 104px; height: 104px; }
+    .session-card .text-side { flex: 1 1 auto; min-width: 0; padding: 0; overflow: visible; margin-left: {{ square_text_inset }}px; margin-right: {{ square_text_inset }}px; }
+    .session-card .header-h { display: none; }
+    .session-card .details { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; margin-top: 20px; }
+    .session-card .title { font-size: {{ title_font_size }}px; line-height: 1.08; letter-spacing: -0.025em; overflow-wrap: anywhere; white-space: pre-line; }
+    .session-card .author-line { margin-top: 10px; font-size: {{ author_font_size }}px; line-height: 1.2; overflow-wrap: anywhere; white-space: pre-line; }
+    .session-card .schedule { margin-top: auto; padding-top: 22px; text-align: right; overflow-wrap: anywhere; white-space: pre-line; }
+    .session-card .schedule-day,
+    .session-card .schedule-times { font-size: {{ schedule_font_size }}px; line-height: 1.2; }
+    .session-card .schedule-times { margin-top: 4px; }
+
+    .session-card.portrait .avatar-overlay,
+    .session-card.story .avatar-overlay { top: 18px; right: 18px; bottom: auto; }
+    .session-card .image-fallback { width: {{ art_width }}px; height: {{ art_max_height }}px; background: #d9d4c8; border-radius: 14px; }
+    .session-card .avatar-fallback { background: #987aa5; }
+    .session-card.landscape .text-side { margin-right: {{ landscape_text_gutter }}px; }
+
+    @media (min-width: 1200px) {
+        .session-card .card { padding: {{ safe_top }}px {{ safe_left }}px {{ safe_bottom }}px; }
+        .session-card .layout { flex-direction: row; align-items: center; gap: 36px; }
+        .session-card .header-v { display: none; }
+        .session-card .image-wrap { flex: 0 1 {{ art_width }}px; min-width: 180px; max-width: {{ art_width }}px; max-height: {{ art_max_height }}px; }
+        .session-card .image { max-width: 100%; max-height: {{ art_max_height }}px; }
+        .session-card .avatar-overlay { right: 18px; bottom: 18px; width: 88px; height: 88px; }
+        .session-card .text-side { flex: 1 1 0; }
+        .session-card .header-h { display: block; margin: 0 0 18px; }
+        .session-card .details { margin-top: 0; }
+        .session-card .schedule { margin-top: 22px; text-align: left; }
+    }
+{% endblock %}
+
 {% block header_v %}
   <div class="header header-v category-wrap">
     <span class="category">{{ subtitle }}</span>
@@ -12,11 +65,18 @@
   </div>
 {% endblock %}
 
+{% block image_wrap_class %}{% if background_src %}has-art{% else %}missing-art{% endif %}{% endblock %}
+
+{% block card_images %}
+  {% if background_src %}<img class="image" src="{{ background_src }}" />{% else %}<div class="image-fallback"></div>{% endif %}
+  {% if avatar_src %}<img class="avatar-overlay" src="{{ avatar_src }}" />{% else %}<div class="avatar-overlay avatar-fallback"></div>{% endif %}
+{% endblock %}
+
 {% block content %}
   <div class="title">{{ title }}</div>
-  <div class="author-line">with {{ author_name }} @ totem.org</div>
+  <div class="author-line">{{ author_label }}</div>
   <div class="schedule">
     <div class="schedule-day">{{ day }}</div>
-    <div class="schedule-times">{{ time_pst }} · {{ time_est }}</div>
+    <div class="schedule-times">{{ schedule_times }}</div>
   </div>
 {% endblock %}
