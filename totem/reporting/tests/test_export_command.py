@@ -6,7 +6,10 @@ from io import StringIO
 import pytest
 from django.core.management import CommandError, call_command
 
+from totem.rooms.models import AdmissionEvent, SessionAdmission
+from totem.spaces.models import Session
 from totem.spaces.tests.factories import SessionFactory, SpaceCategoryFactory, SpaceFactory
+from totem.users.models import User
 from totem.users.tests.factories import UserFactory
 
 pytestmark = pytest.mark.django_db
@@ -29,6 +32,12 @@ EXPECTED_COLUMNS = [
 ]
 
 
+def _record_join(session: Session, *users: User) -> None:
+    SessionAdmission.objects.bulk_create(
+        [SessionAdmission(session=session, user=user, event=AdmissionEvent.JOINED) for user in users]
+    )
+
+
 def _read_stdout(*args: str) -> tuple[list[str], dict[str, dict[str, str]]]:
     stdout = StringIO()
     call_command("export_analytics", *args, stdout=stdout)
@@ -44,7 +53,7 @@ def test_exports_a_year_as_aggregate_only_csv():
         start=datetime(2026, 1, 15, 12, tzinfo=dt_timezone.utc),
         duration_minutes=60,
     )
-    session.joined.add(keeper, participant)
+    _record_join(session, keeper, participant)
 
     columns, metrics = _read_stdout("--year", "2026", "--timezone", "UTC")
 
@@ -75,8 +84,8 @@ def test_exports_a_slug_filtered_quarter():
     included = SessionFactory(space=included_space, start=start)
     excluded = SessionFactory(space=excluded_space, start=start)
     participant = UserFactory()
-    included.joined.add(participant)
-    excluded.joined.add(participant)
+    _record_join(included, participant)
+    _record_join(excluded, participant)
 
     _, metrics = _read_stdout(
         "--quarter",

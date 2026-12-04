@@ -6,7 +6,7 @@ import pytest
 from django.db import connections, transaction
 from django.utils import timezone
 
-from totem.rooms.models import Room, RoomEventLog
+from totem.rooms.models import AdmissionEvent, Room, RoomEventLog, SessionAdmission
 from totem.rooms.schemas import (
     AcceptStickEvent,
     BanParticipantEvent,
@@ -31,6 +31,7 @@ from totem.rooms.state_machine import (
     apply_event,
     record_join,
 )
+from totem.rooms.tests.attendance import mark_joined
 from totem.spaces.models import SessionPrompt, SessionRound, SessionRoundState
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.models import User
@@ -275,12 +276,26 @@ class TestRecordJoin:
 
         for _ in range(2):
             previous = SessionFactory(start=timezone.now() - timedelta(days=1))
-            previous.joined.add(experienced1, experienced2)
+            mark_joined(previous, experienced1, experienced2)
 
         record_join(room.session, novice)
 
         room.refresh_from_db()
         assert room.talking_order == [keeper.slug, experienced1.slug, experienced2.slug, novice.slug]
+
+    def test_current_session_join_does_not_add_experience(self):
+        keeper, novice, current_joiner, late = (UserFactory() for _ in range(4))
+        room, _ = _setup_room(keeper, [keeper, novice, current_joiner, late])
+        room.session.start = timezone.now() - timedelta(days=1)
+        room.session.save(update_fields=["start"])
+        mark_joined(room.session, current_joiner)
+        unrelated = SessionFactory(start=timezone.now() - timedelta(days=1))
+        SessionAdmission.objects.create(session=unrelated, user=current_joiner, event=AdmissionEvent.REVOKED)
+
+        record_join(room.session, late)
+
+        room.refresh_from_db()
+        assert room.talking_order == [keeper.slug, novice.slug, current_joiner.slug, late.slug]
 
     def test_active_late_join_is_added_to_end_of_order(self):
         keeper = UserFactory()
@@ -300,7 +315,7 @@ class TestRecordJoin:
         room.status = RoomStatus.ACTIVE
         room.talking_order = [participant.slug]
         room.save(update_fields=["status", "talking_order"])
-        room.session.joined.add(keeper)
+        mark_joined(room.session, keeper)
 
         assert record_join(room.session, keeper) is False
 
@@ -315,7 +330,7 @@ class TestRecordJoin:
         room.status = RoomStatus.ACTIVE
         room.talking_order = [keeper.slug, user2.slug, user1.slug]
         room.save(update_fields=["status", "talking_order"])
-        room.session.joined.add(user1)
+        mark_joined(room.session, user1)
 
         record_join(room.session, user1)
 
@@ -347,7 +362,7 @@ class TestRecordJoin:
         keeper, novice, experienced, late = UserFactory(), UserFactory(), UserFactory(), UserFactory()
         room, slug = _setup_room(keeper, [keeper, experienced, novice, late])
         previous = SessionFactory(start=timezone.now() - timedelta(days=1))
-        previous.joined.add(experienced, late)
+        mark_joined(previous, experienced, late)
         connected = {keeper.slug, novice.slug, experienced.slug}
         apply_event(
             slug, keeper.slug, ReorderEvent(talking_order=[keeper.slug, novice.slug, experienced.slug]), 0, connected
@@ -369,7 +384,9 @@ class TestRecordJoin:
             record_join(room.session, participant)
 
         assert exc_info.value.code == ErrorCode.ROOM_ALREADY_ENDED
-        assert not room.session.joined.filter(pk=participant.pk).exists()
+        assert not SessionAdmission.objects.filter(
+            session=room.session, user=participant, event=AdmissionEvent.JOINED
+        ).exists()
 
     def test_rejects_join_when_participant_banned_after_joinability_check(self):
         keeper = UserFactory()
@@ -382,7 +399,9 @@ class TestRecordJoin:
             record_join(room.session, participant)
 
         assert exc_info.value.code == ErrorCode.BANNED
-        assert not room.session.joined.filter(pk=participant.pk).exists()
+        assert not SessionAdmission.objects.filter(
+            session=room.session, user=participant, event=AdmissionEvent.JOINED
+        ).exists()
 
 
 # ---------------------------------------------------------------------------

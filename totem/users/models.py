@@ -83,7 +83,7 @@ class User(AdminURLMixin, SluggedModel, AbstractUser):
     # Related Types
     onboard: "OnboardModel"
     sessions_attending: "QuerySet[Session]"
-    sessions_joined: "QuerySet[Session]"
+
     created_spaces: "QuerySet[Space]"
     subscribed_spaces: "QuerySet[Space]"
     keeper_profile: "KeeperProfile"
@@ -158,13 +158,18 @@ class User(AdminURLMixin, SluggedModel, AbstractUser):
 
     @property
     def circle_count(self) -> int:
-        """Sessions this user has joined. A related manager's .count() always
-        queries, even after prefetch_related, so list views that prefetch
-        sessions_joined get the answer from the cache here instead."""
+        """Distinct sessions this user has joined, using prefetched events when available."""
+        from totem.rooms.models import AdmissionEvent, SessionAdmission
+
         prefetched = getattr(self, "_prefetched_objects_cache", {})
-        if "sessions_joined" in prefetched:
-            return len(prefetched["sessions_joined"])
-        return self.sessions_joined.count()
+        if "session_admissions" in prefetched:
+            return len({event.session_id for event in prefetched["session_admissions"]})
+        return (
+            SessionAdmission.objects.filter(user=self, event=AdmissionEvent.JOINED)
+            .values("session_id")
+            .distinct()
+            .count()
+        )
 
     def month_joined(self):
         return self.date_created.strftime("%B %Y")

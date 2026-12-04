@@ -12,11 +12,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from datetime import timezone as dttz
 
-from django.db.models import Count
+from django.db.models import Count, Prefetch
 from django.db.models.functions import TruncMonth
 from django.utils import timezone
 
 from totem.onboard.models import OnboardModel, ReferralChoices
+from totem.rooms.models import AdmissionEvent, SessionAdmission
 from totem.spaces.models import Session
 from totem.users.models import User
 
@@ -39,7 +40,7 @@ def _year_range(year: int) -> tuple[datetime, datetime]:
 
 @dataclass
 class _SessionData:
-    """Pre-materialized data for a single session, avoiding repeated M2M queries."""
+    """Pre-materialized signup and attendance data for one session."""
 
     start: datetime
     seats: int
@@ -56,9 +57,14 @@ class _SessionData:
 
 
 def _load_sessions() -> list[_SessionData]:
-    """Load all completed, non-cancelled sessions with M2M data materialized once."""
+    """Load completed, non-cancelled sessions with signup and JOINED events prefetched."""
     now = timezone.now()
-    sessions = list(Session.objects.filter(cancelled=False, start__lt=now).prefetch_related("attendees", "joined"))
+    joined_events = SessionAdmission.objects.filter(event=AdmissionEvent.JOINED).only("session_id", "user_id")
+    sessions = list(
+        Session.objects.filter(cancelled=False, start__lt=now)
+        .prefetch_related("attendees")
+        .prefetch_related(Prefetch("admissions", queryset=joined_events, to_attr="joined_events"))
+    )
     result: list[_SessionData] = []
     for s in sessions:
         if s.start + timedelta(minutes=s.duration_minutes) > now:
@@ -67,7 +73,7 @@ def _load_sessions() -> list[_SessionData]:
             _SessionData(
                 start=s.start,
                 seats=s.seats,
-                joined_ids={u.id for u in s.joined.all()},
+                joined_ids={event.user_id for event in s.joined_events},
                 attendee_ids={u.id for u in s.attendees.all()},
             )
         )
@@ -197,9 +203,9 @@ def compute_grant_metrics(year: int) -> str:
             friend_referrals = r["count"]
 
     # ── Timezone / geographic diversity ──
-    # Use a subquery join via sessions_joined instead of a large IN clause
+    # Count unique users with at least one JOINED event without materializing their IDs.
     tz_counts = (
-        User.objects.filter(sessions_joined__isnull=False)
+        User.objects.filter(session_admissions__event=AdmissionEvent.JOINED)
         .exclude(timezone="")
         .values("timezone")
         .annotate(count=Count("id", distinct=True))

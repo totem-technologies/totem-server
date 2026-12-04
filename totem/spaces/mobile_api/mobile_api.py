@@ -9,8 +9,10 @@ from ninja.pagination import paginate
 
 from totem.rooms.state_machine import syncing_session_prompts
 from totem.spaces.filters import (
+    annotate_joined_status,
     author_circle_count_prefetch,
     get_upcoming_spaces_list,
+    prefetch_joined_status,
     spaces_summary_data,
     upcoming_sessions_queryset,
 )
@@ -47,17 +49,17 @@ spaces_router = Router(tags=["spaces"])
 
 
 def _prefetch_session_detail_relations(sessions: list[Session], user: User) -> None:
-    upcoming_sessions = upcoming_sessions_queryset(user).prefetch_related("joined")
+    upcoming_sessions = upcoming_sessions_queryset(user)
     prefetch_related_objects(
         sessions,
         "attendees",
-        "joined",
         "room",
         author_circle_count_prefetch("space__author"),
         "space__categories",
         "space__subscribed",
         Prefetch("space__sessions", queryset=upcoming_sessions, to_attr="upcoming_sessions"),
     )
+    prefetch_joined_status(sessions, user)
 
 
 def _session_conflict_schema(conflicting_sessions: list[Session], user: User) -> SessionConflictSchema:
@@ -120,8 +122,12 @@ def get_keeper_spaces(request: HttpRequest, slug: str):
 def get_session_detail(request: HttpRequest, event_slug: str):
     user: User = request.user  # type: ignore
     session = get_object_or_404(
-        Session.objects.select_related("space", "room").prefetch_related(
-            Prefetch("space__sessions", queryset=upcoming_sessions_queryset(user), to_attr="upcoming_sessions"),
+        annotate_joined_status(
+            Session.objects.select_related("space", "room").prefetch_related(
+                "attendees",
+                Prefetch("space__sessions", queryset=upcoming_sessions_queryset(user), to_attr="upcoming_sessions"),
+            ),
+            user,
         ),
         slug=event_slug,
     )

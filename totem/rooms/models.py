@@ -131,31 +131,38 @@ class AdmissionDecision(models.TextChoices):
     BLOCKED = "blocked"
 
 
-class RequestOutcome(models.TextChoices):
+class AdmissionEvent(models.TextChoices):
+    JOINED = "joined"
+    REQUESTED = "requested"
+    ADMITTED = "admitted"
+    REVOKED = "revoked"
+    BLOCKED = "blocked"
     DECLINED = "declined"
     CANCELLED = "cancelled"
+    ALLOWED = "allowed"
 
 
-class SessionAdmission(BaseModel):
-    """One authorization decision and, at most, one current entry request."""
+class SessionAdmission(models.Model):
+    """Append-only record of a session admission event."""
 
     if TYPE_CHECKING:
         session_id: int
         user_id: int
 
+    date_created = models.DateTimeField(auto_now_add=True)
     session = models.ForeignKey("spaces.Session", on_delete=models.CASCADE, related_name="admissions")
     user = models.ForeignKey("users.User", on_delete=models.CASCADE, related_name="session_admissions")
-    decision = models.CharField(max_length=24, choices=AdmissionDecision.choices, default=AdmissionDecision.NONE)
-    request_id = models.UUIDField(null=True, unique=True)
-    requested_at = models.DateTimeField(null=True)
+    event = models.CharField(max_length=24, choices=AdmissionEvent.choices)
+    request_id = models.UUIDField(null=True, db_index=True)
+    actor = models.CharField(max_length=50, blank=True)
 
-    request_outcome = models.CharField(max_length=12, choices=RequestOutcome.choices, blank=True)
-
-    class Meta:  # pyright: ignore[reportIncompatibleVariableOverride]
-        constraints = [
-            models.UniqueConstraint(fields=["session", "user"], name="unique_session_admission"),
-            models.CheckConstraint(
-                condition=models.Q(decision__in=AdmissionDecision.values), name="valid_admission_decision"
+    class Meta:
+        ordering = ["date_created", "pk"]
+        indexes = [
+            models.Index(fields=["session", "user", "event", "-date_created"], name="admsessusr_evt_dt_idx"),
+            models.Index(
+                fields=["session", "user", "request_id", "event", "-date_created"],
+                name="admsessusr_req_evt_dt_idx",
             ),
         ]
 

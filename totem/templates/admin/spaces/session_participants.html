@@ -13,71 +13,173 @@
 {% block extrahead %}
   {{ block.super }}
   <style>
+    .participant-page { max-width: 1440px; }
+    .participant-heading { margin: 1.5rem 0 1rem; }
+    .participant-heading h1 { margin-bottom: .3rem; }
+    .participant-subtitle { color: var(--body-quiet-color); margin: 0; }
+    .participant-overview {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      margin: 1.25rem 0 1.5rem;
+      overflow: hidden;
+    }
+    .participant-stat { padding: .9rem 1rem; border-right: 1px solid var(--border-color); }
+    .participant-stat:last-child { border-right: 0; }
+    .participant-stat strong { display: block; font-size: 1.45rem; line-height: 1.2; }
+    .participant-stat span { color: var(--body-quiet-color); font-size: .85rem; }
+    .participant-tools { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .7rem; }
+    .participant-tools p { margin: 0; color: var(--body-quiet-color); }
+    .participant-filters { display: flex; align-items: center; gap: .45rem; }
+    .participant-filters input { min-width: 13rem; }
+    .participant-table { width: 100%; border-collapse: collapse; }
+    .participant-table th, .participant-table td { vertical-align: top; }
+    .participant-table th[scope="row"] { min-width: 11rem; }
+    .participant-email { overflow-wrap: anywhere; }
+    .participant-badges { display: flex; flex-wrap: wrap; gap: .3rem; }
     .participant-badge {
       display: inline-block;
-      padding: 1px 8px;
-      margin-right: 4px;
-      border-radius: 10px;
+      padding: 2px 8px;
+      border: 1px solid var(--border-color);
+      border-radius: 999px;
+      color: var(--body-fg);
       font-size: 11px;
       white-space: nowrap;
-      border: 1px solid var(--border-color);
-      color: var(--body-fg);
     }
-    .participant-badge.first-time { border-color: var(--primary); }
+    .participant-badge.joined, .participant-badge.first-time { border-color: var(--primary); }
+    .participant-badge.first-time { color: var(--primary); }
     .participant-badge.banned { border-color: var(--error-fg); color: var(--error-fg); }
-    .participant-ratio { color: var(--body-quiet-color); }
-    .participant-meta { margin-bottom: 12px; color: var(--body-quiet-color); }
+    .participant-quiet { color: var(--body-quiet-color); }
+    .participant-history { margin-top: .35rem; font-size: .85rem; }
+    .participant-history summary { cursor: pointer; color: var(--link-fg); }
+    .participant-history ul { margin: .4rem 0 0; padding-left: 1.2rem; }
+    .participant-history code { overflow-wrap: anywhere; }
+    .participant-back { margin-top: 1.25rem; }
+    @media (max-width: 760px) {
+      .participant-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .participant-stat:nth-child(2) { border-right: 0; }
+      .participant-stat:nth-child(-n+2) { border-bottom: 1px solid var(--border-color); }
+      .participant-tools { align-items: stretch; flex-direction: column; }
+      .participant-filters { align-items: stretch; flex-wrap: wrap; }
+      .participant-filters input { min-width: 0; flex: 1 1 12rem; }
+      .participant-table thead { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+      .participant-table, .participant-table tbody, .participant-table tr, .participant-table th, .participant-table td { display: block; width: auto; }
+      .participant-table tr { border: 1px solid var(--border-color); border-radius: 6px; margin-bottom: .7rem; padding: .65rem .8rem; }
+      .participant-table th[scope="row"] { min-width: 0; padding: .2rem 0 .55rem; }
+      .participant-table td { padding: .35rem 0; border-top: 1px solid var(--hairline-color); }
+      .participant-table td::before { display: block; margin-bottom: .15rem; color: var(--body-quiet-color); font-size: .75rem; font-weight: 600; }
+      .participant-table td:nth-child(2)::before { content: "Email"; }
+      .participant-table td:nth-child(3)::before { content: "Attendance"; }
+      .participant-table td:nth-child(4)::before { content: "Status"; }
+    }
   </style>
 {% endblock %}
 
 {% block content %}
-  <p class="participant-meta">
-    {{ session.space.title }} &middot; {{ session.start|date:"D M j, Y, P e" }} &middot;
-    {{ participants|length }} signed up, {{ session.seats_left }} seat{{ session.seats_left|pluralize }} left
-  </p>
+  <main class="participant-page">
+    <header class="participant-heading">
+      <h1>Session participants</h1>
+      <p class="participant-subtitle">{{ session.space.title }} · {{ session.start|date:"D M j, Y, P e" }}</p>
+    </header>
 
-  <div class="results">
-    <table>
-      <thead>
-        <tr>
-          <th scope="col">Name</th>
-          <th scope="col">Email</th>
-          <th scope="col">Attendance</th>
-          <th scope="col">Status</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for participant in participants %}
-          <tr>
-            <th scope="row">
-              {% if perms.users.change_user %}
-                <a href="{% url 'admin:users_user_change' participant.pk %}">{{ participant.name|default:participant.email }}</a>
-                <a class="participant-ratio" href="{% url 'admin:users_user_sessions' participant.pk %}">History</a>
-              {% else %}
-                {{ participant.name|default:participant.email }}
-              {% endif %}
-            </th>
-            <td>{{ participant.email }}</td>
-            <td>
-              {% if participant.rsvps %}
-                {{ participant.attendance_percent }}%
-                <span class="participant-ratio">&middot; {{ participant.attended }}/{{ participant.rsvps }}</span>
-              {% else %}
-                <span class="participant-ratio">No history</span>
-              {% endif %}
-            </td>
-            <td>
-              {% if participant.first_time %}<span class="participant-badge first-time">First time</span>{% endif %}
-              {% if participant.banned %}<span class="participant-badge banned">Banned from a session</span>{% endif %}
-              {% if participant.joined_this_session %}<span class="participant-badge">Joined</span>{% endif %}
-            </td>
-          </tr>
-        {% empty %}
-          <tr><td colspan="4">Nobody has signed up yet.</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
+    <section class="participant-overview" aria-label="Participant overview">
+      <div class="participant-stat"><strong>{{ insights.registered }}</strong><span>Registered</span></div>
+      <div class="participant-stat"><strong>{{ insights.unique_joined }}</strong><span>Joined</span></div>
+      {% if is_livekit %}<div class="participant-stat"><strong>{{ insights.waiting }}</strong><span>Waiting</span></div>{% endif %}
+      <div class="participant-stat"><strong>{{ insights.not_joined }}</strong><span>Not joined</span></div>
+    </section>
+    <p class="participant-quiet">Joined indicates recorded attendance, not current room presence.{% if is_livekit %} Approval required: {% if insights.approval_required %}<strong>Yes</strong>{% else %}<strong>No</strong>{% endif %}.{% endif %}</p>
 
-  <p><a href="{{ session_change_url }}">&larr; Back to session</a></p>
+    <div class="participant-tools">
+      <p>{{ session.seats_left }} seat{{ session.seats_left|pluralize }} left</p>
+      <form class="participant-filters" method="get" role="search">
+        <label class="visually-hidden" for="participant-search">Filter by name or email</label>
+        <input id="participant-search" type="search" name="q" value="{{ q }}" placeholder="Filter by name or email">
+        <label class="visually-hidden" for="participant-status">Filter by status</label>
+        <select id="participant-status" name="status">
+          <option value=""{% if not status %} selected{% endif %}>All statuses</option>
+          {% if is_livekit %}
+            <option value="admitted"{% if status == "admitted" %} selected{% endif %}>Admitted</option>
+            <option value="waiting"{% if status == "waiting" %} selected{% endif %}>Waiting</option>
+            <option value="declined"{% if status == "declined" %} selected{% endif %}>Declined</option>
+            <option value="permanently_declined"{% if status == "permanently_declined" %} selected{% endif %}>Permanently declined</option>
+            <option value="revoked"{% if status == "revoked" %} selected{% endif %}>Revoked</option>
+            <option value="cancelled"{% if status == "cancelled" %} selected{% endif %}>Request cancelled</option>
+            <option value="expired"{% if status == "expired" %} selected{% endif %}>Expired</option>
+            <option value="not_eligible"{% if status == "not_eligible" %} selected{% endif %}>Not eligible</option>
+            <option value="banned"{% if status == "banned" %} selected{% endif %}>Banned</option>
+            <option value="ended"{% if status == "ended" %} selected{% endif %}>Ended</option>
+          {% endif %}
+          <option value="joined"{% if status == "joined" %} selected{% endif %}>Joined</option>
+          <option value="not_joined"{% if status == "not_joined" %} selected{% endif %}>Not joined</option>
+        </select>
+        <button type="submit">Filter</button>
+      </form>
+    </div>
+
+    <div class="results">
+      <table class="participant-table">
+        <thead><tr><th scope="col">Participant</th><th scope="col">Email</th><th scope="col">Attendance record</th><th scope="col">Status</th></tr></thead>
+        <tbody>
+          {% for participant in participants %}
+            <tr>
+              <th scope="row">
+                {% if perms.users.change_user %}
+                  <a href="{% url 'admin:users_user_change' participant.pk %}">{{ participant.name|default:participant.email }}</a>
+                  <div><a class="participant-quiet" href="{% url 'admin:users_user_sessions' participant.pk %}">Full history</a></div>
+                {% else %}{{ participant.name|default:participant.email }}{% endif %}
+              </th>
+              <td class="participant-email">{{ participant.email }}</td>
+              <td>
+                {% if participant.rsvps %}
+                  <strong>{{ participant.attendance_percent }}%</strong>
+                  <span class="participant-quiet"> · {{ participant.attended }}/{{ participant.rsvps }} sessions</span>
+                {% else %}<span class="participant-quiet">No history yet</span>{% endif %}
+              </td>
+              <td>
+                <div class="participant-badges">
+                  {% if participant.registered %}<span class="participant-badge">Registered</span>{% else %}<span class="participant-badge">Not registered</span>{% endif %}
+                  {% if participant.joined_this_session %}<span class="participant-badge joined">Joined</span>{% endif %}
+                  {% if is_livekit and participant.status == "waiting" %}<span class="participant-badge">Waiting for approval</span>{% endif %}
+                  {% if participant.status == "revoked" %}<span class="participant-badge">Revoked</span>{% endif %}
+                  {% if participant.status == "admitted" %}<span class="participant-badge">Admitted</span>{% endif %}
+                  {% if participant.status == "blocked" %}<span class="participant-badge banned">Blocked</span>{% endif %}
+                  {% if participant.status == "banned" %}<span class="participant-badge banned">Banned</span>{% endif %}
+                  {% if participant.status == "not_eligible" %}<span class="participant-badge">Not eligible</span>{% endif %}
+                  {% if participant.status == "ended" %}<span class="participant-badge">Session ended</span>{% endif %}
+                  {% if participant.status == "declined" %}<span class="participant-badge">Declined</span>{% endif %}
+                  {% if participant.status == "permanently_declined" %}<span class="participant-badge">Permanently declined</span>{% endif %}
+                  {% if participant.status == "cancelled" %}<span class="participant-badge">Request cancelled</span>{% endif %}
+                  {% if participant.status == "expired" %}<span class="participant-badge">Request expired</span>{% endif %}
+                  {% if not participant.joined_this_session %}<span class="participant-badge">Not joined</span>{% endif %}
+
+                  {% if participant.first_time %}<span class="participant-badge first-time">First time</span>{% endif %}
+                  {% if participant.banned %}<span class="participant-badge banned">Previously banned</span>{% endif %}
+                  {% if participant.status and participant.status != "joined" and participant.status != "waiting" and participant.status != "admitted" and participant.status != "revoked" and participant.status != "blocked" and participant.status != "banned" and participant.status != "declined" and participant.status != "permanently_declined" and participant.status != "cancelled" and participant.status != "expired" and participant.status != "not_eligible" and participant.status != "ended" and participant.status != "not_joined" %}<span class="participant-badge">{{ participant.status|capfirst }}</span>{% endif %}
+                </div>
+                {% if participant.history %}
+                  <details class="participant-history">
+                    <summary>Admission event history</summary>
+                    <ul>
+                      {% for event in participant.history %}
+                        <li>
+                          {% if event.actor == "historical_import" %}Imported historical record{% elif event.event == "joined" %}Joined{% elif event.event == "requested" %}Requested access{% elif event.event == "admitted" %}Admitted{% elif event.event == "revoked" %}Access revoked{% elif event.event == "blocked" %}Blocked{% elif event.event == "declined" %}Request declined{% elif event.event == "cancelled" %}Request cancelled{% elif event.event == "allowed" %}Allowed{% else %}{{ event.event|capfirst }}{% endif %}
+                          <span class="participant-quiet"> · {% if event.actor == "historical_import" %}imported {{ event.date_created|date:"D M j, Y, P" }} (original date unknown){% else %}{{ event.date_created|date:"D M j, Y, P" }}{% if event.actor %} · by {{ event.actor }}{% endif %}{% endif %}</span>
+                          {% if event.request_id %}<details><summary>Diagnostic request ID</summary><code>{{ event.request_id }}</code></details>{% endif %}
+                        </li>
+                      {% endfor %}
+                    </ul>
+                  </details>
+                {% endif %}
+              </td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="4">{% if q or status %}No participants match these filters. <a href="?">Clear filters</a>{% else %}Nobody has signed up yet.{% endif %}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="participant-back"><a href="{{ session_change_url }}">&larr; Back to session</a></p>
+  </main>
 {% endblock %}

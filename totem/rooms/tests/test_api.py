@@ -7,8 +7,9 @@ from django.utils import timezone
 from livekit import api
 
 from totem.rooms.livekit import LiveKitConfigurationError, LiveKitPermissionError, desired_permissions
-from totem.rooms.models import AdmissionDecision, Room, RoomEventLog, SessionAdmission
+from totem.rooms.models import AdmissionEvent, Room, RoomEventLog, SessionAdmission
 from totem.rooms.schemas import EndReason, RemoveReason, RoomStatus, TurnState
+from totem.rooms.tests.attendance import mark_joined
 from totem.spaces.models import SessionPrompt, SessionRound, SessionRoundState, Space
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.models import User
@@ -58,10 +59,10 @@ class TestPostEvent:
         room = Room.objects.get_or_create_for_session(session)
 
         presence_lookup = Mock(side_effect=LiveKitConfigurationError("not configured"))
-        publish_admission_change = Mock()
+        publish_admission_invalidation = Mock()
         with (
             patch("totem.rooms.admission.connected_admitted", presence_lookup),
-            patch("totem.rooms.admission.publish_admission_change", publish_admission_change),
+            patch("totem.rooms.admission._publish_admission_invalidation", publish_admission_invalidation),
             patch("totem.rooms.api.publish_state"),
             patch("totem.rooms.api.mute_all_participants"),
             django_capture_on_commit_callbacks(execute=True) as callbacks,
@@ -71,7 +72,7 @@ class TestPostEvent:
         assert response.status_code == 200
         assert len(callbacks) == 1
         presence_lookup.assert_not_called()
-        publish_admission_change.assert_called_once_with(session.slug)
+        publish_admission_invalidation.assert_called_once_with(session.slug)
         room.refresh_from_db()
         assert room.status == RoomStatus.ENDED
         assert session.__class__.objects.get(pk=session.pk).ended_at is not None
@@ -588,6 +589,7 @@ class TestGetState:
         assert data["status"] == "waiting_room"
         assert data["session_slug"] == session.slug
         assert data["keeper"] == user.slug
+        assert data["metadata_invalidation_id"] is None
 
     def test_state_request_does_not_reconcile(self, client_with_user: tuple[Client, User]):
         client, attendee = client_with_user
@@ -884,7 +886,7 @@ class TestJoinRoom:
         assert resp.status_code == 403
         assert resp.json()["code"] == "not_joinable"
         assert not Room.objects.filter(session=session).exists()
-        assert not session.joined.exists()
+        assert not SessionAdmission.objects.filter(session=session, event=AdmissionEvent.JOINED).exists()
         token.assert_not_called()
         participants.assert_not_called()
 
@@ -898,7 +900,7 @@ class TestJoinRoom:
             duration_minutes=60,
         )
         session.attendees.add(user)
-        session.joined.add(user)
+        mark_joined(session, user)
         room = Room.objects.get_or_create_for_session(session)
         room.date_created = session.start
         room.save(update_fields=["date_created"])
@@ -923,7 +925,7 @@ class TestJoinRoom:
             start=timezone.now() - datetime.timedelta(days=30),
         )
         session.attendees.add(user)
-        session.joined.add(user)
+        mark_joined(session, user)
         session.space.meeting_provider = Space.MeetingProviderChoices.LIVEKIT
         session.space.save()
         if has_late_room:
@@ -953,7 +955,9 @@ class TestJoinRoom:
 
         assert resp.status_code == 200
         assert resp.json()["token"] == "fake-jwt-token"
-        assert not session.joined.exists()  # A token alone does not prove attendance.
+        assert not SessionAdmission.objects.filter(
+            session=session, event=AdmissionEvent.JOINED
+        ).exists()  # Token alone is not attendance.
         assert Room.objects.filter(session=session).exists()
 
     def test_join_publishes_changed_order_after_commit(
@@ -965,7 +969,7 @@ class TestJoinRoom:
         room = Room.objects.get_or_create_for_session(session)
         room.talking_order = [participant.slug, keeper.slug]
         room.save()
-        SessionAdmission.objects.create(session=session, user=participant, decision=AdmissionDecision.ADMITTED)
+        SessionAdmission.objects.create(session=session, user=participant, event=AdmissionEvent.ADMITTED)
 
         with (
             patch("totem.rooms.api.get_room_participants", return_value=_present(keeper.slug)),
@@ -1046,7 +1050,7 @@ class TestJoinRoom:
     def test_join_already_connected(self, client_with_user: tuple[Client, User]):
         client, user = client_with_user
         session = _make_joinable_session(user)
-        session.joined.add(user)
+        mark_joined(session, user)
 
         with (
             patch("totem.rooms.api.create_access_token", return_value="fake-jwt-token"),
@@ -1069,7 +1073,7 @@ class TestJoinRoom:
             duration_minutes=60,
         )
         session.attendees.add(user)
-        session.joined.add(user)
+        mark_joined(session, user)
         room = Room.objects.get_or_create_for_session(session)
         room.date_created = start
         room.save(update_fields=["date_created"])
@@ -1093,7 +1097,7 @@ class TestJoinRoom:
             duration_minutes=60,
         )
         session.attendees.add(user)
-        session.joined.add(user)
+        mark_joined(session, user)
         session.ended_at = timezone.now()
         session.save()
         room = Room.objects.get_or_create_for_session(session)
@@ -1114,7 +1118,7 @@ class TestJoinRoom:
             duration_minutes=60,
         )
         session.attendees.add(user)
-        session.joined.add(user)
+        mark_joined(session, user)
 
         resp = client.post(f"{BASE}/{session.slug}/join")
 
@@ -1147,7 +1151,7 @@ class TestJoinRoom:
             duration_minutes=60,
         )
         session.attendees.add(user)
-        session.joined.add(user)
+        mark_joined(session, user)
 
         room = Room.objects.get_or_create_for_session(session)
         room.status = RoomStatus.ENDED
@@ -1170,8 +1174,8 @@ class TestJoinRoom:
             duration_minutes=60,
         )
         session.attendees.add(keeper, user)
-        session.joined.add(user)
-        SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
+        mark_joined(session, user)
+        SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.ADMITTED)
         room = Room.objects.get_or_create_for_session(session)
         room.date_created = start
         room.save(update_fields=["date_created"])
@@ -1194,8 +1198,8 @@ class TestJoinRoom:
             duration_minutes=60,
         )
         session.attendees.add(keeper, user)
-        session.joined.add(user)
-        SessionAdmission.objects.create(session=session, user=user, decision=AdmissionDecision.ADMITTED)
+        mark_joined(session, user)
+        SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.ADMITTED)
         room = Room.objects.get_or_create_for_session(session)
         room.date_created = start
         room.save(update_fields=["date_created"])

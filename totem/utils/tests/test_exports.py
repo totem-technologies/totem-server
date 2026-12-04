@@ -8,6 +8,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from totem.onboard.tests.factories import OnboardModelFactory
+from totem.rooms.models import AdmissionEvent, SessionAdmission
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.tests.factories import UserFactory
 from totem.utils.exports import csv_response
@@ -66,7 +67,7 @@ class TestOnboardedNoSession90DaysExport:
     def test_excludes_user_with_recent_session(self, admin_client):
         onboard = OnboardModelFactory(onboarded=True, user__newsletter_consent=True)
         session = SessionFactory(start=timezone.now() - timedelta(days=30))
-        session.joined.add(onboard.user)
+        session.record_join(onboard.user)
         url = reverse("admin:exports_download", args=["onboarded-no-session-90-days"])
         response = admin_client.get(url)
         content = response.content.decode()
@@ -75,7 +76,7 @@ class TestOnboardedNoSession90DaysExport:
     def test_includes_user_with_old_session(self, admin_client):
         onboard = OnboardModelFactory(onboarded=True, user__newsletter_consent=True)
         session = SessionFactory(start=timezone.now() - timedelta(days=120))
-        session.joined.add(onboard.user)
+        session.record_join(onboard.user)
         url = reverse("admin:exports_download", args=["onboarded-no-session-90-days"])
         response = admin_client.get(url)
         content = response.content.decode()
@@ -141,15 +142,18 @@ class TestGrantMetricsExport:
 
     def test_includes_session_data(self, admin_client):
         """Verify metrics reflect actual session data."""
-        user = UserFactory()
+        user = UserFactory(timezone="America/New_York")
         session = SessionFactory(start=timezone.now() - timedelta(days=10))
         session.attendees.add(user)
-        session.joined.add(user)
+        session.record_join(user)
+        SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.JOINED)
 
         url = reverse("admin:exports_download", args=["grant-metrics"])
         response = admin_client.get(url, {"year": str(timezone.now().year)})
         content = response.content.decode()
-        assert "Unique participants (lifetime):" in content
+        assert "Unique participants (lifetime):  1" in content
+        assert "Total joins (lifetime):          1" in content
+        assert "Unique timezones:               1" in content
         assert "Total sessions hosted:" in content
 
 

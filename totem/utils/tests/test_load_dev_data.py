@@ -12,7 +12,7 @@ from totem.onboard.models import OnboardModel
 from totem.pages.models import Redirect
 from totem.plans.models import CirclePlan
 from totem.repos.models import Prompt
-from totem.rooms.models import Room, RoomEventLog
+from totem.rooms.models import AdmissionEvent, Room, RoomEventLog, SessionAdmission
 from totem.spaces.models import Session, SessionFeedback
 from totem.users.models import Feedback, KeeperProfile, User
 from totem.utils.management.commands.load_dev_data import load_fixtures_impl
@@ -35,30 +35,37 @@ def test_loads_representative_interactions_and_content():
     assert Session.objects.filter(start__gt=now).exists()
     assert Session.objects.filter(cancelled=True).exists()
 
+    joined_ids = {}
+    for session_id, user_id in SessionAdmission.objects.filter(event=AdmissionEvent.JOINED).values_list(
+        "session_id", "user_id"
+    ):
+        joined_ids.setdefault(session_id, set()).add(user_id)
+    completed_with_authors = completed.select_related("space__author")
     keeper_only = [
-        session
-        for session in completed.select_related("space__author").prefetch_related("joined")
-        if set(session.joined.values_list("pk", flat=True)) == {session.space.author_id}
+        session for session in completed_with_authors if joined_ids.get(session.id) == {session.space.author_id}
     ]
     successful = [
-        session
-        for session in completed.select_related("space__author").prefetch_related("joined")
-        if session.joined.exclude(pk=session.space.author_id).exists()
+        session for session in completed_with_authors if joined_ids.get(session.id, set()) - {session.space.author_id}
     ]
     participant_only = [
         session
         for session in successful
-        if session.joined.count() == 1 and not session.joined.filter(pk=session.space.author_id).exists()
+        if len(joined_ids[session.id]) == 1 and session.space.author_id not in joined_ids[session.id]
     ]
     assert keeper_only
     assert successful
     assert participant_only
 
     assert any(
-        set(session.attendees.values_list("pk", flat=True)) - set(session.joined.values_list("pk", flat=True))
-        for session in completed.prefetch_related("attendees", "joined")
+        set(session.attendees.values_list("pk", flat=True)) - joined_ids.get(session.id, set()) for session in completed
     )
-    assert User.objects.annotate(session_count=Count("sessions_joined")).filter(session_count__gt=1).exists()
+    assert (
+        SessionAdmission.objects.filter(event=AdmissionEvent.JOINED)
+        .values("user_id")
+        .annotate(session_count=Count("session_id", distinct=True))
+        .filter(session_count__gt=1)
+        .exists()
+    )
     assert SessionFeedback.objects.exists()
     assert Room.objects.exists()
     assert RoomEventLog.objects.exists()

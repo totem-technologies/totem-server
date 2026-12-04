@@ -170,8 +170,8 @@ def join(request, session_slug):
     session = _get_session(session_slug)
     if session.can_join(user):
         if session.space.meeting_provider != Space.MeetingProviderChoices.LIVEKIT:
-            session.joined.add(user)
-            analytics.event_joined(user, session)
+            if session.record_join(user):
+                transaction.on_commit(lambda: analytics.event_joined(user, session), robust=True)
         return redirect(session.room_url(), permanent=False)
 
     if session.started():

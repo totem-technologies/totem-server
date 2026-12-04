@@ -20,6 +20,7 @@ from django.core.management.base import BaseCommand
 from django.db.models import Q
 from django.utils import timezone
 
+from totem.rooms.models import AdmissionEvent
 from totem.spaces.models import Session
 from totem.users.models import User
 
@@ -101,7 +102,7 @@ class Command(BaseCommand):
                 # Session has ended (start + duration is in the past)
                 start__lte=timezone.now() - timedelta(minutes=1)
             )
-            .prefetch_related("attendees", "joined", "space")
+            .prefetch_related("attendees", "admissions", "space")
         )
 
         # Filter to only truly completed sessions (ended)
@@ -122,13 +123,17 @@ class Command(BaseCommand):
             all_signup_user_ids.update(s.attendees.values_list("id", flat=True))
         unique_signups = len(all_signup_user_ids)
 
+        # Joined events can repeat for a user within a session; count distinct users.
+        joined_user_ids_by_session = {
+            s.id: {admission.user_id for admission in s.admissions.all() if admission.event == AdmissionEvent.JOINED}
+            for s in completed_sessions
+        }
+
         # 4a. Total Attended Seats
-        total_attended = sum(s.joined.count() for s in completed_sessions)
+        total_attended = sum(len(user_ids) for user_ids in joined_user_ids_by_session.values())
 
         # 4b. Unique Attendees
-        all_joined_user_ids = set()
-        for s in completed_sessions:
-            all_joined_user_ids.update(s.joined.values_list("id", flat=True))
+        all_joined_user_ids = set().union(*joined_user_ids_by_session.values()) if completed_sessions else set()
         unique_attendees = len(all_joined_user_ids)
 
         # 5. Attendance Rate
@@ -137,7 +142,7 @@ class Command(BaseCommand):
         # 6. Keeper Hours With Participants Present
         hours_with_participants = 0
         for s in completed_sessions:
-            if s.joined.count() >= 1:
+            if joined_user_ids_by_session[s.id]:
                 hours_with_participants += s.duration_minutes / 60
 
         # 7. Average Participants per Session
@@ -146,8 +151,8 @@ class Command(BaseCommand):
         # 8. Repeat Attendance Indicator
         # Count participants who attended more than one session with this keeper
         participant_session_counts = defaultdict(int)
-        for s in completed_sessions:
-            for user_id in s.joined.values_list("id", flat=True):
+        for user_ids in joined_user_ids_by_session.values():
+            for user_id in user_ids:
                 participant_session_counts[user_id] += 1
 
         repeat_attendees = sum(1 for count in participant_session_counts.values() if count > 1)

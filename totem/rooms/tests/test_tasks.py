@@ -7,6 +7,7 @@ from django.utils import timezone
 from totem.rooms.models import Room
 from totem.rooms.schemas import EndReason, RoomStatus, TurnState
 from totem.rooms.tasks import end_sessions_without_keeper
+from totem.rooms.tests.attendance import joined_slugs, mark_joined
 from totem.spaces.tests.factories import SessionFactory, SpaceFactory
 from totem.users.tests.factories import UserFactory
 
@@ -31,7 +32,7 @@ class TestEndSessions:
         with (
             patch(
                 "totem.rooms.tasks.get_connected_participants",
-                return_value=set(session.joined.values_list("slug", flat=True)),
+                return_value=set(joined_slugs(session)),
             ),
             patch("totem.rooms.tasks.publish_state"),
         ):
@@ -48,13 +49,13 @@ class TestEndSessions:
     def test_ends_room_when_keeper_absent(self):
         session, keeper = _make_active_session_without_keeper()
         other_user = UserFactory()
-        session.joined.add(other_user)
+        mark_joined(session, other_user)
         room = Room.objects.get_or_create_for_session(session)
 
         with (
             patch(
                 "totem.rooms.tasks.get_connected_participants",
-                return_value=set(session.joined.values_list("slug", flat=True)),
+                return_value=set(joined_slugs(session)),
             ),
             patch("totem.rooms.tasks.publish_state"),
         ):
@@ -75,7 +76,7 @@ class TestEndSessions:
         with (
             patch(
                 "totem.rooms.tasks.get_connected_participants",
-                return_value=set(session.joined.values_list("slug", flat=True)),
+                return_value=set(joined_slugs(session)),
             ),
             patch("totem.rooms.tasks.publish_state") as mock_publish,
         ):
@@ -93,7 +94,7 @@ class TestEndSessions:
         with (
             patch(
                 "totem.rooms.tasks.get_connected_participants",
-                return_value=set(session.joined.values_list("slug", flat=True)),
+                return_value=set(joined_slugs(session)),
             ),
             patch("totem.rooms.tasks.publish_state"),
         ):
@@ -112,7 +113,7 @@ class TestEndSessions:
         with (
             patch(
                 "totem.rooms.tasks.get_connected_participants",
-                return_value=set(session.joined.values_list("slug", flat=True)),
+                return_value=set(joined_slugs(session)),
             ),
             patch("totem.rooms.tasks.publish_state") as mock_publish,
         ):
@@ -147,7 +148,7 @@ class TestEndSessions:
 
     def test_ends_session_when_keeper_has_joined_but_left(self):
         session, keeper = _make_active_session_without_keeper()
-        session.joined.add(keeper)
+        mark_joined(session, keeper)
         room = Room.objects.get_or_create_for_session(session)
 
         with (
@@ -166,7 +167,7 @@ class TestEndSessions:
 
     def test_skips_session_when_livekit_is_unreachable(self):
         session, keeper = _make_active_session_without_keeper()
-        session.joined.add(keeper)
+        mark_joined(session, keeper)
         room = Room.objects.get_or_create_for_session(session)
 
         with (

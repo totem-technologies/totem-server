@@ -2,16 +2,48 @@ from typing import final, override
 
 from django.contrib import admin
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 from django.utils.safestring import mark_safe
 
 from totem.rooms.admission import notify_changed
-from totem.rooms.models import Room, RoomEventLog
+from totem.rooms.models import Room, RoomEventLog, SessionAdmission
 from totem.rooms.schemas import RoomStatus
 from totem.spaces.models import Session
 from totem.users.models import User
 from totem.utils.admin import StaleDataCheckAdminMixin
+
+
+@admin.register(SessionAdmission)
+class SessionAdmissionAdmin(admin.ModelAdmin):
+    list_display = ("date_created", "session", "user", "event", "request_id", "actor")
+    list_filter = (
+        ("session", admin.RelatedOnlyFieldListFilter),
+        ("user", admin.RelatedOnlyFieldListFilter),
+        "event",
+    )
+    search_fields = ("session__slug", "session__title", "user__slug", "user__email", "user__name")
+    date_hierarchy = "date_created"
+    list_select_related = ("session", "user")
+    readonly_fields = ("date_created", "session", "user", "event", "request_id", "actor")
+
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request).select_related("session__space", "session__room", "user")
+        if request.user.is_keeper() and not request.user.is_superuser:
+            queryset = queryset.filter(
+                Q(session__space__author=request.user) | Q(session__room__keeper=request.user.slug)
+            )
+        return queryset
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 class RoomEventLogInline(admin.TabularInline):

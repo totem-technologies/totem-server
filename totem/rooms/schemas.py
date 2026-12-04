@@ -151,6 +151,7 @@ class RoomState(Schema):
     round_number: int
     round_message: Optional[str] = None
     round_prompt_id: int | None = None
+    metadata_invalidation_id: UUID | None = None
 
 
 # ---------------------------------------------------------------------------

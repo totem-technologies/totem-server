@@ -20,7 +20,7 @@ from livekit import api
 
 from totem.users.models import User
 
-from .schemas import RemoveParticipantPayload, RemoveReason, RoomState
+from .schemas import RemoveReason, RoomState
 
 logger = logging.getLogger(__name__)
 
@@ -52,18 +52,6 @@ async def _publish_state(room_name: str, state: RoomState) -> None:
         )
 
 
-async def _publish_admission_change(room_name: str) -> None:
-    async with _bounded_api() as lkapi:
-        await lkapi.room.send_data(
-            api.SendDataRequest(
-                room=room_name,
-                topic="totem.admission.v2",
-                data=b'{"type":"admission_changed"}',
-                kind=api.DataPacket.Kind.RELIABLE,
-            )
-        )
-
-
 @async_to_sync
 async def get_connected_participants(room_name: str) -> set[str] | None:
     """
@@ -79,15 +67,6 @@ async def get_connected_participants(room_name: str) -> set[str] | None:
 
 
 @async_to_sync
-async def publish_admission_change(room_name: str) -> None:
-    """Broadcast an admission invalidation to every participant in the room."""
-    try:
-        await _publish_admission_change(room_name)
-    except Exception:
-        logger.exception("Failed to publish admission change for session %s", room_name)
-
-
-@async_to_sync
 async def publish_state(room_name: str, state: RoomState) -> None:
     """
     Publishes the state snapshot to LiveKit room metadata.
@@ -95,6 +74,11 @@ async def publish_state(room_name: str, state: RoomState) -> None:
     """
     try:
         await _publish_state(room_name, state)
+    except LiveKitPermissionError as exc:
+        if exc.code == "not_found":
+            logger.debug("LiveKit room %s does not exist; no room state to publish", room_name)
+        else:
+            logger.exception("Failed to publish room state for session %s", room_name)
     except Exception:
         logger.exception("Failed to publish room state for session %s", room_name)
 
@@ -183,7 +167,7 @@ get_room_participants = async_to_sync(_list_participants)
 # ---------------------------------------------------------------------------
 
 
-def create_access_token(user: User, room_name: str, *, admitted: bool) -> str:
+def create_access_token(user: User, room_name: str, *, admitted: bool, admission_state: str) -> str:
     """
     Create a LiveKit access token for a user to join a session room.
     Raises LiveKitConfigurationError if LiveKit is not configured.
@@ -196,6 +180,7 @@ def create_access_token(user: User, room_name: str, *, admitted: bool) -> str:
         api.AccessToken(settings.LIVEKIT_API_KEY, settings.LIVEKIT_API_SECRET)
         .with_identity(user.slug)
         .with_name(user.name or "Anonymous")
+        .with_attributes({"totem.admission.state": admission_state})
         .with_ttl(timedelta(seconds=ACCESS_TOKEN_TTL_SECONDS))
         .with_grants(
             api.VideoGrants(
@@ -205,7 +190,7 @@ def create_access_token(user: User, room_name: str, *, admitted: bool) -> str:
                 can_publish=permission.can_publish,
                 can_subscribe=permission.can_subscribe,
                 can_publish_data=permission.can_publish_data,
-                can_update_own_metadata=permission.can_update_metadata,
+                can_update_own_metadata=False,
                 hidden=permission.hidden,
             )
         )
@@ -221,12 +206,17 @@ def create_access_token(user: User, room_name: str, *, admitted: bool) -> str:
     return token.to_jwt()
 
 
-async def _update_participant_permissions(room_name: str, identity: str, *, admitted: bool) -> bool:
+async def _update_participant_permissions(
+    room_name: str, identity: str, *, admitted: bool, admission_state: str
+) -> bool:
     try:
         async with _bounded_api() as lkapi:
             await lkapi.room.update_participant(
                 api.UpdateParticipantRequest(
-                    room=room_name, identity=identity, permission=desired_permissions(admitted)
+                    room=room_name,
+                    identity=identity,
+                    permission=desired_permissions(admitted),
+                    attributes={"totem.admission.state": admission_state},
                 )
             )
     except LiveKitPermissionError as exc:
@@ -236,12 +226,22 @@ async def _update_participant_permissions(room_name: str, identity: str, *, admi
     return True
 
 
-def _permissions_match(participant: api.ParticipantInfo, admitted: bool) -> bool:
-    return participant.HasField("permission") and participant.permission == desired_permissions(admitted)
+def _attributes_match(participant: api.ParticipantInfo, admission_state: str) -> bool:
+    return participant.attributes.get("totem.admission.state") == admission_state
+
+
+def _permissions_match(participant: api.ParticipantInfo, admitted: bool, admission_state: str) -> bool:
+    return (
+        participant.HasField("permission")
+        and participant.permission == desired_permissions(admitted)
+        and _attributes_match(participant, admission_state)
+    )
 
 
 @async_to_sync
-async def sync_participant_permissions(room_name: str, identity: str, *, admitted: bool) -> api.ParticipantInfo | None:
+async def sync_participant_permissions(
+    room_name: str, identity: str, *, admitted: bool, admission_state: str
+) -> api.ParticipantInfo | None:
     try:
         async with _bounded_api() as lkapi:
             participant = await lkapi.room.get_participant(
@@ -249,10 +249,13 @@ async def sync_participant_permissions(room_name: str, identity: str, *, admitte
             )
             if participant.state == api.ParticipantInfo.State.DISCONNECTED:
                 return None
-            if not _permissions_match(participant, admitted):
+            if not _permissions_match(participant, admitted, admission_state):
                 participant = await lkapi.room.update_participant(
                     api.UpdateParticipantRequest(
-                        room=room_name, identity=identity, permission=desired_permissions(admitted)
+                        room=room_name,
+                        identity=identity,
+                        permission=desired_permissions(admitted),
+                        attributes={"totem.admission.state": admission_state},
                     )
                 )
             return participant
@@ -263,27 +266,34 @@ async def sync_participant_permissions(room_name: str, identity: str, *, admitte
 
 
 @async_to_sync
-async def apply_participant_permissions(room_name: str, permissions: dict[str, bool | None]) -> set[str]:
+async def apply_participant_permissions(room_name: str, permissions: dict[str, tuple[bool | None, str]]) -> set[str]:
     """Run bounded effects together, keeping the Session lock until they all finish."""
     participants = (
-        await _list_participants(room_name) if any(value is not None for value in permissions.values()) else {}
+        await _list_participants(room_name) if any(admitted is not None for admitted, _ in permissions.values()) else {}
     )
     confirmed = {
         identity
-        for identity, admitted in permissions.items()
-        if admitted is not None and identity in participants and _permissions_match(participants[identity], admitted)
+        for identity, (admitted, state) in permissions.items()
+        if admitted is not None
+        and identity in participants
+        and _permissions_match(participants[identity], admitted, state)
     }
     pending = {
-        identity: admitted
-        for identity, admitted in permissions.items()
+        identity: (admitted, state)
+        for identity, (admitted, state) in permissions.items()
         if admitted is None or (identity in participants and identity not in confirmed)
     }
     results = await asyncio.gather(
         *(
-            _remove_participant(room_name, identity)
+            _remove_participant(room_name, identity, admission_state=state)
             if admitted is None
-            else _update_participant_permissions(room_name, identity, admitted=admitted)
-            for identity, admitted in pending.items()
+            else _update_participant_permissions(
+                room_name,
+                identity,
+                admitted=admitted,
+                admission_state=state,
+            )
+            for identity, (admitted, state) in pending.items()
         ),
         return_exceptions=True,
     )
@@ -360,22 +370,22 @@ async def _mute_track_for_all_participants(
                 logger.exception("Failed to mute %s for participant in room %s", label, room_name, exc_info=result)
 
 
-async def _remove_participant(room_name: str, identity: str, reason: RemoveReason = RemoveReason.REMOVE) -> None:
+async def _remove_participant(
+    room_name: str,
+    identity: str,
+    reason: RemoveReason = RemoveReason.REMOVE,
+    *,
+    admission_state: str | None = None,
+) -> None:
+    update_error = None
+    if admission_state is not None:
+        try:
+            await _update_participant_permissions(room_name, identity, admitted=False, admission_state=admission_state)
+        except Exception as exc:
+            update_error = exc
+
     try:
         async with _bounded_api() as lkapi:
-            try:
-                async with asyncio.timeout(0.5):
-                    await lkapi.room.send_data(
-                        api.SendDataRequest(
-                            room=room_name,
-                            topic="lk-participant-removed-topic",
-                            data=RemoveParticipantPayload(identity=identity, reason=reason).model_dump_json().encode(),
-                            destination_identities=[identity],
-                            kind=api.DataPacket.Kind.RELIABLE,
-                        )
-                    )
-            except Exception:
-                logger.info("Could not notify %s before removal from %s", identity, room_name, exc_info=True)
             # LiveKit Cloud compares second-resolution JWT nbf with a strict cutoff.
             await lkapi.room.remove_participant(
                 api.RoomParticipantIdentity(room=room_name, identity=identity, revoke_token_ts=int(time.time()) + 1)
@@ -383,6 +393,8 @@ async def _remove_participant(room_name: str, identity: str, reason: RemoveReaso
     except LiveKitPermissionError as exc:
         if exc.code != "not_found":
             raise
+    if update_error is not None:
+        raise update_error
 
 
 @async_to_sync
@@ -404,6 +416,12 @@ async def disable_camera_participant(room_name: str, identity: str) -> None:
 
 
 @async_to_sync
-async def remove_participant(room_name: str, identity: str, reason: RemoveReason = RemoveReason.REMOVE) -> None:
-    """Remove a participant from the room."""
-    await _remove_participant(room_name, identity, reason)
+async def remove_participant(
+    room_name: str,
+    identity: str,
+    reason: RemoveReason = RemoveReason.REMOVE,
+    *,
+    admission_state: str | None = None,
+) -> None:
+    """Remove a participant, updating admission state first when supplied."""
+    await _remove_participant(room_name, identity, reason, admission_state=admission_state)

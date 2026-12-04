@@ -22,9 +22,9 @@ from django.utils import timezone
 
 from totem.users.models import User
 
-from .admission import admitted_slugs, closure_reason, is_keeper, notify_changed, revoke
+from .admission import admitted_slugs, closure_reason, is_keeper, notify_changed, record_joined, revoke
 from .livekit import publish_state
-from .models import Room, RoomEventLog
+from .models import AdmissionEvent, Room, RoomEventLog
 from .schemas import (
     AcceptStickEvent,
     BanParticipantEvent,
@@ -141,7 +141,7 @@ def apply_event(
                 if livekit_room:
                     user = User.objects.filter(slug=slug).first()
                     if user is not None:
-                        revoke(room, user)
+                        revoke(room, user, actor=actor)
             case UnbanParticipantEvent(participant_slug=slug):
                 _handle_unban(room, actor, slug)
             case _:
@@ -172,7 +172,6 @@ def record_join(session: Session, user: User) -> bool:
         if user.slug in room.banned_participants:
             raise TransitionError(code=ErrorCode.BANNED, message="You have been banned from this session")
 
-        already_joined = session.joined.filter(pk=user.pk).exists()
         state_before = room.to_state()
         if room.status == RoomStatus.WAITING_ROOM:
             if user.slug not in room.talking_order:
@@ -189,9 +188,9 @@ def record_join(session: Session, user: User) -> bool:
         if session.space.meeting_provider == session.space.MeetingProviderChoices.LIVEKIT:
             if user.slug not in admitted_slugs(session):
                 raise TransitionError(code=ErrorCode.NOT_JOINABLE, message="Participant is not admitted")
-        session.joined.add(user)
+        first_join = record_joined(session, user)
         persist_room_state_change(room, state_before, "join", user.slug, publish=True)
-        return not already_joined
+        return first_join
 
 
 def _remove_from_talking_order(room: Room, identity: str, *, turn_state: TurnState | None = None) -> None:
@@ -221,8 +220,13 @@ def _sort_by_experience(room: Room, session: Session) -> None:
         User.objects.filter(slug__in=room.talking_order)
         .annotate(
             experience=Count(
-                "sessions_joined",
-                filter=Q(sessions_joined__start__lt=timezone.now()) & ~Q(sessions_joined=session),
+                "session_admissions__session",
+                filter=Q(
+                    session_admissions__event=AdmissionEvent.JOINED,
+                    session_admissions__session__start__lt=timezone.now(),
+                )
+                & ~Q(session_admissions__session_id=session.pk),
+                distinct=True,
             )
         )
         .values_list("slug", "experience")
