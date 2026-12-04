@@ -5,6 +5,10 @@ from uuid import UUID
 from ninja import Field, Schema
 
 
+class MessagingErrorSchema(Schema):
+    detail: str
+
+
 class PeerSummarySchema(Schema):
     slug: str
     name: str
@@ -15,7 +19,9 @@ class PeerSummarySchema(Schema):
 
 class MessageSchema(Schema):
     id: str
+    conversation_id: str
     sender_slug: str
+    client_message_id: UUID
     sequence: int
     body: str
     created_at: datetime
@@ -25,9 +31,12 @@ class ConversationSummarySchema(Schema):
     id: str
     peer: PeerSummarySchema
     latest_message_preview: str | None
+    latest_message_sender_slug: str | None
     latest_activity_at: datetime | None
     unread_count: int
     latest_message_sequence: int
+    read_through_sequence: int
+    revision: str
     can_send: bool
 
 
@@ -35,6 +44,7 @@ class ConversationPageSchema(Schema):
     items: list[ConversationSummarySchema]
     next_cursor: str | None
     total_unread_count: int
+    sync_revision: str
 
 
 class ConversationCreateSchema(Schema):
@@ -48,8 +58,9 @@ class SendMessageSchema(Schema):
 
 class MessagePageSchema(Schema):
     items: list[MessageSchema]
-    before_cursor: str | None
-    after_cursor: str | None
+    has_more_older: bool
+    has_more_newer: bool
+    next_after_sequence: int | None
 
 
 class RelevantSessionSchema(Schema):
@@ -74,11 +85,8 @@ class RecipientPageSchema(Schema):
 class SessionParticipantSchema(PeerSummarySchema):
     registered: bool
     attended_this_session: bool
-    rsvps: int
-    attended: int
-    attendance_percent: int
-    first_time: bool
-    banned: bool
+    session_count: int
+    date_joined: datetime
     can_message: bool
 
 
@@ -90,6 +98,7 @@ class SessionParticipantsPageSchema(Schema):
     items: list[SessionParticipantSchema]
     next_cursor: str | None
     total_eligible_participant_count: int
+    total_matching_participant_count: int
     audience_version: str
 
 
@@ -125,4 +134,4 @@ class ReadStateSchema(Schema):
     read_through_sequence: int
     unread_count: int
     total_unread_count: int
-    revision: int
+    revision: str

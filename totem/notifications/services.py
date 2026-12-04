@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
+from typing import TypeAlias
 
 import firebase_admin
 from django.conf import settings
-from django.db.models import QuerySet
+from django.db.models import Q, QuerySet
 from django.utils import timezone
 from firebase_admin import credentials, exceptions, messaging
 
 from totem.notifications.models import FCMDevice
-from totem.notifications.schemas import SessionNotificationPayload
+from totem.notifications.schemas import MessageNotificationPayload, SessionNotificationPayload
 from totem.users.models import User
 
 logger = logging.getLogger(__name__)
+NotificationPayload: TypeAlias = SessionNotificationPayload | MessageNotificationPayload
+DeviceIdentity: TypeAlias = tuple[int, int, str, datetime]
 
 
 def initialize_firebase() -> bool:
@@ -21,11 +25,9 @@ def initialize_firebase() -> bool:
     Uses Firebase's built-in app detection instead of a manual flag.
     """
     try:
-        # Check if already initialized
         firebase_admin.get_app()
         return True
     except ValueError:
-        # Not initialized yet
         pass
 
     if not settings.FIREBASE_FCM_CREDENTIALS_SECRET_JSON_B64:
@@ -37,54 +39,99 @@ def initialize_firebase() -> bool:
         firebase_admin.initialize_app(cred)
         logger.info("Firebase initialized")
         return True
-    except Exception as e:
-        logger.error("Failed to initialize Firebase (%s)", type(e).__name__)
+    except Exception as error:
+        logger.error("Failed to initialize Firebase (%s)", type(error).__name__)
         return False
 
 
-def send_notification_to_user(
-    user: User, title: str, body: str, data: SessionNotificationPayload | None = None
-) -> bool:
-    """Send a notification to all active devices of a user. Returns True if at least one device received it."""
+def send_notification_to_user(user: User, title: str, body: str, data: NotificationPayload | None = None) -> bool:
+    """Send a notification to all active devices of a user."""
     return send_notification_to_devices(FCMDevice.objects.filter(user=user), title, body, data)
 
 
 def send_notification_to_devices(
-    devices: QuerySet[FCMDevice], title: str, body: str, data: SessionNotificationPayload | None = None
+    devices: QuerySet[FCMDevice], title: str, body: str, data: NotificationPayload | None = None
 ) -> bool:
-    """Send a notification to the active devices in the queryset. Returns True if at least one device received it."""
-    active_devices = list(devices.filter(active=True))
-    if not active_devices or not initialize_firebase():
+    """Send a notification to active devices in the queryset."""
+    return _deliver_notifications(list(devices.filter(active=True)), title, body, data)
+
+
+def send_message_notifications(recipients: list[tuple[int, str, str]]) -> None:
+    """Send generic message alerts to each recipient's currently-owned active FIDs."""
+    payloads = {
+        user_id: MessageNotificationPayload(
+            type="message_received", conversation_id=conversation_id, message_id=message_id
+        )
+        for user_id, conversation_id, message_id in recipients
+    }
+    if not payloads:
+        return
+
+    devices = list(FCMDevice.objects.filter(user_id__in=payloads, active=True))
+    _deliver_notifications(
+        devices,
+        "Totem",
+        "You have a new message.",
+        None,
+        data_by_user_id=payloads,
+    )
+
+
+def _identity_filter(identities: list[DeviceIdentity]) -> QuerySet[FCMDevice]:
+    condition = Q(pk__in=[])
+    for device_id, user_id, fid, updated_at in identities:
+        condition |= Q(pk=device_id, user_id=user_id, fid=fid, updated_at=updated_at, active=True)
+    return FCMDevice.objects.filter(condition)
+
+
+def _deliver_notifications(
+    devices: list[FCMDevice],
+    title: str,
+    body: str,
+    data: NotificationPayload | None,
+    *,
+    data_by_user_id: dict[int, MessageNotificationPayload] | None = None,
+) -> bool:
+    if not devices:
         return False
 
-    data_payload = data.model_dump(mode="json") if data is not None else {}
-    delivered: list[int] = []
-    unregistered: list[int] = []
+    expected = {(device.pk, device.user_id, device.fid, device.updated_at) for device in devices}
+    current = [
+        device
+        for device in FCMDevice.objects.filter(pk__in=[identity[0] for identity in expected], active=True)
+        if (device.pk, device.user_id, device.fid, device.updated_at) in expected
+    ]
+    if not current or not initialize_firebase():
+        return False
 
-    for device in active_devices:
+    delivered: list[DeviceIdentity] = []
+    unregistered: list[DeviceIdentity] = []
+    for device in current:
+        payload = data_by_user_id.get(device.user_id) if data_by_user_id is not None else data
+        data_payload = payload.model_dump(mode="json") if payload is not None else {}
         try:
-            message = messaging.Message(
-                notification=messaging.Notification(title=title, body=body), data=data_payload, fid=device.fid
+            firebase_message = messaging.Message(
+                notification=messaging.Notification(title=title, body=body),
+                data=data_payload,
+                fid=device.fid,
             )
-            messaging.send(message)
-            delivered.append(device.pk)
-        except (messaging.UnregisteredError, exceptions.InvalidArgumentError) as e:
-            # Firebase rejects an ID it does not recognise as an invalid argument, and retrying it never succeeds.
-            # The app reactivates the device the next time it registers.
-            unregistered.append(device.pk)
-            logger.info("FCM device marked inactive (%s)", type(e).__name__)
+            messaging.send(firebase_message)
+            delivered.append((device.pk, device.user_id, device.fid, device.updated_at))
+        except messaging.UnregisteredError:
+            unregistered.append((device.pk, device.user_id, device.fid, device.updated_at))
+            logger.info("FCM installation is no longer registered")
+        except exceptions.InvalidArgumentError:
+            logger.warning("Firebase rejected a notification argument; installation remains active")
         except messaging.SenderIdMismatchError:
             logger.error("FCM sender ID mismatch; check Firebase project credentials")
         except messaging.ThirdPartyAuthError:
-            # This is a server configuration problem, not an invalid device.
             logger.error("FCM third-party authentication failed (APNs/Web Push)")
-        except Exception as e:
-            # Do not deactivate devices for server-side errors.
-            logger.error("Failed to send FCM notification (%s)", type(e).__name__)
+        except Exception as error:
+            logger.error("Failed to send FCM notification (%s)", type(error).__name__)
 
     if delivered:
-        FCMDevice.objects.filter(pk__in=delivered).update(last_used=timezone.now())
+        _identity_filter(delivered).update(last_used=timezone.now())
     if unregistered:
-        FCMDevice.objects.filter(pk__in=unregistered).update(active=False)
+        _identity_filter(unregistered).update(active=False)
 
     return bool(delivered)

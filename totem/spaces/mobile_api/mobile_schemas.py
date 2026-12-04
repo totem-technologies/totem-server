@@ -89,6 +89,9 @@ class SessionDetailSchema(Schema):
     subscribed: bool | None
     user_timezone: str | None
     meeting_provider: MeetingProviderEnum
+    can_message_keeper: bool = False
+    can_view_participants: bool = False
+    can_message_participants: bool = False
 
 
 class SessionPromptSchema(Schema):

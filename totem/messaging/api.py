@@ -1,31 +1,38 @@
-from typing import Any, Literal
+from datetime import timedelta
+from typing import Any, Literal, cast
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import BigIntegerField, Case, Count, Exists, F, OuterRef, Q, QuerySet, Subquery, When
+from django.db.models.functions import Coalesce
 from django.http import Http404, HttpRequest
 from django.shortcuts import get_object_or_404
 from ninja import Query, Router, Status
 from ninja.errors import HttpError
 
 from totem.spaces.models import Session
-from totem.spaces.participants import ParticipantInsight, participant_insights
-from totem.users.models import KeeperProfile, User
+from totem.users.models import User
 
 from .cursors import (
     InvalidCursor,
     decode_inbox_cursor,
-    decode_message_cursor,
     decode_recipient_cursor,
     decode_session_participant_cursor,
     decode_sync_cursor,
     encode_inbox_cursor,
-    encode_message_cursor,
     encode_recipient_cursor,
     encode_session_participant_cursor,
     encode_sync_cursor,
 )
 from .models import Conversation, InboxState, Message
-from .policy import can_access_conversation, can_message
+from .policy import (
+    can_access_conversation,
+    can_manage_session_audience,
+    can_message,
+    can_send_conversation,
+    eligible_session_participants,
+    is_messaging_keeper,
+)
+from .queries import recipient_page
 from .schemas import (
     BulkSessionMessageResponseSchema,
     BulkSessionMessageSchema,
@@ -34,6 +41,7 @@ from .schemas import (
     ConversationSummarySchema,
     MessagePageSchema,
     MessageSchema,
+    MessagingErrorSchema,
     PeerSummarySchema,
     ReadMessageSchema,
     ReadStateSchema,
@@ -52,13 +60,17 @@ from .services import (
     InvalidMessageBody,
     InvalidReadMarker,
     MessageConflict,
+    _lock_messaging_users,
     mark_read,
     send_message,
 )
+from .throttling import consume_local_limit, consume_persistent_limit
 from .workflows import (
     AudienceChanged,
+    AudienceLimitExceeded,
     BulkRequestConflict,
     InvalidAudience,
+    InvalidRecipientSelection,
     SessionForbidden,
     SessionNotFound,
     send_session_message,
@@ -66,6 +78,13 @@ from .workflows import (
 )
 
 router = Router(tags=["messages"])
+ERROR_RESPONSES = {
+    400: MessagingErrorSchema,
+    401: MessagingErrorSchema,
+    404: MessagingErrorSchema,
+    409: MessagingErrorSchema,
+    422: MessagingErrorSchema,
+}
 DEFAULT_INBOX_PAGE_SIZE = 20
 MAX_INBOX_PAGE_SIZE = 50
 DEFAULT_MESSAGE_PAGE_SIZE = 30
@@ -83,7 +102,11 @@ MAX_RECIPIENT_SEARCH_LENGTH = 100
 def _authorized_conversation(user: User, conversation_id: str) -> Conversation:
     conversation = get_object_or_404(
         Conversation.objects.select_related(
-            "keeper", "participant", "latest_message", "keeper__keeper_profile", "participant__keeper_profile"
+            "keeper",
+            "participant",
+            "latest_message__sender",
+            "keeper__keeper_profile",
+            "participant__keeper_profile",
         ),
         slug=conversation_id,
     )
@@ -95,7 +118,9 @@ def _authorized_conversation(user: User, conversation_id: str) -> Conversation:
 def _message_schema(message: Message) -> MessageSchema:
     return MessageSchema(
         id=message.slug,
+        conversation_id=message.conversation.slug,
         sender_slug=message.sender.slug,
+        client_message_id=message.client_message_id,
         sequence=message.sequence,
         body=message.body,
         created_at=message.date_created,
@@ -106,30 +131,31 @@ def _summary_schema(conversation: Conversation, user: User) -> ConversationSumma
     if user.pk == conversation.keeper_id:
         peer = conversation.participant
         unread_count = conversation.keeper_unread_count
+        read_through_sequence = conversation.keeper_read_through_sequence
+        revision = conversation.keeper_revision
     else:
         peer = conversation.keeper
         unread_count = conversation.participant_unread_count
+        read_through_sequence = conversation.participant_read_through_sequence
+        revision = conversation.participant_revision
 
-    avatar_url = peer.profile_image.url if peer.profile_image else None
+    latest_message = conversation.latest_message
     return ConversationSummarySchema(
         id=conversation.slug,
-        peer=PeerSummarySchema(
-            slug=peer.slug,
-            name=peer.name,
-            avatar_type=peer.profile_avatar_type,
-            avatar_seed=peer.profile_avatar_seed,
-            avatar_url=avatar_url,
-        ),
-        latest_message_preview=(conversation.latest_message.body[:160] if conversation.latest_message else None),
+        peer=_peer_schema(peer),
+        latest_message_preview=latest_message.body[:160] if latest_message else None,
+        latest_message_sender_slug=latest_message.sender.slug if latest_message else None,
         latest_activity_at=conversation.latest_message_at,
         unread_count=unread_count,
         latest_message_sequence=conversation.latest_message_sequence,
-        can_send=can_access_conversation(user, conversation),
+        read_through_sequence=read_through_sequence,
+        revision=str(revision),
+        can_send=can_send_conversation(user, conversation),
     )
 
 
 def _message_cursor_error() -> HttpError:
-    return HttpError(400, "Invalid or expired cursor.")
+    return HttpError(400, "invalid_cursor")
 
 
 def _unchanged_sync_response(state: InboxState) -> SyncResponseSchema:
@@ -144,33 +170,57 @@ def _unchanged_sync_response(state: InboxState) -> SyncResponseSchema:
     )
 
 
+def _reset_sync_response(state: InboxState) -> SyncResponseSchema:
+    return SyncResponseSchema(
+        revision=str(state.revision),
+        server_revision=str(state.revision),
+        changed=True,
+        reset=True,
+        total_unread_count=state.total_unread_count,
+        conversations=[],
+        next_cursor=None,
+    )
+
+
 def _sync_page(
     user: User,
     state: InboxState,
     *,
-    mode: Literal["bootstrap", "delta"],
     base_revision: int,
     anchor_revision: int,
-    reset: bool,
     limit: int,
     after_revision: int | None = None,
     after_pk: int | None = None,
-    cursor_reset: bool | None = None,
 ) -> SyncResponseSchema:
-    revision_field = (
-        "keeper_revision" if KeeperProfile.objects.filter(user_id=user.pk).exists() else "participant_revision"
+    own_revision = Case(
+        When(keeper_id=user.pk, then=F("keeper_revision")),
+        default=F("participant_revision"),
+        output_field=BigIntegerField(),
     )
-    conversations = Conversation.objects.filter(
-        Q(keeper_id=user.pk) | Q(participant_id=user.pk),
-        latest_message_at__isnull=False,
-        **{f"{revision_field}__gt": base_revision, f"{revision_field}__lte": anchor_revision},
-    ).select_related("keeper", "participant", "latest_message", "keeper__keeper_profile", "participant__keeper_profile")
+    conversations = (
+        Conversation.objects.annotate(_sync_revision=own_revision)
+        .filter(
+            Q(keeper_id=user.pk, keeper_revision__gt=base_revision, keeper_revision__lte=anchor_revision)
+            | Q(
+                participant_id=user.pk,
+                participant_revision__gt=base_revision,
+                participant_revision__lte=anchor_revision,
+            ),
+            latest_message_at__isnull=False,
+        )
+        .select_related(
+            "keeper",
+            "participant",
+            "latest_message__sender",
+            "keeper__keeper_profile",
+            "participant__keeper_profile",
+        )
+    )
     if after_revision is not None and after_pk is not None:
         conversations = conversations.filter(
-            Q(**{f"{revision_field}__gt": after_revision}) | Q(**{revision_field: after_revision}, pk__gt=after_pk)
+            Q(_sync_revision__gt=after_revision) | Q(_sync_revision=after_revision, pk__gt=after_pk)
         )
-
-    rows = list(conversations.order_by(revision_field, "pk")[: limit + 1])
+    rows = list(conversations.order_by("_sync_revision", "pk")[: limit + 1])
     has_more = len(rows) > limit
     rows = rows[:limit]
     next_cursor = None
@@ -178,27 +228,30 @@ def _sync_page(
         last = rows[-1]
         next_cursor = encode_sync_cursor(
             user_id=user.pk,
-            mode=mode,
             anchor_revision=anchor_revision,
             base_revision=base_revision,
-            last_revision=getattr(last, revision_field),
+            last_revision=last._sync_revision,
             last_conversation_pk=last.pk,
-            reset=reset if cursor_reset is None else cursor_reset,
         )
 
     visible_rows = [conversation for conversation in rows if can_access_conversation(user, conversation)]
     return SyncResponseSchema(
-        revision=str(anchor_revision),
+        revision=str(base_revision if next_cursor else anchor_revision),
         server_revision=str(state.revision),
-        changed=True,
-        reset=reset,
+        changed=bool(rows),
+        reset=False,
         total_unread_count=state.total_unread_count,
         conversations=[_summary_schema(conversation, user) for conversation in visible_rows],
         next_cursor=next_cursor,
     )
 
 
-@router.get("/sync", response=SyncResponseSchema, url_name="messages_sync")
+@router.get(
+    "/sync",
+    response={**ERROR_RESPONSES, 200: SyncResponseSchema, 429: MessagingErrorSchema},
+    url_name="messages_sync",
+    operation_id="messages_sync",
+)
 def sync_messages(
     request: HttpRequest,
     revision: str | None = None,
@@ -206,69 +259,67 @@ def sync_messages(
     limit: int = Query(DEFAULT_SYNC_PAGE_SIZE, ge=1, le=MAX_SYNC_PAGE_SIZE),
 ) -> SyncResponseSchema:
     user: User = request.user  # type: ignore
+    consume_local_limit(user.pk, "sync", limit=120, window=timedelta(minutes=1))
     if revision is not None and cursor is not None:
-        raise HttpError(400, "Provide either revision or cursor, not both.")
-
-    if cursor is not None:
-        try:
-            sync_cursor = decode_sync_cursor(cursor, user_id=user.pk)
-        except InvalidCursor as error:
-            raise _message_cursor_error() from error
-        with transaction.atomic():
-            state, _created = InboxState.objects.get_or_create(user=user)
-            state = InboxState.objects.select_for_update().get(pk=state.pk)
-            if sync_cursor.anchor_revision > state.revision:
-                raise _message_cursor_error()
-            return _sync_page(
-                user,
-                state,
-                mode=sync_cursor.mode,
-                base_revision=sync_cursor.base_revision,
-                anchor_revision=sync_cursor.anchor_revision,
-                reset=False,
-                limit=limit,
-                after_revision=sync_cursor.last_revision,
-                after_pk=sync_cursor.last_conversation_pk,
-                cursor_reset=sync_cursor.reset,
-            )
+        raise HttpError(400, "invalid_pagination")
 
     since_revision: int | None = None
     if revision is not None:
-        try:
-            since_revision = int(revision)
-        except ValueError as error:
-            raise HttpError(400, "Revision must be a non-negative integer.") from error
-        if since_revision < 0:
-            raise HttpError(400, "Revision must be a non-negative integer.")
+        if not revision.isdecimal():
+            raise HttpError(400, "invalid_revision")
+        since_revision = int(revision)
 
     state, _created = InboxState.objects.get_or_create(user=user)
-    if since_revision is not None and since_revision > state.revision:
-        raise HttpError(400, "Revision is newer than the server revision.")
-    if since_revision is not None and since_revision == state.revision and state.reset_revision <= since_revision:
-        return _unchanged_sync_response(state)
+    if cursor is None and since_revision is not None:
+        if since_revision > state.revision:
+            raise HttpError(400, "invalid_revision")
+        if since_revision == state.revision and state.reset_revision <= since_revision:
+            return _unchanged_sync_response(state)
+
+    try:
+        sync_cursor = decode_sync_cursor(cursor, user_id=user.pk) if cursor is not None else None
+    except InvalidCursor as error:
+        raise _message_cursor_error() from error
 
     with transaction.atomic():
         state = InboxState.objects.select_for_update().get(pk=state.pk)
+        if sync_cursor is not None:
+            if sync_cursor.anchor_revision > state.revision:
+                raise _message_cursor_error()
+            if state.reset_revision > sync_cursor.base_revision:
+                return _reset_sync_response(state)
+            return _sync_page(
+                user,
+                state,
+                base_revision=sync_cursor.base_revision,
+                anchor_revision=sync_cursor.anchor_revision,
+                limit=limit,
+                after_revision=sync_cursor.last_revision,
+                after_pk=sync_cursor.last_conversation_pk,
+            )
+
         if since_revision is not None and since_revision > state.revision:
-            raise HttpError(400, "Revision is newer than the server revision.")
+            raise HttpError(400, "invalid_revision")
         if since_revision is not None and since_revision == state.revision and state.reset_revision <= since_revision:
             return _unchanged_sync_response(state)
+        if since_revision is None or since_revision < state.reset_revision:
+            return _reset_sync_response(state)
 
-        reset = since_revision is None or since_revision < state.reset_revision
-        mode = "bootstrap" if reset else "delta"
-        base_revision = 0 if reset else since_revision or 0
         return _sync_page(
             user,
             state,
-            mode=mode,
-            base_revision=base_revision,
+            base_revision=since_revision,
             anchor_revision=state.revision,
-            reset=reset,
             limit=limit,
         )
 
 
-@router.get("/conversations", response=ConversationPageSchema, url_name="messages_conversations")
+@router.get(
+    "/conversations",
+    response={**ERROR_RESPONSES, 200: ConversationPageSchema},
+    url_name="messages_conversations",
+    operation_id="messages_conversations",
+)
 def list_conversations(
     request: HttpRequest,
     limit: int = Query(DEFAULT_INBOX_PAGE_SIZE, ge=1, le=MAX_INBOX_PAGE_SIZE),
@@ -278,150 +329,179 @@ def list_conversations(
     user: User = request.user  # type: ignore
     normalized_search = (search or "").strip()
     if len(normalized_search) > MAX_PEER_SEARCH_LENGTH:
-        raise HttpError(422, "Peer search is too long.")
+        raise HttpError(422, "invalid_request")
 
-    conversations = Conversation.objects.filter(
-        Q(keeper_id=user.pk) | Q(participant_id=user.pk),
-        latest_message_at__isnull=False,
-    ).select_related("keeper", "participant", "latest_message", "keeper__keeper_profile", "participant__keeper_profile")
-    if normalized_search:
-        conversations = conversations.filter(
-            Q(keeper_id=user.pk, participant__name__icontains=normalized_search)
-            | Q(participant_id=user.pk, keeper__name__icontains=normalized_search)
-        )
+    inbox_cursor = None
     if cursor:
         try:
-            activity_at, conversation_pk = decode_inbox_cursor(cursor, user_id=user.pk, search=normalized_search)
+            inbox_cursor = decode_inbox_cursor(cursor, user_id=user.pk, search=normalized_search)
         except InvalidCursor as error:
             raise _message_cursor_error() from error
-        conversations = conversations.filter(
-            Q(latest_message_at__lt=activity_at) | Q(latest_message_at=activity_at, pk__lt=conversation_pk)
+
+    with transaction.atomic():
+        inbox_state, _created = InboxState.objects.get_or_create(user=user)
+        inbox_state = InboxState.objects.select_for_update().get(pk=inbox_state.pk)
+        sync_revision = inbox_state.revision if inbox_cursor is None else inbox_cursor[2]
+        if sync_revision > inbox_state.revision:
+            raise _message_cursor_error()
+
+        conversations = Conversation.objects.filter(
+            Q(keeper_id=user.pk) | Q(participant_id=user.pk),
+            latest_message_at__isnull=False,
+        ).select_related(
+            "keeper",
+            "participant",
+            "latest_message__sender",
+            "keeper__keeper_profile",
+            "participant__keeper_profile",
+        )
+        if normalized_search:
+            conversations = conversations.filter(
+                Q(keeper_id=user.pk, participant__name__icontains=normalized_search)
+                | Q(participant_id=user.pk, keeper__name__icontains=normalized_search)
+            )
+        if inbox_cursor is not None:
+            activity_at, conversation_pk, _anchor = inbox_cursor
+            conversations = conversations.filter(
+                Q(latest_message_at__lt=activity_at) | Q(latest_message_at=activity_at, pk__lt=conversation_pk)
+            )
+
+        rows = list(conversations.order_by("-latest_message_at", "-pk")[: limit + 1])
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        next_cursor = None
+        if has_more and rows:
+            last = rows[-1]
+            assert last.latest_message_at is not None
+            next_cursor = encode_inbox_cursor(
+                user_id=user.pk,
+                search=normalized_search,
+                activity_at=last.latest_message_at,
+                conversation_pk=last.pk,
+                revision=sync_revision,
+            )
+
+        visible_rows = [conversation for conversation in rows if can_access_conversation(user, conversation)]
+        return ConversationPageSchema(
+            items=[_summary_schema(conversation, user) for conversation in visible_rows],
+            next_cursor=next_cursor,
+            total_unread_count=inbox_state.total_unread_count,
+            sync_revision=str(sync_revision),
         )
 
-    rows = list(conversations.order_by("-latest_message_at", "-pk")[: limit + 1])
-    has_more = len(rows) > limit
-    rows = rows[:limit]
-    next_cursor = None
-    if has_more and rows:
-        last = rows[-1]
-        assert last.latest_message_at is not None
-        next_cursor = encode_inbox_cursor(
-            user_id=user.pk,
-            search=normalized_search,
-            activity_at=last.latest_message_at,
-            conversation_pk=last.pk,
-        )
 
-    inbox_state, _ = InboxState.objects.get_or_create(user=user)
-    visible_rows = [conversation for conversation in rows if can_access_conversation(user, conversation)]
-    return ConversationPageSchema(
-        items=[_summary_schema(conversation, user) for conversation in visible_rows],
-        next_cursor=next_cursor,
-        total_unread_count=inbox_state.total_unread_count,
-    )
-
-
-@router.post("/conversations", response=ConversationSummarySchema, url_name="messages_conversation_create")
+@router.post(
+    "/conversations",
+    response={**ERROR_RESPONSES, 200: ConversationSummarySchema, 429: MessagingErrorSchema},
+    url_name="messages_conversation_create",
+    operation_id="messages_conversation_create",
+)
 def resolve_conversation(request: HttpRequest, payload: ConversationCreateSchema) -> ConversationSummarySchema:
     user: User = request.user  # type: ignore
-    recipient = User.objects.filter(slug=payload.recipient_slug).first()
-    if recipient is None or not can_message(user, recipient):
-        raise Http404
+    with transaction.atomic():
+        recipient = User.objects.filter(slug=payload.recipient_slug).first()
+        if recipient is None:
+            raise Http404
+        try:
+            locked_users = _lock_messaging_users({user.pk, recipient.pk})
+        except ConversationForbidden as error:
+            raise Http404 from error
+        user = locked_users[user.pk]
+        recipient = locked_users[recipient.pk]
+        conversation = (
+            Conversation.objects.select_related(
+                "keeper",
+                "participant",
+                "latest_message__sender",
+                "keeper__keeper_profile",
+                "participant__keeper_profile",
+            )
+            .filter(Q(keeper=user, participant=recipient) | Q(keeper=recipient, participant=user))
+            .first()
+        )
+        if conversation is not None:
+            if not can_access_conversation(user, conversation):
+                raise Http404
+            return _summary_schema(conversation, user)
 
-    if KeeperProfile.objects.filter(user_id=user.pk).exists():
-        keeper, participant = user, recipient
-    else:
-        keeper, participant = recipient, user
-    conversation, _created = Conversation.objects.get_or_create(keeper=keeper, participant=participant)
-    conversation = Conversation.objects.select_related(
-        "keeper", "participant", "latest_message", "keeper__keeper_profile", "participant__keeper_profile"
-    ).get(pk=conversation.pk)
-    return _summary_schema(conversation, user)
+        if not can_message(user, recipient):
+            raise Http404
+        consume_persistent_limit(user.pk, "conversation_create", limit=30, window=timedelta(minutes=1))
+        if is_messaging_keeper(user):
+            keeper, participant = user, recipient
+        else:
+            keeper, participant = recipient, user
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        conversation = Conversation.objects.select_related(
+            "keeper", "participant", "latest_message__sender", "keeper__keeper_profile", "participant__keeper_profile"
+        ).get(pk=conversation.pk)
+        return _summary_schema(conversation, user)
 
 
 @router.get(
     "/conversations/{conversation_id}",
-    response=ConversationSummarySchema,
+    response={**ERROR_RESPONSES, 200: ConversationSummarySchema},
     url_name="messages_conversation_detail",
+    operation_id="messages_conversation_detail",
 )
 def get_conversation(request: HttpRequest, conversation_id: str) -> ConversationSummarySchema:
     user: User = request.user  # type: ignore
     return _summary_schema(_authorized_conversation(user, conversation_id), user)
 
 
-@router.get("/conversations/{conversation_id}/messages", response=MessagePageSchema, url_name="messages_history")
+@router.get(
+    "/conversations/{conversation_id}/messages",
+    response={**ERROR_RESPONSES, 200: MessagePageSchema, 429: MessagingErrorSchema},
+    url_name="messages_history",
+    operation_id="messages_history",
+)
 def get_messages(
     request: HttpRequest,
     conversation_id: str,
     limit: int = Query(DEFAULT_MESSAGE_PAGE_SIZE, ge=1, le=MAX_MESSAGE_PAGE_SIZE),
-    before_cursor: str | None = None,
-    after_cursor: str | None = None,
+    before: int | None = Query(None, ge=0),
+    after: int | None = Query(None, ge=0),
 ) -> MessagePageSchema:
-    if before_cursor and after_cursor:
-        raise HttpError(400, "Use only one message cursor at a time.")
+    if before is not None and after is not None:
+        raise HttpError(400, "invalid_pagination")
     user: User = request.user  # type: ignore
+    consume_local_limit(user.pk, "history", limit=120, window=timedelta(minutes=1))
     conversation = _authorized_conversation(user, conversation_id)
-    messages = Message.objects.filter(conversation=conversation).select_related("sender")
-    before_sequence = None
-    after_sequence = None
-    try:
-        if before_cursor:
-            before_sequence = decode_message_cursor(before_cursor, user_id=user.pk, conversation_id=conversation.slug)
-        if after_cursor:
-            after_sequence = decode_message_cursor(after_cursor, user_id=user.pk, conversation_id=conversation.slug)
-    except InvalidCursor as error:
-        raise _message_cursor_error() from error
+    messages = Message.objects.filter(conversation=conversation).select_related("sender", "conversation")
 
-    if before_sequence is not None:
-        rows = list(messages.filter(sequence__lt=before_sequence).order_by("-sequence")[: limit + 1])
-        has_older = len(rows) > limit
-        rows = list(reversed(rows[:limit]))
-        before = (
-            encode_message_cursor(user_id=user.pk, conversation_id=conversation.slug, sequence=rows[0].sequence)
-            if rows and has_older
-            else None
-        )
-        after = (
-            encode_message_cursor(user_id=user.pk, conversation_id=conversation.slug, sequence=rows[-1].sequence)
-            if rows and rows[-1].sequence < conversation.latest_message_sequence
-            else None
-        )
-    elif after_sequence is not None:
-        rows = list(messages.filter(sequence__gt=after_sequence).order_by("sequence")[: limit + 1])
-        has_newer = len(rows) > limit
-        rows = rows[:limit]
-        before = (
-            encode_message_cursor(user_id=user.pk, conversation_id=conversation.slug, sequence=rows[0].sequence)
-            if rows and rows[0].sequence > 1
-            else None
-        )
-        after = (
-            encode_message_cursor(user_id=user.pk, conversation_id=conversation.slug, sequence=rows[-1].sequence)
-            if rows and has_newer
-            else None
-        )
+    if before is not None:
+        selected = list(messages.filter(sequence__lt=before).order_by("-sequence")[: limit + 1])
+        has_more_older = len(selected) > limit
+        rows = list(reversed(selected[:limit]))
+        newest_returned_sequence = rows[-1].sequence if rows else before
+        has_more_newer = conversation.latest_message_sequence > newest_returned_sequence
+        next_after_sequence = None
+    elif after is not None:
+        selected = list(messages.filter(sequence__gt=after).order_by("sequence")[: limit + 1])
+        has_more_newer = len(selected) > limit
+        rows = selected[:limit]
+        has_more_older = bool(rows and rows[0].sequence > 1)
+        next_after_sequence = rows[-1].sequence if rows else after
     else:
-        rows = list(messages.order_by("-sequence")[: limit + 1])
-        has_older = len(rows) > limit
-        rows = list(reversed(rows[:limit]))
-        before = (
-            encode_message_cursor(user_id=user.pk, conversation_id=conversation.slug, sequence=rows[0].sequence)
-            if rows and has_older
-            else None
-        )
-        after = None
+        selected = list(messages.order_by("-sequence")[: limit + 1])
+        has_more_older = len(selected) > limit
+        rows = list(reversed(selected[:limit]))
+        has_more_newer = False
+        next_after_sequence = rows[-1].sequence if rows else 0
 
     return MessagePageSchema(
         items=[_message_schema(message) for message in rows],
-        before_cursor=before,
-        after_cursor=after,
+        has_more_older=has_more_older,
+        has_more_newer=has_more_newer,
+        next_after_sequence=next_after_sequence,
     )
 
 
 @router.post(
     "/conversations/{conversation_id}/messages",
-    response={200: MessageSchema, 201: MessageSchema},
+    response={**ERROR_RESPONSES, 200: MessageSchema, 201: MessageSchema, 429: MessagingErrorSchema},
     url_name="messages_send",
+    operation_id="messages_send",
 )
 def post_message(
     request: HttpRequest, conversation_id: str, payload: SendMessageSchema
@@ -434,17 +514,18 @@ def post_message(
     except ConversationForbidden as error:
         raise Http404 from error
     except MessageConflict as error:
-        raise HttpError(409, "client_message_id was already used for a different message.") from error
+        raise HttpError(409, "idempotency_conflict") from error
     except InvalidMessageBody as error:
-        raise HttpError(422, str(error)) from error
+        raise HttpError(422, "invalid_message") from error
     result = _message_schema(message)
     return Status(201 if created else 200, result)
 
 
 @router.post(
     "/conversations/{conversation_id}/read",
-    response=ReadStateSchema,
+    response={**ERROR_RESPONSES, 200: ReadStateSchema},
     url_name="messages_read",
+    operation_id="messages_read",
 )
 def post_read_marker(request: HttpRequest, conversation_id: str, payload: ReadMessageSchema) -> ReadStateSchema:
     user: User = request.user  # type: ignore
@@ -455,12 +536,12 @@ def post_read_marker(request: HttpRequest, conversation_id: str, payload: ReadMe
     except ConversationForbidden as error:
         raise Http404 from error
     except InvalidReadMarker as error:
-        raise HttpError(422, str(error)) from error
+        raise HttpError(422, "invalid_read_marker") from error
     return ReadStateSchema(
         read_through_sequence=state.read_through_sequence,
         unread_count=state.unread_count,
         total_unread_count=state.total_unread_count,
-        revision=state.revision,
+        revision=str(state.revision),
     )
 
 
@@ -475,10 +556,8 @@ def _peer_schema(user: User) -> PeerSummarySchema:
 
 
 def _authorized_session(keeper: User, session_slug: str) -> Session:
-    if not keeper.is_active or not KeeperProfile.objects.filter(user_id=keeper.pk).exists():
-        raise Http404
     session = get_object_or_404(Session.objects.select_related("space", "room"), slug=session_slug)
-    if session.space.author_id != keeper.pk:
+    if not can_manage_session_audience(keeper, session):
         raise Http404
     return session
 
@@ -487,58 +566,17 @@ def _relevant_session(session_data: dict[str, Any]) -> RelevantSessionSchema:
     return RelevantSessionSchema(
         slug=str(session_data["slug"]),
         title=str(session_data["title"]),
-        start=session_data["start"],  # type: ignore[arg-type]
+        start=session_data["start"],
         cancelled=bool(session_data["cancelled"]),
     )
 
 
-def _recipient_rows(
-    user: User, search: str
-) -> tuple[Literal["keeper", "participant"], list[tuple[User, dict[str, Any]]]]:
-    relevant_by_user: dict[int, dict[str, Any]] = {}
-    if KeeperProfile.objects.filter(user_id=user.pk).exists():
-        role: Literal["keeper", "participant"] = "participant"
-        for relation in ("attendees", "joined"):
-            rows = Session.objects.filter(space__author_id=user.pk).values(
-                "slug", "title", "start", "cancelled", "room__banned_participants", f"{relation}__pk"
-            )
-            for row in rows:
-                peer_id = row[f"{relation}__pk"]
-                if peer_id is None or peer_id == user.pk or peer_id in (row["room__banned_participants"] or []):
-                    continue
-                existing = relevant_by_user.get(peer_id)
-                if existing is None or row["start"] > existing["start"]:
-                    relevant_by_user[peer_id] = row
-        peers = User.objects.filter(pk__in=relevant_by_user, is_active=True, keeper_profile__isnull=True)
-    else:
-        role = "keeper"
-        rows = (
-            Session.objects.filter(Q(attendees__pk=user.pk) | Q(joined__pk=user.pk))
-            .filter(space__author__is_active=True, space__author__keeper_profile__isnull=False)
-            .exclude(room__banned_participants__contains=[user.slug])
-            .values("space__author_id", "slug", "title", "start", "cancelled")
-            .distinct()
-        )
-        for row in rows:
-            peer_id = row["space__author_id"]
-            existing = relevant_by_user.get(peer_id)
-            if existing is None or row["start"] > existing["start"]:
-                relevant_by_user[peer_id] = {
-                    "slug": row["slug"],
-                    "title": row["title"],
-                    "start": row["start"],
-                    "cancelled": row["cancelled"],
-                }
-        peers = User.objects.filter(pk__in=relevant_by_user, is_active=True, keeper_profile__isnull=False)
-
-    if not user.is_active:
-        peers = peers.none()
-    if search:
-        peers = peers.filter(name__icontains=search)
-    return role, [(peer, relevant_by_user[peer.pk]) for peer in peers if relevant_by_user[peer.pk]["start"]]
-
-
-@router.get("/recipients", response=RecipientPageSchema, url_name="messages_recipients")
+@router.get(
+    "/recipients",
+    response={**ERROR_RESPONSES, 200: RecipientPageSchema, 429: MessagingErrorSchema},
+    url_name="messages_recipients",
+    operation_id="messages_recipients",
+)
 def list_recipients(
     request: HttpRequest,
     limit: int = Query(DEFAULT_RECIPIENT_PAGE_SIZE, ge=1, le=MAX_RECIPIENT_PAGE_SIZE),
@@ -548,55 +586,83 @@ def list_recipients(
     user: User = request.user  # type: ignore
     normalized_search = (search or "").strip()
     if len(normalized_search) > MAX_RECIPIENT_SEARCH_LENGTH:
-        raise HttpError(422, "Recipient search is too long.")
-    role, candidates = _recipient_rows(user, normalized_search)
-    candidates.sort(key=lambda item: (-item[1]["start"].timestamp(), item[0].name, item[0].pk))
-    total_count = len(candidates)
+        raise HttpError(422, "invalid_request")
+    if normalized_search:
+        consume_persistent_limit(user.pk, "search", limit=60, window=timedelta(minutes=1))
+    role: Literal["keeper", "participant"] = "participant" if is_messaging_keeper(user) else "keeper"
+    marker = None
     if cursor:
         try:
-            marker = decode_recipient_cursor(cursor, user_id=user.pk, role=role, search=normalized_search)
+            decoded = decode_recipient_cursor(
+                cursor,
+                user_id=user.pk,
+                role=role,
+                search=normalized_search,
+            )
         except InvalidCursor as error:
             raise _message_cursor_error() from error
-        marker_key = (-marker.relevant_at.timestamp(), marker.name, marker.user_pk)
-        candidates = [
-            item for item in candidates if (-item[1]["start"].timestamp(), item[0].name, item[0].pk) > marker_key
-        ]
-    page = candidates[: limit + 1]
-    has_more = len(page) > limit
-    page = page[:limit]
+        marker = (decoded.relevant_at, decoded.name, decoded.user_pk)
+    role, rows, total_count = recipient_page(
+        user,
+        search=normalized_search,
+        limit=limit + 1,
+        after=marker,
+        role=role,
+    )
+    has_more = len(rows) > limit
+    page = rows[:limit]
     next_cursor = None
     if has_more and page:
-        peer, relevant = page[-1]
+        last = page[-1]
         next_cursor = encode_recipient_cursor(
             user_id=user.pk,
             role=role,
             search=normalized_search,
-            relevant_at=relevant["start"],
-            name=peer.name,
-            user_pk=peer.pk,
+            relevant_at=last.relevant_at,
+            name=last.name,
+            user_pk=last.peer_id,
         )
+    peers_by_id = {peer.pk: peer for peer in User.objects.filter(pk__in=[row.peer_id for row in page])}
     return RecipientPageSchema(
         items=[
             RecipientSchema(
-                **_peer_schema(peer).dict(),
+                **_peer_schema(peers_by_id[row.peer_id]).dict(),
                 role=role,
                 can_message=True,
-                relevant_session=_relevant_session(relevant),
+                relevant_session=_relevant_session(
+                    {
+                        "slug": row.session_slug,
+                        "title": row.session_title,
+                        "start": row.relevant_at,
+                        "cancelled": row.session_cancelled,
+                    }
+                ),
             )
-            for peer, relevant in page
+            for row in page
         ],
         next_cursor=next_cursor,
         total_count=total_count,
     )
 
 
-def _participant_stats(
-    insight: ParticipantInsight, registered: bool, attended_this_session: bool
-) -> tuple[int, int, int, bool]:
-    attended = insight.attended + int(attended_this_session)
-    rsvps = max(insight.rsvps + int(registered), attended)
-    attendance_percent = round(100 * attended / rsvps) if rsvps else 0
-    return rsvps, attended, attendance_percent, attended == 0
+def _annotated_session_participants(session: Session, audience: Literal["attendees", "joined"]) -> QuerySet[User]:
+    users = eligible_session_participants(session, audience)
+    attendee_through = cast(Any, Session._meta.get_field("attendees")).remote_field.through
+    joined_through = cast(Any, Session._meta.get_field("joined")).remote_field.through
+    registered = attendee_through.objects.filter(session_id=session.pk, user_id=OuterRef("pk"))
+    attended = joined_through.objects.filter(session_id=session.pk, user_id=OuterRef("pk"))
+    joined_sessions = (
+        Session.objects.filter(joined__pk=OuterRef("pk"))
+        .order_by()
+        .values("joined")
+        .annotate(_session_count=Count("pk"))
+        .values("_session_count")[:1]
+    )
+    return users.annotate(
+        _registered=Exists(registered),
+        _attended=Exists(attended),
+        _session_count=Coalesce(Subquery(joined_sessions), 0),
+    )
 
 
 def _session_participant_page(
@@ -607,17 +673,20 @@ def _session_participant_page(
     limit: int,
     search: str | None,
     cursor: str | None,
-) -> tuple[list[SessionParticipantSchema], str, str | None, int]:
+) -> tuple[list[SessionParticipantSchema], str, str | None, int, int]:
     keeper: User = request.user  # type: ignore
     session = _authorized_session(keeper, session_slug)
-    user_ids, version = session_audience(session, audience)
+    audience_users, version = session_audience(session, audience)
+    total_eligible_count = audience_users.count()
     normalized_search = (search or "").strip()
     if len(normalized_search) > MAX_RECIPIENT_SEARCH_LENGTH:
-        raise HttpError(422, "Participant search is too long.")
-    users = User.objects.filter(pk__in=user_ids, is_active=True, keeper_profile__isnull=True)
+        raise HttpError(422, "invalid_request")
+    if normalized_search:
+        consume_persistent_limit(keeper.pk, "search", limit=60, window=timedelta(minutes=1))
+    users = _annotated_session_participants(session, audience)
     if normalized_search:
         users = users.filter(name__icontains=normalized_search)
-    total_count = users.count()
+    total_matching_count = users.count()
     if cursor:
         try:
             name, user_pk = decode_session_participant_cursor(
@@ -647,35 +716,25 @@ def _session_participant_page(
             user_pk=last.pk,
         )
 
-    insights = {insight.pk: insight for insight in participant_insights(session, [user.pk for user in page])}
-    joined_ids = set(session.joined.filter(pk__in=[user.pk for user in page]).values_list("pk", flat=True))
-    registered_ids = set(session.attendees.filter(pk__in=[user.pk for user in page]).values_list("pk", flat=True))
-    items = []
-    for participant in page:
-        insight = insights[participant.pk]
-        registered = participant.pk in registered_ids
-        attended_this_session = participant.pk in joined_ids
-        rsvps, attended, attendance_percent, first_time = _participant_stats(insight, registered, attended_this_session)
-        items.append(
-            SessionParticipantSchema(
-                **_peer_schema(participant).dict(),
-                registered=registered,
-                attended_this_session=attended_this_session,
-                rsvps=rsvps,
-                attended=attended,
-                attendance_percent=attendance_percent,
-                first_time=first_time,
-                banned=insight.banned,
-                can_message=participant.is_active,
-            )
+    items = [
+        SessionParticipantSchema(
+            **_peer_schema(participant).dict(),
+            registered=bool(getattr(participant, "_registered")),
+            attended_this_session=bool(getattr(participant, "_attended")),
+            session_count=int(getattr(participant, "_session_count")),
+            date_joined=participant.date_joined,
+            can_message=True,
         )
-    return items, version, next_cursor, total_count
+        for participant in page
+    ]
+    return items, version, next_cursor, total_eligible_count, total_matching_count
 
 
 @router.get(
     "/sessions/{session_slug}/participants",
-    response=SessionParticipantsPageSchema,
+    response={**ERROR_RESPONSES, 200: SessionParticipantsPageSchema, 429: MessagingErrorSchema},
     url_name="messages_session_participants",
+    operation_id="messages_session_participants",
 )
 def list_session_participants(
     request: HttpRequest,
@@ -685,21 +744,23 @@ def list_session_participants(
     search: str | None = None,
     cursor: str | None = None,
 ) -> SessionParticipantsPageSchema:
-    items, version, next_cursor, total_count = _session_participant_page(
+    items, version, next_cursor, total_eligible_count, total_matching_count = _session_participant_page(
         request, session_slug, audience=audience, limit=limit, search=search, cursor=cursor
     )
     return SessionParticipantsPageSchema(
         items=items,
         next_cursor=next_cursor,
-        total_eligible_participant_count=total_count,
+        total_eligible_participant_count=total_eligible_count,
+        total_matching_participant_count=total_matching_count,
         audience_version=version,
     )
 
 
 @router.get(
     "/sessions/{session_slug}/participants/{user_slug}",
-    response=SessionParticipantProfileSchema,
+    response={**ERROR_RESPONSES, 200: SessionParticipantProfileSchema},
     url_name="messages_session_participant_profile",
+    operation_id="messages_session_participant_profile",
 )
 def get_session_participant_profile(
     request: HttpRequest,
@@ -709,34 +770,23 @@ def get_session_participant_profile(
 ) -> SessionParticipantProfileSchema:
     keeper: User = request.user  # type: ignore
     session = _authorized_session(keeper, session_slug)
-    user_ids, _version = session_audience(session, audience)
-    participant = get_object_or_404(
-        User.objects.filter(pk__in=user_ids, is_active=True, keeper_profile__isnull=True), slug=user_slug
-    )
-    insight = next(
-        insight for insight in participant_insights(session, [participant.pk]) if insight.pk == participant.pk
-    )
-    registered = session.attendees.filter(pk=participant.pk).exists()
-    attended_this_session = session.joined.filter(pk=participant.pk).exists()
-    rsvps, attended, attendance_percent, first_time = _participant_stats(insight, registered, attended_this_session)
+    participant = get_object_or_404(_annotated_session_participants(session, audience), slug=user_slug)
     return SessionParticipantProfileSchema(
         **_peer_schema(participant).dict(),
-        registered=registered,
-        attended_this_session=attended_this_session,
-        rsvps=rsvps,
-        attended=attended,
-        attendance_percent=attendance_percent,
-        first_time=first_time,
-        banned=insight.banned,
-        can_message=participant.is_active,
+        registered=bool(getattr(participant, "_registered")),
+        attended_this_session=bool(getattr(participant, "_attended")),
+        session_count=int(getattr(participant, "_session_count")),
+        date_joined=participant.date_joined,
+        can_message=True,
         email=participant.email,
     )
 
 
 @router.post(
     "/sessions/{session_slug}/messages",
-    response=BulkSessionMessageResponseSchema,
+    response={**ERROR_RESPONSES, 200: BulkSessionMessageResponseSchema, 429: MessagingErrorSchema},
     url_name="messages_session_send",
+    operation_id="messages_session_send",
 )
 def post_session_message(
     request: HttpRequest, session_slug: str, payload: BulkSessionMessageSchema
@@ -756,8 +806,14 @@ def post_session_message(
         )
     except (SessionNotFound, SessionForbidden) as error:
         raise Http404 from error
-    except (AudienceChanged, BulkRequestConflict) as error:
-        raise HttpError(409, "The audience changed or this request ID was already used differently.") from error
+    except AudienceChanged as error:
+        raise HttpError(409, "audience_changed") from error
+    except BulkRequestConflict as error:
+        raise HttpError(409, "idempotency_conflict") from error
+    except AudienceLimitExceeded as error:
+        raise HttpError(422, "audience_limit_exceeded") from error
+    except InvalidRecipientSelection as error:
+        raise HttpError(422, "invalid_recipient_selection") from error
     except InvalidAudience as error:
-        raise HttpError(422, str(error)) from error
+        raise HttpError(422, "invalid_request") from error
     return BulkSessionMessageResponseSchema(sent_count=result.sent_count)

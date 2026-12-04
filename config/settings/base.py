@@ -164,6 +164,7 @@ MIDDLEWARE = [
     "totem.utils.middleware.CDNGuard",
     "auditlog.middleware.AuditlogMiddleware",
     "totem.rooms.preview.RoomPreviewMiddleware",
+    "totem.utils.middleware.MessagingPrivacyMiddleware",
 ]
 
 # STATIC
@@ -419,7 +420,7 @@ if STATIC_HOST:
 # ------------------------------------------------------------------------------
 AUDITLOG_INCLUDE_ALL_MODELS = True
 AUDITLOG_DISABLE_ON_RAW_SAVE = True
-AUDITLOG_EXCLUDE_TRACKING_MODELS = ["totem.email.models.EmailLog"]
+AUDITLOG_EXCLUDE_TRACKING_MODELS = ["email.EmailLog", "messaging.Message"]
 
 
 # Proxied site

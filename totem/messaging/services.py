@@ -1,4 +1,6 @@
+import logging
 from dataclasses import dataclass
+from datetime import timedelta
 from uuid import UUID
 
 from django.db import transaction
@@ -6,7 +8,8 @@ from django.db import transaction
 from totem.users.models import User
 
 from .models import Conversation, InboxState, Message
-from .policy import can_access_conversation
+from .policy import can_send_conversation, can_view_conversation
+from .throttling import consume_persistent_limit
 
 
 class ConversationNotFound(Exception):
@@ -29,6 +32,26 @@ class InvalidReadMarker(Exception):
     pass
 
 
+logger = logging.getLogger(__name__)
+
+
+def _schedule_message_notifications(recipients: list[tuple[int, str, str]]) -> None:
+    if not recipients:
+        return
+
+    def dispatch() -> None:
+        try:
+            from totem.notifications.services import send_message_notifications
+            from totem.utils.pool import global_pool
+
+            if not global_pool.try_add_task(send_message_notifications, recipients):
+                logger.warning("Dropping best-effort message notification because the worker queue is full")
+        except Exception as error:
+            logger.warning("Could not schedule best-effort message notification (%s)", type(error).__name__)
+
+    transaction.on_commit(dispatch)
+
+
 @dataclass(frozen=True)
 class ReadState:
     read_through_sequence: int
@@ -37,26 +60,46 @@ class ReadState:
     revision: int
 
 
+def _lock_messaging_users(user_ids: set[int]) -> dict[int, User]:
+    users = {user.pk: user for user in User.objects.select_for_update().filter(pk__in=user_ids).order_by("pk")}
+    if users.keys() != user_ids or any(not user.is_active for user in users.values()):
+        raise ConversationForbidden
+    return users
+
+
+def _ensure_inbox_states(user_ids: set[int]) -> None:
+    if user_ids:
+        InboxState.objects.bulk_create(
+            [InboxState(user_id=user_id) for user_id in sorted(user_ids)],
+            ignore_conflicts=True,
+        )
+
+
 def _lock_inbox_states(user_ids: set[int]) -> dict[int, InboxState]:
-    for user_id in sorted(user_ids):
-        InboxState.objects.get_or_create(user_id=user_id)
+    _ensure_inbox_states(user_ids)
     return {
         state.user_id: state
         for state in InboxState.objects.select_for_update().filter(user_id__in=user_ids).order_by("user_id")
     }
 
 
-def _lock_authorized_conversation(user: User, conversation_id: str) -> tuple[Conversation, dict[int, InboxState]]:
+def _lock_authorized_conversation(
+    user: User, conversation_id: str, *, sending: bool = False
+) -> tuple[Conversation, dict[int, InboxState]]:
     try:
         initial = Conversation.objects.select_related(
             "keeper", "participant", "latest_message", "keeper__keeper_profile", "participant__keeper_profile"
         ).get(slug=conversation_id)
     except Conversation.DoesNotExist as error:
         raise ConversationNotFound from error
-    if not can_access_conversation(user, initial):
+    if not can_view_conversation(user, initial):
         raise ConversationForbidden
 
-    states = _lock_inbox_states({initial.keeper_id, initial.participant_id})
+    user_ids = {initial.keeper_id, initial.participant_id}
+    _ensure_inbox_states(user_ids)
+    locked_users = _lock_messaging_users(user_ids)
+    user = locked_users[user.pk]
+    states = _lock_inbox_states(user_ids)
     try:
         conversation = (
             Conversation.objects.select_for_update(of=("self",))
@@ -67,7 +110,8 @@ def _lock_authorized_conversation(user: User, conversation_id: str) -> tuple[Con
         )
     except Conversation.DoesNotExist as error:
         raise ConversationNotFound from error
-    if not can_access_conversation(user, conversation):
+    authorized = can_send_conversation(user, conversation) if sending else can_view_conversation(user, conversation)
+    if not authorized:
         raise ConversationForbidden
     return conversation, states
 
@@ -82,13 +126,18 @@ def send_message(
     if not body.strip():
         raise InvalidMessageBody("Message body must not be blank.")
 
-    conversation, states = _lock_authorized_conversation(user, conversation_id)
-    existing = Message.objects.filter(sender=user, client_message_id=client_message_id).first()
+    conversation, states = _lock_authorized_conversation(user, conversation_id, sending=True)
+    existing = (
+        Message.objects.select_related("sender", "conversation")
+        .filter(sender=user, client_message_id=client_message_id)
+        .first()
+    )
     if existing is not None:
         if existing.conversation_id != conversation.pk or existing.body != body:
             raise MessageConflict
         return existing, False
 
+    consume_persistent_limit(user.pk, "direct_send", limit=30, window=timedelta(minutes=1))
     message = Message.objects.create(
         conversation=conversation,
         sender=user,
@@ -129,6 +178,7 @@ def send_message(
             "date_modified",
         ]
     )
+    _schedule_message_notifications([(recipient_id, conversation.slug, message.slug)])
     return message, True
 
 
@@ -158,8 +208,10 @@ def mark_read(user: User, conversation_id: str, up_to_sequence: int) -> ReadStat
             sequence__gt=previous_marker,
             sequence__lte=up_to_sequence,
         ).count()
-        unread_count = max(0, unread_count - incoming_count)
-        state.total_unread_count = max(0, state.total_unread_count - incoming_count)
+        if incoming_count > unread_count or incoming_count > state.total_unread_count:
+            raise RuntimeError("Messaging unread counters are inconsistent with persisted messages.")
+        unread_count -= incoming_count
+        state.total_unread_count -= incoming_count
         state.revision += 1
         state.save(update_fields=["total_unread_count", "revision"])
 

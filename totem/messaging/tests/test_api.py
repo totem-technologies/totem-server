@@ -4,6 +4,7 @@ import pytest
 from django.test import Client
 from django.urls import reverse
 
+from totem.messaging.models import Conversation, Message, MessagingRateLimit
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.tests.factories import KeeperProfileFactory, UserFactory
 
@@ -12,6 +13,51 @@ pytestmark = pytest.mark.django_db
 
 def _url(name: str, **kwargs: object) -> str:
     return reverse(f"mobile-api:{name}", kwargs=kwargs or None)
+
+
+def test_role_changed_history_is_readable_but_cannot_be_sent_to():
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant)
+    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+    Message.objects.create(conversation=conversation, sender=keeper, sequence=1, body="Hello")
+    KeeperProfileFactory(user=participant)
+    client = Client()
+    client.force_login(participant)
+
+    history = client.get(_url("messages_history", conversation_id=conversation.slug))
+    summary = client.get(_url("messages_conversation_detail", conversation_id=conversation.slug))
+    sending = client.post(
+        _url("messages_send", conversation_id=conversation.slug),
+        data={"body": "Reply", "client_message_id": str(uuid4())},
+        content_type="application/json",
+    )
+
+    assert history.status_code == 200
+    assert summary.json()["can_send"] is False
+    assert sending.status_code == 404
+
+
+def test_existing_history_resolves_even_after_starting_relationship_ends():
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant)
+    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+    Message.objects.create(conversation=conversation, sender=keeper, sequence=1, body="Hello")
+    session.attendees.remove(participant)
+    client = Client()
+    client.force_login(participant)
+
+    response = client.post(
+        _url("messages_conversations"),
+        data={"recipient_slug": keeper.slug},
+        content_type="application/json",
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == conversation.slug
 
 
 def test_conversation_resolution_requires_eligibility_and_hides_empty_conversations():
@@ -56,6 +102,9 @@ def test_send_is_idempotent_and_read_state_is_per_recipient():
         content_type="application/json",
     )
     conversation = conversation_response.json()
+    assert conversation["latest_message_sender_slug"] is None
+    assert conversation["revision"] == "0"
+    assert conversation["read_through_sequence"] == 0
     url = _url("messages_send", conversation_id=conversation["id"])
     message_id = str(uuid4())
     payload = {"body": "  hello\nthere  ", "client_message_id": message_id}
@@ -66,8 +115,11 @@ def test_send_is_idempotent_and_read_state_is_per_recipient():
     assert first.status_code == 201
     assert retry.status_code == 200
     assert retry.json()["id"] == first.json()["id"]
+    assert MessagingRateLimit.objects.get(user=keeper, scope="direct_send").request_count == 1
     assert first.json()["body"] == payload["body"]
     assert first.json()["sequence"] == 1
+    assert first.json()["conversation_id"] == conversation["id"]
+    assert first.json()["client_message_id"] == message_id
     assert client.get(_url("messages_conversations")).json()["total_unread_count"] == 0
 
     conflict = client.post(
@@ -106,6 +158,7 @@ def test_send_is_idempotent_and_read_state_is_per_recipient():
     assert read.status_code == 200
     assert read.json()["unread_count"] == 0
     assert read.json()["total_unread_count"] == 0
+    assert isinstance(read.json()["revision"], str)
 
     reply = recipient_client.post(
         url,
@@ -114,6 +167,9 @@ def test_send_is_idempotent_and_read_state_is_per_recipient():
     )
     assert reply.status_code == 201
     assert reply.json()["sequence"] == 2
+    summary = recipient_client.get(_url("messages_conversation_detail", conversation_id=conversation["id"])).json()
+    assert summary["latest_message_sender_slug"] == participant.slug
+    assert summary["revision"] == "3"
     assert client.get(_url("messages_conversations")).json()["items"][0]["unread_count"] == 1
 
     backwards = recipient_client.post(
@@ -154,15 +210,80 @@ def test_history_keyset_pages_do_not_skip_messages_and_after_is_oldest_first():
     history_url = _url("messages_history", conversation_id=conversation["id"])
     newest = client.get(history_url, {"limit": 2}).json()
     assert [message["sequence"] for message in newest["items"]] == [4, 5]
+    assert newest["items"] == sorted(newest["items"], key=lambda item: item["sequence"])
+    assert newest["has_more_older"] is True
+    assert newest["has_more_newer"] is False
+    assert newest["next_after_sequence"] == 5
 
-    middle = client.get(history_url, {"limit": 2, "before_cursor": newest["before_cursor"]}).json()
+    middle = client.get(history_url, {"limit": 2, "before": 4}).json()
     assert [message["sequence"] for message in middle["items"]] == [2, 3]
+    assert middle["has_more_older"] is True
+    assert middle["has_more_newer"] is True
+    assert middle["next_after_sequence"] is None
 
-    oldest = client.get(history_url, {"limit": 2, "before_cursor": middle["before_cursor"]}).json()
+    oldest = client.get(history_url, {"limit": 2, "before": 2}).json()
     assert [message["sequence"] for message in oldest["items"]] == [1]
+    assert oldest["has_more_older"] is False
+    assert oldest["has_more_newer"] is True
 
-    newer = client.get(history_url, {"limit": 2, "after_cursor": oldest["after_cursor"]}).json()
+    newer = client.get(history_url, {"limit": 2, "after": 1}).json()
     assert [message["sequence"] for message in newer["items"]] == [2, 3]
+    assert newer["has_more_newer"] is True
+    assert newer["next_after_sequence"] == 3
+
+    final_delta = client.get(history_url, {"limit": 2, "after": 5}).json()
+    assert final_delta["items"] == []
+    assert final_delta["next_after_sequence"] == 5
+    assert final_delta["has_more_newer"] is False
+
+    message_id = str(uuid4())
+    client.post(
+        _url("messages_send", conversation_id=conversation["id"]),
+        data={"body": "message 6", "client_message_id": message_id},
+        content_type="application/json",
+    )
+    next_delta = client.get(history_url, {"limit": 2, "after": final_delta["next_after_sequence"]}).json()
+    assert [message["sequence"] for message in next_delta["items"]] == [6]
+    assert next_delta["items"][0]["client_message_id"] == message_id
+
+    invalid = client.get(history_url, {"before": -1})
+    invalid_text = client.get(history_url, {"after": "not-a-sequence"})
+    both = client.get(history_url, {"before": 1, "after": 0})
+    assert invalid.status_code == 422
+    assert invalid_text.status_code == 422
+    assert both.status_code == 400
+
+
+def test_empty_history_can_poll_from_zero_and_reconcile_optimistic_messages():
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant)
+    client = Client()
+    client.force_login(keeper)
+    conversation = client.post(
+        _url("messages_conversations"),
+        data={"recipient_slug": participant.slug},
+        content_type="application/json",
+    ).json()
+    history_url = _url("messages_history", conversation_id=conversation["id"])
+
+    empty = client.get(history_url).json()
+    assert empty["items"] == []
+    assert empty["next_after_sequence"] == 0
+
+    message_id = str(uuid4())
+    sent = client.post(
+        _url("messages_send", conversation_id=conversation["id"]),
+        data={"body": "first", "client_message_id": message_id},
+        content_type="application/json",
+    ).json()
+    delta = client.get(history_url, {"after": empty["next_after_sequence"]}).json()
+
+    assert delta["items"][0]["id"] == sent["id"]
+    assert delta["items"][0]["client_message_id"] == message_id
+    assert delta["items"][0]["conversation_id"] == conversation["id"]
+    assert delta["next_after_sequence"] == 1
 
 
 def test_inbox_cursor_paginates_deterministically_and_is_search_scoped():

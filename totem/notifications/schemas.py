@@ -1,5 +1,6 @@
 from datetime import datetime
 from enum import Enum
+from typing import Literal
 
 from ninja import Field, Schema
 
@@ -24,3 +25,9 @@ class SessionNotificationPayload(Schema):
     type: NotificationType
     space_slug: str
     session_slug: str
+
+
+class MessageNotificationPayload(Schema):
+    type: Literal["message_received"]
+    conversation_id: str
+    message_id: str

@@ -1,5 +1,5 @@
 import threading
-from queue import Queue
+from queue import Full, Queue
 
 # ParamSpec requires Python 3.10+
 # If using older Python, you might need typing_extensions
@@ -7,6 +7,7 @@ from queue import Queue
 from typing import Any, Callable, Generic, Optional, ParamSpec, TypeVar, Union
 
 from django.conf import settings
+from django.db import close_old_connections
 from sentry_sdk import capture_exception
 
 # Define ParamSpec for capturing the parameters of the function passed to add_task
@@ -85,17 +86,16 @@ class ThreadPool:
                 # self.queue.put(item) # Optional: depends on desired shutdown logic nuances
                 break
             try:
-                # We know item must be an Item instance here due to the check above
-                # Type checkers might need an assertion or cast if strict,
-                # but isinstance check is usually sufficient hint.
-                item()  # Calls Item.__call__
+                close_old_connections()
+                item()
             except Exception as e:
                 if self.error_callback is not None:
-                    # Pass the exception to the error callback
                     self.error_callback(e)
             finally:
-                # Signal that the task pulled from the queue is done
-                self.queue.task_done()
+                try:
+                    close_old_connections()
+                finally:
+                    self.queue.task_done()
 
     # Use P and R defined earlier for the function signature
     def add_task(self, fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> None:
@@ -108,6 +108,15 @@ class ThreadPool:
         # This setting check remains as is
         if settings.TOTEM_ASYNC_WORKER_QUEUE_ENABLED is False:
             self.queue.join()
+
+    def try_add_task(self, fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> bool:
+        """Enqueue a task without waiting; return False if the queue is full."""
+        item_instance: Item[P, R] = Item(fn, *args, **kwargs)
+        try:
+            self.queue.put_nowait(item_instance)
+        except Full:
+            return False
+        return True
 
     def wait_completion(self) -> None:
         """Blocks until all items in the queue have been gotten and processed."""

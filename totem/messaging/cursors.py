@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any
 
 from django.core import signing
 from django.utils import timezone
@@ -19,49 +19,44 @@ class RecipientCursor:
 
 @dataclass(frozen=True)
 class SyncCursor:
-    mode: Literal["bootstrap", "delta"]
     anchor_revision: int
     base_revision: int
     last_revision: int
     last_conversation_pk: int
-    reset: bool
 
 
-def encode_inbox_cursor(*, user_id: int, search: str, activity_at: datetime, conversation_pk: int) -> str:
+def encode_inbox_cursor(
+    *, user_id: int, search: str, activity_at: datetime, conversation_pk: int, revision: int
+) -> str:
     return signing.dumps(
-        {"user_id": user_id, "search": search, "activity_at": activity_at.isoformat(), "pk": conversation_pk},
+        {
+            "user_id": user_id,
+            "search": search,
+            "activity_at": activity_at.isoformat(),
+            "pk": conversation_pk,
+            "revision": revision,
+        },
         salt="totem.messaging.inbox",
     )
 
 
-def decode_inbox_cursor(cursor: str, *, user_id: int, search: str) -> tuple[datetime, int]:
+def decode_inbox_cursor(cursor: str, *, user_id: int, search: str) -> tuple[datetime, int, int]:
     data = _load(cursor, "totem.messaging.inbox")
     try:
         activity_at = datetime.fromisoformat(data["activity_at"])
         conversation_pk = int(data["pk"])
+        revision = int(data["revision"])
     except (KeyError, TypeError, ValueError) as error:
         raise InvalidCursor from error
-    if data.get("user_id") != user_id or data.get("search") != search or not timezone.is_aware(activity_at):
+    if (
+        data.get("user_id") != user_id
+        or data.get("search") != search
+        or not timezone.is_aware(activity_at)
+        or conversation_pk < 1
+        or revision < 0
+    ):
         raise InvalidCursor
-    return activity_at, conversation_pk
-
-
-def encode_message_cursor(*, user_id: int, conversation_id: str, sequence: int) -> str:
-    return signing.dumps(
-        {"user_id": user_id, "conversation_id": conversation_id, "sequence": sequence},
-        salt="totem.messaging.history",
-    )
-
-
-def decode_message_cursor(cursor: str, *, user_id: int, conversation_id: str) -> int:
-    data = _load(cursor, "totem.messaging.history")
-    try:
-        sequence = int(data["sequence"])
-    except (KeyError, TypeError, ValueError) as error:
-        raise InvalidCursor from error
-    if data.get("user_id") != user_id or data.get("conversation_id") != conversation_id or sequence < 1:
-        raise InvalidCursor
-    return sequence
+    return activity_at, conversation_pk, revision
 
 
 def encode_recipient_cursor(
@@ -140,22 +135,18 @@ def decode_session_participant_cursor(
 def encode_sync_cursor(
     *,
     user_id: int,
-    mode: Literal["bootstrap", "delta"],
     anchor_revision: int,
     base_revision: int,
     last_revision: int,
     last_conversation_pk: int,
-    reset: bool,
 ) -> str:
     return signing.dumps(
         {
             "user_id": user_id,
-            "mode": mode,
             "anchor_revision": anchor_revision,
             "base_revision": base_revision,
             "last_revision": last_revision,
             "last_conversation_pk": last_conversation_pk,
-            "reset": reset,
         },
         salt="totem.messaging.sync",
     )
@@ -164,26 +155,21 @@ def encode_sync_cursor(
 def decode_sync_cursor(cursor: str, *, user_id: int) -> SyncCursor:
     data = _load(cursor, "totem.messaging.sync")
     try:
-        mode = data["mode"]
         anchor_revision = int(data["anchor_revision"])
         base_revision = int(data["base_revision"])
         last_revision = int(data["last_revision"])
         last_conversation_pk = int(data["last_conversation_pk"])
-        reset = data["reset"]
     except (KeyError, TypeError, ValueError) as error:
         raise InvalidCursor from error
     if (
         data.get("user_id") != user_id
-        or not isinstance(mode, str)
-        or mode not in {"bootstrap", "delta"}
         or min(anchor_revision, base_revision, last_revision) < 0
         or base_revision > anchor_revision
         or not base_revision < last_revision <= anchor_revision
         or last_conversation_pk < 1
-        or not isinstance(reset, bool)
     ):
         raise InvalidCursor
-    return SyncCursor(mode, anchor_revision, base_revision, last_revision, last_conversation_pk, reset)
+    return SyncCursor(anchor_revision, base_revision, last_revision, last_conversation_pk)
 
 
 def _load(cursor: str, salt: str) -> dict[str, Any]:

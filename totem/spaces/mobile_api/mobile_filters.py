@@ -2,6 +2,7 @@ from django.db.models import Count, F, Prefetch, Q
 from django.urls import reverse
 from django.utils import timezone
 
+from totem.messaging.policy import session_messaging_capabilities
 from totem.spaces.filters import author_circle_count_prefetch, upcoming_sessions_queryset
 from totem.spaces.mobile_api.mobile_schemas import (
     MobileSpaceDetailSchema,
@@ -43,7 +44,13 @@ def upcoming_recommended_sessions(user: User | None, categories: list[str] | Non
     return events.distinct().order_by("start")
 
 
-def session_detail_schema(session: Session, user: User):
+def session_detail_schema(
+    session: Session,
+    user: User,
+    messaging_capabilities: tuple[bool, bool, bool] | None = None,
+):
+    if messaging_capabilities is None:
+        messaging_capabilities = session_messaging_capabilities(user, [session])[session.pk]
     space: Space = session.space
     start = session.start
 
@@ -82,6 +89,9 @@ def session_detail_schema(session: Session, user: User):
         subscribed=subscribed,
         user_timezone=str("UTC"),
         meeting_provider=space.meeting_provider,
+        can_message_keeper=messaging_capabilities[0],
+        can_view_participants=messaging_capabilities[1],
+        can_message_participants=messaging_capabilities[2],
     )
 
 

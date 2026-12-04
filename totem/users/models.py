@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import models, router, transaction
 from django.db.models import (
     BooleanField,
     CharField,
@@ -193,6 +193,13 @@ class User(AdminURLMixin, SluggedModel, AbstractUser):
                 if update_fields is not None:
                     kwargs["update_fields"] = {*update_fields, "email_bounced_at"}
         super().save(*args, **kwargs)
+
+    def delete(self, using: str | None = None, keep_parents: bool = False) -> tuple[int, dict[str, int]]:
+        database = using or router.db_for_write(self.__class__, instance=self)
+        with transaction.atomic(using=database):
+            if self.pk is not None:
+                User.objects.using(database).select_for_update().filter(pk=self.pk).exists()
+            return super().delete(using=database, keep_parents=keep_parents)
 
     def clean(self):
         super().clean()

@@ -27,7 +27,7 @@ from totem.spaces.models import (
 )
 from totem.spaces.tests.factories import SessionFactory, SpaceCategoryFactory, SpaceFactory
 from totem.users.models import User
-from totem.users.tests.factories import UserFactory
+from totem.users.tests.factories import KeeperProfileFactory, UserFactory
 
 
 @pytest.mark.django_db
@@ -207,6 +207,48 @@ class TestMobileApiSpaces:
         data = response.json()
         assert data["slug"] == event.slug
         assert data["space"]["slug"] == space.slug
+        assert data["can_message_keeper"] is False
+        assert data["can_view_participants"] is False
+        assert data["can_message_participants"] is False
+
+    def test_session_detail_exposes_server_messaging_capabilities(self, client_with_user: tuple[Client, User]):
+        client, participant = client_with_user
+        keeper = KeeperProfileFactory().user
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+
+        response = client.get(reverse("mobile-api:session_detail", kwargs={"event_slug": session.slug}))
+
+        assert response.status_code == 200
+        assert response.json()["can_message_keeper"] is True
+        assert response.json()["can_view_participants"] is False
+        assert response.json()["can_message_participants"] is False
+
+    def test_temporary_room_keeper_cannot_manage_session_audience(self, client: Client):
+        keeper = KeeperProfileFactory().user
+        live_keeper = KeeperProfileFactory().user
+        session = SessionFactory(space__author=keeper)
+        from totem.rooms.models import Room
+
+        room = Room.objects.get_or_create_for_session(session)
+        room.keeper = live_keeper.slug
+        room.save()
+        client.force_login(live_keeper)
+
+        data = client.get(reverse("mobile-api:session_detail", kwargs={"event_slug": session.slug})).json()
+
+        assert data["can_view_participants"] is False
+        assert data["can_message_participants"] is False
+
+    def test_keeper_can_manage_session_audience(self, client: Client):
+        keeper = KeeperProfileFactory().user
+        session = SessionFactory(space__author=keeper)
+        client.force_login(keeper)
+
+        data = client.get(reverse("mobile-api:session_detail", kwargs={"event_slug": session.slug})).json()
+
+        assert data["can_view_participants"] is True
+        assert data["can_message_participants"] is True
 
     def test_keeper_can_manage_and_navigate_session_prompts(self, client_with_user: tuple[Client, User]):
         client, keeper = client_with_user
