@@ -511,6 +511,8 @@ def generate_evergreen_space_image(params: EvergreenSpaceImageParams) -> dynimg.
 
     portrait_heading_top = safe_area.top + 12
     landscape_heading_top = safe_area.top + 18
+    # Longer headings extend into the vertical band occupied by carousel arrows.
+    landscape_text_left = 168 if title_lines > 2 else 160
     portrait_footer_bottom = safe_area.bottom + 24
     subtitle_lines = len(subtitle.splitlines()) if subtitle else 0
     story_heading_top = safe_area.top
@@ -532,7 +534,7 @@ def generate_evergreen_space_image(params: EvergreenSpaceImageParams) -> dynimg.
         landscape_heading_top
         + title_size * 1.04 * title_lines
         + (20 + subtitle_font_size * 1.28 * subtitle_lines if subtitle else 0)
-        + 24
+        + 8
     )
     if story and design == "2b":
         name_first_art_top = story_art_top
@@ -551,6 +553,7 @@ def generate_evergreen_space_image(params: EvergreenSpaceImageParams) -> dynimg.
         portrait_heading_top=portrait_heading_top,
         landscape_heading_top=landscape_heading_top,
         landscape_footer_top=landscape_footer_top,
+        landscape_text_left=landscape_text_left,
         story_heading_top=story_heading_top,
         story_art_top=story_art_top,
         story_art_height=art_size[1],

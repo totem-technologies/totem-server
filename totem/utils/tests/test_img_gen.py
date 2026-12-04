@@ -292,6 +292,8 @@ def test_instrumented_production_layout_fits_canvas_and_avoids_feed_overlays():
         text_bounds = {key: value for key, value in bounds.items() if value is not None and key != "photo"}
         assert text_bounds["title"] is not None
         assert text_bounds["keeper"] is not None
+        if name in ("evergreen-2a-landscape", "evergreen-2a-landscape-long-copy", "evergreen-2b-landscape"):
+            assert bounds["cta"][3] - bounds["cta"][1] < 40, (name, bounds["cta"])
         if isinstance(params, img_gen.EvergreenSpaceImageParams):
             if params.subtitle:
                 assert text_bounds["subtitle"] is not None

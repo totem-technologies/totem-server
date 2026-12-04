@@ -74,6 +74,22 @@ def _params() -> list[tuple[str, img_gen.SpaceImageParams | img_gen.EvergreenSpa
     }
     project_assets = Path(img_gen._assets_dir())
     evergreen_variants = {
+        "brief-copy": {
+            **evergreen_values,
+            "author_name": "Kai",
+            "title": "Care",
+            "subtitle": "A place to connect.",
+            "recurring": "Weekly",
+        },
+        "long-copy": {
+            **evergreen_values,
+            "background_path": str(project_assets / "static/images/spaces/test-background.jpg"),
+            "author_name": "A Keeper Supporting Many Communities",
+            "title": "Finding Connection and Mutual Support Through Difficult Life Transitions",
+            "subtitle": "A welcoming space for people who support family, friends, and neighbors through difficult seasons. "
+            * 3,
+            "recurring": "Every other Thursday evening and alternating holiday weeks",
+        },
         "gentle-reset": {
             **evergreen_values,
             "background_path": str(project_assets / "static/images/spaces/default-bg.jpg"),

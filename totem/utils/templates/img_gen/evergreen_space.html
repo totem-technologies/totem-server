@@ -57,9 +57,9 @@ body { width: {{ width }}px; height: {{ height }}px; overflow: hidden; font-fami
 .portrait.name-first .footer { left: {{ safe_left }}px; bottom: {{ portrait_footer_bottom }}px; }
 .portrait.name-first .cta { font-size: 28px; }
 .portrait.name-first .subtitle { max-height: none; }
-.landscape.art-ground .heading { top: {{ landscape_heading_top }}px; left: 168px; right: 690px; }
+.landscape.art-ground .heading { top: {{ landscape_heading_top }}px; left: {{ landscape_text_left }}px; right: 650px; }
 .landscape.art-ground .art { left: {{ landscape_art_left }}px; right: 0; bottom: 0; width: 630px; height: 640px; }
-.landscape.art-ground .footer { left: 168px; right: 690px; top: {{ landscape_footer_top }}px; bottom: auto; align-items: flex-start; flex-direction: column; gap: 12px; }
+.landscape.art-ground .footer { left: {{ landscape_text_left }}px; right: 650px; top: {{ landscape_footer_top }}px; bottom: auto; align-items: flex-start; flex-direction: column; gap: 12px; }
 .landscape.art-ground .identity { max-width: 100%; }
 .landscape.art-ground .identity .avatar { width: 84px; height: 84px; }
 .landscape.art-ground .byline { font-size: 28px; }
@@ -67,12 +67,12 @@ body { width: {{ width }}px; height: {{ height }}px; overflow: hidden; font-fami
 .landscape.art-ground .frequency { font-size: 26px; margin-bottom: 8px; }
 .landscape.art-ground .cta { font-size: 28px; }
 .landscape.art-ground .subtitle { max-height: none; }
-.landscape.name-first .heading { top: {{ landscape_heading_top }}px; left: 168px; right: 690px; }
+.landscape.name-first .heading { top: {{ landscape_heading_top }}px; left: {{ landscape_text_left }}px; right: 660px; }
 .landscape.name-first .heading .identity { margin-top: 16px; }
 .landscape.name-first .art-panel { top: 54px; right: 56px; bottom: 54px; width: 590px; }
 .landscape.name-first .frequency { left: 22px; }
 .landscape.name-first .art-panel .avatar { right: 24px; top: 90px; bottom: auto; }
-.landscape.name-first .footer { left: 168px; bottom: {{ safe_bottom }}px; }
+.landscape.name-first .footer { left: {{ landscape_text_left }}px; right: 660px; bottom: {{ safe_bottom }}px; }
 .landscape.name-first .cta { font-size: 28px; }
 
 .landscape .subtitle { max-height: none; }
