@@ -69,8 +69,6 @@ def detail(request, slug):
         if not space.can_view(request.user):
             raise PermissionDenied
         design = request.GET["social"]
-        if design == "preview":
-            return render(request, "spaces/space_social.html", {"object": space})
         return _space_social_img(space, design, request.GET.get("format", ""), request.GET.get("color", ""))
     session = space.next_session(request.user)
     if not session:

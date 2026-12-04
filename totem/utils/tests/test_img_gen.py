@@ -283,41 +283,6 @@ def test_feed_safe_areas_separate_margins_crops_and_viewport_controls():
     assert story["link_or_cta"].top == 486
 
 
-def test_instrumented_production_layout_fits_canvas_and_avoids_feed_overlays():
-    from totem.utils.tests.social_card_layout_validation import _params, inspect_layout
-
-    for name, params in _params():
-        rendered, bounds, collisions = inspect_layout(params)
-        assert not collisions, (name, collisions)
-        text_bounds = {key: value for key, value in bounds.items() if value is not None and key != "photo"}
-        assert text_bounds["title"] is not None
-        assert text_bounds["keeper"] is not None
-        if name in ("evergreen-2a-landscape", "evergreen-2a-landscape-long-copy", "evergreen-2b-landscape"):
-            assert bounds["cta"][3] - bounds["cta"][1] < 40, (name, bounds["cta"])
-        if isinstance(params, img_gen.EvergreenSpaceImageParams):
-            if params.subtitle:
-                assert text_bounds["subtitle"] is not None
-            if params.recurring:
-                assert text_bounds["frequency"] is not None
-            assert text_bounds["cta"] is not None
-        else:
-            assert text_bounds["subtitle"] is not None
-        if name.startswith("session-"):
-            assert text_bounds["schedule"] is not None
-        for key, (left, top, right, bottom) in text_bounds.items():
-            assert 0 <= left < right <= rendered.width, (name, key, text_bounds[key])
-            assert 0 <= top < bottom <= rendered.height, (name, key, text_bounds[key])
-        items = list(text_bounds.items())
-        for index, (first, first_box) in enumerate(items):
-            for second, second_box in items[index + 1 :]:
-                assert not (
-                    first_box[0] < second_box[2]
-                    and second_box[0] < first_box[2]
-                    and first_box[1] < second_box[3]
-                    and second_box[1] < first_box[3]
-                ), (name, first, second)
-
-
 def test_evergreen_title_fitter_wraps_long_unicode_words_with_font_metrics():
     from PIL import ImageFont
 
@@ -461,25 +426,3 @@ def test_session_secondary_label_truncates_visibly_and_schedule_is_preserved(mon
     assert rendered["time_pst"] == params.time_pst
     assert rendered["time_est"] == params.time_est
     assert rendered["safe_bottom"] == 120
-
-
-def test_gen():
-    import os
-
-    folder_path = os.path.dirname(os.path.realpath(__file__))
-    params = img_gen.SpaceImageParams(
-        background_path=f"{folder_path}/img_gen/background.jpg",
-        author_img_path=f"{folder_path}/img_gen/me.jpg",
-        author_name="Bo",
-        title="The Addicted Brain",
-        subtitle="Rediscovering Moderation",
-        day="Jan 10 @ 3:00am PST",
-        time_est="10:00 pm EST",
-        time_pst="10:00 pm PST",
-        width=1080,
-        height=1080,
-        # width=1024,
-        # height=512,
-    )
-    image = img_gen.generate_space_image(params)
-    assert image

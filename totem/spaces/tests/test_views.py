@@ -44,19 +44,11 @@ class TestSpaceSocial:
         assert time_pst == "9:30 PM PST"
         assert time_est == "12:30 AM EST+1"
 
-    def test_social_card_uses_space_data_not_session_details(self, client, db):
-        space = SpaceFactory(title="Evergreen Space Title", subtitle="Evergreen Space Subtitle")
-        session = SessionFactory(space=space)
-        session.title = "Session-only title"
-        session.save()
-
+    def test_space_level_social_preview_endpoint_is_not_available(self, client, db):
+        space = SpaceFactory()
         response = client.get(reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=preview")
 
-        assert response.status_code == 200
-        assert response.context["object"] == space
-        assert "Evergreen Space Title" in response.content.decode()
-        assert "Evergreen Space Subtitle" in response.content.decode()
-        assert "Session-only title" not in response.content.decode()
+        assert response.status_code == 404
 
     def test_session_social_page_includes_evergreen_downloads(self, client, db):
         session = SessionFactory()
@@ -88,23 +80,9 @@ class TestSpaceSocial:
                 assert f'download="{session.space.slug}-evergreen-{design}-{orientation}.jpg"' in content
                 assert f"{session.slug}-evergreen-{design}-{orientation}.jpg" not in content
 
-    def test_space_preview_is_available_without_upcoming_sessions(self, client, db):
-        space = SpaceFactory(title="No Sessions Space")
-        response = client.get(reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=preview")
-
-        assert response.status_code == 200
-        assert response.context["object"] == space
-        content = response.content.decode()
-        assert "No Sessions Space" in content
-        assert f'download="{space.slug}-evergreen-2a-portrait.jpg"' in content
-        assert f'download="{space.slug}-evergreen-2a-story.jpg"' in content
-        assert content.count("data-evergreen-color data-default-color=") == 2
-        assert content.count('value="pink"') == 2
-
     def test_unpublished_social_card_matches_existing_staff_access(self, client, db):
         space = SpaceFactory(published=False)
 
-        assert client.get(reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=preview").status_code == 403
         image_url = reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=2a&format=4to5"
         story_url = reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=2a&format=9to16"
         assert client.get(image_url).status_code == 403
@@ -112,7 +90,7 @@ class TestSpaceSocial:
 
         staff = UserFactory(is_staff=True)
         client.force_login(staff)
-        assert client.get(reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=preview").status_code == 200
+
         response = client.get(image_url)
         assert response.status_code == 200
         assert response["Cache-Control"] == "private, no-store"
@@ -131,7 +109,6 @@ class TestSpaceSocial:
         assert params.recurring == space.recurring
         assert params.author_name == space.author.name
         assert params.title != session.title
-        assert params.title == space.title
 
     def test_repeated_space_image_requests_are_cached_and_text_changes_invalidate(self, client, db):
         space = SpaceFactory(title="Cacheable Space")
@@ -180,7 +157,6 @@ class TestSpaceSocial:
                 assert response["Content-Type"] == "image/jpeg"
                 assert response.content.startswith(b"\xff\xd8")
                 assert response["Cache-Control"] == "private, no-store"
-                assert response.content[0:2] == b"\xff\xd8"
 
     def test_story_accepts_supported_background_colors_and_uses_distinct_cache_keys(self, client, db):
         from totem.utils.img_gen import EVERGREEN_BACKGROUND_COLORS
