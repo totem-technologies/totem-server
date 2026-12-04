@@ -18,6 +18,18 @@ from .factories import SessionFactory, SpaceFactory
 
 
 class TestSpaceSocial:
+    def test_session_story_image_uses_nine_by_sixteen_canvas(self, client, db):
+        session = SessionFactory()
+        with patch("totem.spaces.views._make_social_img") as generate:
+            generate.return_value.to_jpeg.return_value = b"jpeg"
+            response = client.get(
+                reverse("spaces:session_social_img", kwargs={"session_slug": session.slug, "image_format": "9to16"})
+            )
+
+        assert response.status_code == 200
+        image_size = generate.call_args.args[4]
+        assert (image_size.width, image_size.height) == (1080, 1920)
+
     def test_session_schedule_keeps_pacific_date_and_eastern_next_day_label(self, client, db):
         session = SessionFactory(start=datetime.datetime(2026, 6, 16, 4, 30, tzinfo=datetime.UTC))
         with patch("totem.spaces.views._make_social_img") as generate:
@@ -55,22 +67,24 @@ class TestSpaceSocial:
         assert content.index("Session cards") < content.index(f"{session.slug}-square.jpg")
         assert content.index(f"{session.slug}-tall.jpg") < content.index("Space cards")
         assert content.index("Space cards") < content.index(f"{session.space.slug}-evergreen-2a-portrait.jpg")
-        for image_format, filename in (("square", "square"), ("2to1", "wide"), ("4to5", "tall")):
+        assert "Background" in content
+        for image_format, filename in (("square", "square"), ("2to1", "wide"), ("4to5", "tall"), ("9to16", "story")):
             image_url = reverse(
                 "spaces:session_social_img", kwargs={"session_slug": session.slug, "image_format": image_format}
             )
             assert f'href="{image_url}"' in content
             assert content.count(f'src="{image_url}"') == 1
             assert f'download="{session.slug}-{filename}.jpg"' in content
-        for label in ("Download square", "Download landscape", "Download portrait"):
+        for label in ("Download square", "Download landscape", "Download portrait", "Download Story"):
             assert label in content
         assert content.index("Art as the Ground") < content.index("Name First")
         for design in ("2a", "2b"):
-            for image_format, orientation in (("4to5", "portrait"), ("2to1", "landscape")):
+            for image_format, orientation in (("4to5", "portrait"), ("2to1", "landscape"), ("9to16", "story")):
                 image_url = f"{session.space.get_absolute_url()}?social={design}&format={image_format}"
                 escaped_url = image_url.replace("&", "&amp;")
                 assert escaped_url in content
                 assert content.count(f'src="{escaped_url}"') == 1
+                assert f'download="{session.space.slug}-evergreen-{design}-{orientation}.jpg"' in content
                 assert f'download="{session.space.slug}-evergreen-{design}-{orientation}.jpg"' in content
                 assert f"{session.slug}-evergreen-{design}-{orientation}.jpg" not in content
 
@@ -83,13 +97,18 @@ class TestSpaceSocial:
         content = response.content.decode()
         assert "No Sessions Space" in content
         assert f'download="{space.slug}-evergreen-2a-portrait.jpg"' in content
+        assert f'download="{space.slug}-evergreen-2a-story.jpg"' in content
+        assert content.count("data-evergreen-color data-default-color=") == 2
+        assert content.count('value="pink"') == 2
 
     def test_unpublished_social_card_matches_existing_staff_access(self, client, db):
         space = SpaceFactory(published=False)
 
         assert client.get(reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=preview").status_code == 403
         image_url = reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=2a&format=4to5"
+        story_url = reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=2a&format=9to16"
         assert client.get(image_url).status_code == 403
+        assert client.get(story_url).status_code == 403
 
         staff = UserFactory(is_staff=True)
         client.force_login(staff)
@@ -97,6 +116,7 @@ class TestSpaceSocial:
         response = client.get(image_url)
         assert response.status_code == 200
         assert response["Cache-Control"] == "private, no-store"
+        assert client.get(story_url).status_code == 200
 
     def test_image_uses_space_information(self, client, db):
         space = SpaceFactory(title="Space title", subtitle="Space tagline", recurring="Once a month")
@@ -152,7 +172,7 @@ class TestSpaceSocial:
         space = SpaceFactory(title="Evergreen Space Title")
 
         for design in ("2a", "2b"):
-            for image_format in ("2to1", "4to5"):
+            for image_format in ("2to1", "4to5", "9to16"):
                 response = client.get(
                     reverse("spaces:detail", kwargs={"slug": space.slug}) + f"?social={design}&format={image_format}"
                 )
@@ -160,6 +180,19 @@ class TestSpaceSocial:
                 assert response["Content-Type"] == "image/jpeg"
                 assert response.content.startswith(b"\xff\xd8")
                 assert response["Cache-Control"] == "private, no-store"
+                assert response.content[0:2] == b"\xff\xd8"
+
+    def test_story_accepts_supported_background_colors_and_uses_distinct_cache_keys(self, client, db):
+        from totem.utils.img_gen import EVERGREEN_BACKGROUND_COLORS
+
+        space = SpaceFactory()
+        base = reverse("spaces:detail", kwargs={"slug": space.slug}) + "?social=2a&format=9to16"
+        with patch("totem.spaces.views.generate_evergreen_space_image") as generate:
+            generate.return_value.to_jpeg.return_value = b"jpeg"
+            for color in EVERGREEN_BACKGROUND_COLORS:
+                assert client.get(f"{base}&color={color}").status_code == 200
+            assert generate.call_count == len(EVERGREEN_BACKGROUND_COLORS)
+            assert client.get(f"{base}&color=not-a-color").status_code == 404
 
 
 class TestSpaceDetailView:

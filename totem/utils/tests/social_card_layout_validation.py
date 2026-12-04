@@ -42,7 +42,7 @@ def _debug_css(params: img_gen.SpaceImageParams | img_gen.EvergreenSpaceImagePar
     return css
 
 
-def _measure(image: Image.Image, color: str, tolerance: int = 65) -> tuple[int, int, int, int] | None:
+def _measure(image: Image.Image, color: str, tolerance: int = 25) -> tuple[int, int, int, int] | None:
     rgb = tuple(int(component.strip()) for component in color[4:-1].split(","))
     channels = image.convert("RGB").split()
     mask = Image.new("L", image.size, 255)
@@ -72,6 +72,34 @@ def _params() -> list[tuple[str, img_gen.SpaceImageParams | img_gen.EvergreenSpa
         "subtitle": "The weight of the world feels lighter when we hold it together.",
         "recurring": "Once a month",
     }
+    project_assets = Path(img_gen._assets_dir())
+    evergreen_variants = {
+        "gentle-reset": {
+            **evergreen_values,
+            "background_path": str(project_assets / "static/images/spaces/default-bg.jpg"),
+            "author_name": "Maya Chen",
+            "title": "A Gentle Reset",
+            "subtitle": "A quiet place to pause, connect, and begin again.",
+            "recurring": "Weekly",
+        },
+        "caregivers": {
+            **evergreen_values,
+            "background_path": str(project_assets / "static/images/spaces/test-background.jpg"),
+            "author_name": "Priya Menon, LCSW",
+            "title": "Caregivers Supporting Caregivers",
+            "subtitle": "A welcoming space for people who support family, friends, and neighbors through difficult seasons.",
+            "recurring": "Every other Thursday evening",
+        },
+        "steady-ground": {
+            **evergreen_values,
+            "background_path": str(project_assets / "static/images/spaces/default-bg.jpg"),
+            "author_img_path": "missing-profile.jpg",
+            "author_name": "A Keeper With a Long Community Name",
+            "title": "Finding Steady Ground After a Major Life Change",
+            "subtitle": "Support and understanding while everything is changing.",
+            "recurring": "Twice a month",
+        },
+    }
     short_session_values = {
         **session_values,
         "title": "",
@@ -92,7 +120,12 @@ def _params() -> list[tuple[str, img_gen.SpaceImageParams | img_gen.EvergreenSpa
         "time_est": "2:30 am EST the next day",
     }
     params: list[tuple[str, img_gen.SpaceImageParams | img_gen.EvergreenSpaceImageParams]] = []
-    for name, (width, height) in (("square", (1080, 1080)), ("portrait", (1080, 1350)), ("landscape", (1280, 640))):
+    for name, (width, height) in (
+        ("square", (1080, 1080)),
+        ("portrait", (1080, 1350)),
+        ("landscape", (1280, 640)),
+        ("story", (1080, 1920)),
+    ):
         params.append((f"session-{name}", img_gen.SpaceImageParams(**session_values, width=width, height=height)))
         params.append(
             (f"session-short-{name}", img_gen.SpaceImageParams(**short_session_values, width=width, height=height))
@@ -100,7 +133,36 @@ def _params() -> list[tuple[str, img_gen.SpaceImageParams | img_gen.EvergreenSpa
         params.append(
             (f"session-long-{name}", img_gen.SpaceImageParams(**long_session_values, width=width, height=height))
         )
+    story_variants = {
+        **evergreen_variants,
+        "long-missing": {
+            **evergreen_values,
+            "background_path": "missing-artwork.jpg",
+            "author_img_path": "missing-profile.jpg",
+            "author_name": "A Keeper Name for a Very Long Story Card " * 2,
+            "title": "A very long Space name for a supportive community through difficult life transitions",
+            "subtitle": "A welcoming place for people supporting one another through complicated seasons. " * 8,
+            "recurring": "Every other Thursday evening and alternating holiday weeks",
+        },
+        "optional-content": {**evergreen_values, "subtitle": "", "recurring": ""},
+    }
     for design in ("2a", "2b"):
+        for color in img_gen.EVERGREEN_BACKGROUND_COLORS:
+            params.append(
+                (
+                    f"evergreen-{design}-story-{color}",
+                    img_gen.EvergreenSpaceImageParams(
+                        **evergreen_values, width=1080, height=1920, design=design, background_color=color
+                    ),
+                )
+            )
+        for variant, values in story_variants.items():
+            params.append(
+                (
+                    f"evergreen-{design}-story-{variant}",
+                    img_gen.EvergreenSpaceImageParams(**values, width=1080, height=1920, design=design),
+                )
+            )
         for name, (width, height) in (("portrait", (1080, 1350)), ("landscape", (1280, 640))):
             params.append(
                 (
@@ -108,6 +170,13 @@ def _params() -> list[tuple[str, img_gen.SpaceImageParams | img_gen.EvergreenSpa
                     img_gen.EvergreenSpaceImageParams(**evergreen_values, width=width, height=height, design=design),
                 )
             )
+            for variant, values in evergreen_variants.items():
+                params.append(
+                    (
+                        f"evergreen-{design}-{name}-{variant}",
+                        img_gen.EvergreenSpaceImageParams(**values, width=width, height=height, design=design),
+                    )
+                )
     return params
 
 
@@ -153,9 +222,7 @@ def inspect_layout(
     photo_color = (128, 0, 128)
     image = _render(params, debug=True, photo_color=photo_color)
     bounds = {
-        name: _measure(
-            image, f"rgb{photo_color}" if name == "photo" else color, tolerance=25 if name == "photo" else 65
-        )
+        name: _measure(image, f"rgb{photo_color}" if name == "photo" else color, tolerance=25)
         for name, color in MASKS.items()
     }
     display_width = 360
@@ -163,6 +230,7 @@ def inspect_layout(
     scale_x, scale_y = display_width / params.width, display_height / params.height
     safe_area = safe_area_for(params.width, params.height)
     collisions: dict[str, list[str]] = {}
+    presentations = ("story",) if (params.width, params.height) == (1080, 1920) else ("carousel", "feed", "profile")
     for name, bound in bounds.items():
         if bound is None:
             continue
@@ -170,7 +238,22 @@ def inspect_layout(
         displayed = type(safe_area.content)(
             round(left * scale_x), round(top * scale_y), round(right * scale_x), round(bottom * scale_y)
         )
-        for presentation in ("carousel", "feed", "profile"):
+        if presentations == ("story",):
+            content = safe_area.content
+            display_content = type(content)(
+                round(content.left * scale_x),
+                round(content.top * scale_y),
+                round(content.right * scale_x),
+                round(content.bottom * scale_y),
+            )
+            if (
+                displayed.left < display_content.left
+                or displayed.top < display_content.top
+                or displayed.right > display_content.right
+                or displayed.bottom > display_content.bottom
+            ):
+                collisions[f"story-safe:{name}"] = ["content outside essential-content region"]
+        for presentation in presentations:
             overlays = safe_area.overlay_regions(display_width, display_height, presentation)
             hits = [overlay for overlay, region in overlays.items() if displayed.intersects(region)]
             if hits:
@@ -222,10 +305,11 @@ def generate(output_dir: str | Path) -> Path:
             "overlay_collisions": collisions,
             "content_overlaps": overlap_pairs,
         }
-        for presentation in ("carousel", "feed", "profile"):
+        presentations = ("story",) if (params.width, params.height) == (1080, 1920) else ("carousel", "feed", "profile")
+        for presentation in presentations:
             _preview(original, name, presentation).save(output / f"{name}-{presentation}-overlay.jpg", quality=92)
-        tiles.append((name, _preview(original, name, "carousel")))
-        if params.height >= params.width:
+        tiles.append((name, _preview(original, name, presentations[0])))
+        if params.height >= params.width and (params.width, params.height) != (1080, 1920):
             for ratio, label, size in ((0.75, "3x4", (300, 400)), (1.0, "square", (300, 300))):
                 crop = safe_area_for(params.width, params.height).crop_rect(ratio)
                 original.crop((crop.left, crop.top, crop.right, crop.bottom)).resize(size).save(

@@ -9,68 +9,91 @@
 body { width: {{ width }}px; height: {{ height }}px; overflow: hidden; font-family: 'Montserrat', 'Twemoji COLRv0', sans-serif; color: #262f37; }
 .card { position: relative; width: 100%; height: 100%; overflow: hidden; }
 .title { font-size: {{ title_font_size }}px; line-height: 1.04; letter-spacing: -0.035em; font-weight: 700; overflow-wrap: anywhere; white-space: pre-line; }
-.subtitle { margin-top: 20px; font-size: 29px; line-height: 1.28; font-weight: 500; color: #505963; overflow-wrap: anywhere; white-space: pre-line; }
+.subtitle { margin-top: 20px; font-size: {{ subtitle_font_size }}px; line-height: 1.28; font-weight: 500; color: #505963; overflow-wrap: anywhere; white-space: pre-line; }
 .identity { display: flex; align-items: center; gap: 18px; min-width: 0; }
 .avatar { width: 84px; height: 84px; flex: none; border-radius: 50%; border: 4px solid #f3f1e9; }
 .avatar-fallback { background: #987aa5; }
 .byline { font-size: {{ author_font_size }}px; line-height: 1.15; font-weight: 600; overflow-wrap: anywhere; white-space: pre-line; }
 .org { margin-top: 8px; font-size: 22px; font-weight: 700; }
-.frequency { color: #262f37; font-size: 24px; line-height: 1.2; font-weight: 700; overflow-wrap: anywhere; white-space: pre-line; }
-.cta { font-size: 22px; line-height: 1.2; font-weight: 700; overflow-wrap: anywhere; }
+.frequency { color: #262f37; font-size: {{ frequency_font_size }}px; line-height: 1.2; font-weight: 700; overflow-wrap: anywhere; white-space: pre-line; }
+.cta { font-size: {{ cta_font_size }}px; line-height: 1.2; font-weight: 700; overflow-wrap: anywhere; }
 .art { position: absolute; display: block; }
-/* 2a: yellow art ground; words stay in the quiet upper field and the crop anchors the bottom. */
-.art-ground { background: #f4dc92; }
+/* 2a: yellow art ground; the keeper and action share one aligned footer. */
+.art-ground { background: {{ background_color }}; }
 .art-ground .heading { position: absolute; z-index: 1; top: 72px; left: 72px; right: 72px; }
 .art-ground .art { left: 0; bottom: 190px; width: 100%; height: 500px; }
-.art-ground .identity { position: absolute; z-index: 2; left: 56px; bottom: 40px; max-width: 55%; }
+.art-ground .footer { position: absolute; z-index: 2; left: 56px; right: 56px; bottom: 52px; display: flex; align-items: center; justify-content: space-between; gap: 24px; }
+.art-ground .identity { position: static; max-width: 55%; }
 .art-ground .identity .avatar { width: 112px; height: 112px; }
-.art-ground .footer { position: absolute; right: 56px; bottom: 52px; text-align: right; max-width: 36%; }
+.art-ground .footer-details { max-width: 40%; text-align: right; }
 .art-ground .frequency { margin-bottom: 10px; }
 /* 2b: name-first on cream, with a generous artwork panel and a connected keeper byline. */
-.name-first { background: #f3f1e9; }
+.name-first { background: {{ background_color }}; }
 .name-first .heading { position: absolute; z-index: 1; left: 72px; top: 72px; right: 72px; }
 .name-first .heading .identity { position: static; z-index: auto; margin-top: 18px; }
 .name-first .avatar { display: none; }
 .name-first .byline { font-style: italic; }
 .name-first .identity .org { display: inline; margin-left: 8px; font-size: 22px; }
-.name-first .art-panel { position: absolute; overflow: hidden; background: #f4dc92; border-radius: 12px; }
+.name-first .art-panel { position: absolute; overflow: hidden; background: {{ background_color }}; border-radius: 12px; }
 .name-first .art { width: 100%; height: 100%; }
 .name-first .frequency { position: absolute; z-index: 1; top: 22px; left: 22px; max-width: 400px; padding: 9px 14px; border-radius: 18px; background: #f3f1e9; font-size: 20px; }
 .name-first .art-panel .avatar { display: block; position: absolute; right: 18px; bottom: 18px; width: 96px; height: 96px; }
 .name-first .footer { position: absolute; left: 72px; bottom: 52px; }
 .portrait.art-ground .heading { top: {{ portrait_heading_top }}px; left: {{ safe_left }}px; right: {{ safe_right }}px; }
-.portrait.art-ground .art { bottom: 300px; height: 500px; }
-.portrait.art-ground .identity { left: {{ safe_left }}px; bottom: 180px; max-width: 55%; }
-.portrait.art-ground .footer { right: {{ safe_right }}px; bottom: 180px; max-width: 34%; }
-.portrait.art-ground .identity { max-width: 360px; }
-.portrait.art-ground .identity .avatar { width: 118px; height: 118px; }
-.portrait.art-ground .byline { font-size: 24px; }
-.portrait.art-ground .footer { max-width: 320px; }
-.portrait.art-ground .subtitle { max-height: 116px; }
+.portrait.art-ground .art { bottom: 264px; height: 530px; }
+.portrait.art-ground .footer { left: {{ safe_left }}px; right: {{ safe_right }}px; bottom: {{ portrait_footer_bottom }}px; }
+.portrait.art-ground .identity { max-width: 52%; }
+.portrait.art-ground .identity .avatar { width: 104px; height: 104px; }
+.portrait.art-ground .byline { font-size: 26px; }
+.portrait.art-ground .footer-details { max-width: 43%; }
+.portrait.art-ground .frequency { font-size: 28px; }
+.portrait.art-ground .cta { font-size: 26px; }
+.portrait.art-ground .subtitle { max-height: none; }
 .portrait.name-first .heading { top: {{ portrait_heading_top }}px; left: {{ safe_left }}px; right: {{ safe_right }}px; }
 .portrait.name-first .heading .identity { margin-top: 18px; }
-
-.portrait.name-first .art-panel { left: 48px; right: 48px; top: 630px; bottom: 220px; }
-.portrait.name-first .frequency { left: {{ safe_left }}px; top: auto; bottom: 22px; }
-.portrait.name-first .footer { left: {{ safe_left }}px; bottom: 180px; }
-
-.portrait.name-first .subtitle { max-height: 120px; }
-.landscape.art-ground .heading { top: 144px; left: 168px; right: 690px; }
-.landscape.art-ground .art { left: 650px; right: 0; bottom: 0; width: 630px; height: 640px; }
-.landscape.art-ground .identity { left: 168px; bottom: {{ edge_bottom }}px; max-width: 250px; }
-.landscape.art-ground .footer { left: 450px; right: auto; top: auto; bottom: {{ edge_bottom }}px; text-align: left; max-width: 180px; }
-.landscape.art-ground .frequency { font-size: 16px; }
-.landscape.art-ground .cta { font-size: 16px; }
-.landscape.art-ground .identity .avatar { width: 90px; height: 90px; }
-.landscape.art-ground .subtitle { max-height: 80px; }
-.landscape.name-first .heading { top: 144px; left: 168px; right: 690px; }
+.portrait.name-first .art-panel { left: 48px; right: 48px; top: {{ name_first_art_top }}px; bottom: 200px; }
+.portrait.name-first .art-panel .avatar { right: 24px; bottom: 24px; }
+.portrait.name-first .frequency { left: 12px; top: auto; bottom: 22px; }
+.portrait.name-first .footer { left: {{ safe_left }}px; bottom: {{ portrait_footer_bottom }}px; }
+.portrait.name-first .cta { font-size: 28px; }
+.portrait.name-first .subtitle { max-height: none; }
+.landscape.art-ground .heading { top: {{ landscape_heading_top }}px; left: 168px; right: 690px; }
+.landscape.art-ground .art { left: {{ landscape_art_left }}px; right: 0; bottom: 0; width: 630px; height: 640px; }
+.landscape.art-ground .footer { left: 168px; right: 690px; top: {{ landscape_footer_top }}px; bottom: auto; align-items: flex-start; flex-direction: column; gap: 12px; }
+.landscape.art-ground .identity { max-width: 100%; }
+.landscape.art-ground .identity .avatar { width: 84px; height: 84px; }
+.landscape.art-ground .byline { font-size: 28px; }
+.landscape.art-ground .footer-details { max-width: 100%; text-align: left; }
+.landscape.art-ground .frequency { font-size: 26px; margin-bottom: 8px; }
+.landscape.art-ground .cta { font-size: 28px; }
+.landscape.art-ground .subtitle { max-height: none; }
+.landscape.name-first .heading { top: {{ landscape_heading_top }}px; left: 168px; right: 690px; }
 .landscape.name-first .heading .identity { margin-top: 16px; }
 .landscape.name-first .art-panel { top: 54px; right: 56px; bottom: 54px; width: 590px; }
 .landscape.name-first .frequency { left: 22px; }
-.landscape.name-first .art-panel .avatar { right: 140px; bottom: 180px; }
-.landscape.name-first .footer { left: 168px; bottom: {{ edge_bottom }}px; }
+.landscape.name-first .art-panel .avatar { right: 24px; top: 90px; bottom: auto; }
+.landscape.name-first .footer { left: 168px; bottom: {{ safe_bottom }}px; }
+.landscape.name-first .cta { font-size: 28px; }
 
-.landscape .subtitle { font-size: 24px; max-height: 64px; }
+.landscape .subtitle { max-height: none; }
+.story.art-ground .heading { top: {{ story_heading_top }}px; left: {{ safe_left }}px; right: {{ safe_right }}px; }
+.story.art-ground .art { left: 0; top: {{ story_art_top }}px; bottom: auto; width: 100%; height: {{ story_art_height }}px; }
+.story.art-ground .footer { left: {{ safe_left }}px; right: {{ safe_right }}px; top: {{ story_footer_top }}px; bottom: auto; height: {{ story_footer_height }}px; padding: 0; align-items: center; gap: 24px; background: transparent; }
+.story.art-ground .identity { max-width: 52%; }
+.story.art-ground .identity .avatar { width: 88px; height: 88px; }
+.story.art-ground .byline { font-size: 30px; }
+.story.art-ground .footer-details { max-width: 44%; text-align: right; }
+.story.art-ground .frequency { font-size: 28px; margin-bottom: 8px; }
+.story.art-ground .cta { font-size: 26px; }
+.story.name-first .heading { top: {{ story_heading_top }}px; left: {{ safe_left }}px; right: {{ safe_right }}px; }
+.story.name-first .heading .identity { margin-top: 18px; }
+.story.name-first .art-panel { left: {{ safe_left }}px; right: {{ safe_right }}px; top: {{ name_first_art_top }}px; bottom: 65px; }
+.story.name-first .art-panel .avatar { right: 24px; top: 24px; bottom: auto; }
+.story.name-first .frequency { left: {{ safe_left }}px; top: {{ story_footer_top }}px; max-width: 700px; }
+.story.name-first .footer { z-index: 2; left: {{ safe_left }}px; right: {{ safe_right }}px; top: {{ story_footer_top }}px; bottom: auto; height: {{ story_footer_height }}px; padding: 0; background: transparent; }
+.story.name-first .footer .cta { position: absolute; left: 0; bottom: 0; }
+.story.name-first .frequency { position: absolute; left: 0; top: 0; }
+.story.name-first .cta { font-size: 28px; }
 {% endlocalize %}
 </style>
 </head>
@@ -79,15 +102,17 @@ body { width: {{ width }}px; height: {{ height }}px; overflow: hidden; font-fami
     <div class="heading">
         <div class="title">{{ title }}</div>
         {% if subtitle %}<div class="subtitle">{{ subtitle }}</div>{% endif %}
-        {% if design == '2b' %}<div class="identity"><div class="byline">with {{ author_name }} <span class="org">@ totem.org</span></div></div>{% endif %}
+        {% if design == '2b' %}<div class="identity"><div class="byline">{{ author_name }}</div></div>{% endif %}
     </div>
     {% if design == '2a' %}
     {% if art_src %}<img class="art" src="{{ art_src }}" />{% else %}<div class="art art-ground"></div>{% endif %}
-    <div class="identity">{% if avatar_crop_src %}<img class="avatar" src="{{ avatar_crop_src }}" />{% else %}<div class="avatar avatar-fallback"></div>{% endif %}<div class="byline">with {{ author_name }}</div></div>
-    <div class="footer">{% if recurring %}<div class="frequency">{{ recurring }}</div>{% endif %}<div class="cta">Find your people at totem.org</div></div>
+    <div class="footer">
+        <div class="identity">{% if avatar_crop_src %}<img class="avatar" src="{{ avatar_crop_src }}" />{% else %}<div class="avatar avatar-fallback"></div>{% endif %}<div class="byline">{{ author_name }}</div></div>
+        <div class="footer-details">{% if recurring %}<div class="frequency">{{ recurring }}</div>{% endif %}<div class="cta">Find your people at totem.org</div></div>
+    </div>
     {% else %}
-    <div class="art-panel">{% if art_src %}<img class="art" src="{{ art_src }}" />{% endif %}{% if recurring %}<div class="frequency">{{ recurring }}</div>{% endif %}{% if avatar_crop_src %}<img class="avatar" src="{{ avatar_crop_src }}" />{% else %}<div class="avatar avatar-fallback"></div>{% endif %}</div>
-    <div class="footer"><div class="cta">Find your people at totem.org</div></div>
+    <div class="art-panel">{% if art_src %}<img class="art" src="{{ art_src }}" />{% endif %}{% if not story and recurring %}<div class="frequency">{{ recurring }}</div>{% endif %}{% if avatar_crop_src %}<img class="avatar" src="{{ avatar_crop_src }}" />{% else %}<div class="avatar avatar-fallback"></div>{% endif %}</div>
+    <div class="footer">{% if story and recurring %}<div class="frequency">{{ recurring }}</div>{% endif %}<div class="cta">Find your people at totem.org</div></div>
     {% endif %}
 </div>
 </body>

@@ -25,6 +25,13 @@ from typing_extensions import override
 
 from .evergreen_safe_areas import safe_area_for
 
+EVERGREEN_BACKGROUND_COLORS = {
+    "cream": "#f3f1e9",
+    "yellow": "#f4dc92",
+    "pink": "#d999aa",
+}
+EVERGREEN_DEFAULT_COLORS = {"2a": "yellow", "2b": "cream"}
+
 
 def _generate_hash(data: dict[str, Any], version: int = 1) -> int:  # pyright: ignore[reportExplicitAny]
     sha256_hash = hashlib.sha256()
@@ -77,6 +84,7 @@ class EvergreenSpaceImageParams:
     width: int
     height: int
     design: str
+    background_color: str = ""
 
     @override
     def __hash__(self):
@@ -145,6 +153,7 @@ def _space_html(params: SpaceImageParams) -> str:
     safe_area = safe_area_for(params.width, params.height)
     layout_content = safe_area.layout_content
     square = params.width == params.height
+    story = (params.width, params.height) == (1080, 1920)
     portrait = params.height >= params.width
     content_width = layout_content.right - layout_content.left
     square_text_inset = 90 if square else 0
@@ -233,7 +242,9 @@ def _space_html(params: SpaceImageParams) -> str:
         **safe_context,
         background_src=_prepared_image(params.background_path, (art_width, art_max_height), (0.5, 0.5)),
         avatar_src=_prepared_image(params.author_img_path, (128, 128), (0.5, 0.5)),
-        canvas="portrait"
+        canvas="story"
+        if story
+        else "portrait"
         if params.height > params.width
         else "square"
         if params.height == params.width
@@ -431,67 +442,144 @@ def _fit_title(
 
 
 def generate_evergreen_space_image(params: EvergreenSpaceImageParams) -> dynimg.Image:
-    portrait = params.height > params.width
+    story = (params.width, params.height) == (1080, 1920)
+    portrait = params.height > params.width and not story
     design = params.design if params.design in ("2a", "2b") else "2a"
     safe_area = safe_area_for(params.width, params.height)
-    title_width = 960 if portrait else 420
-    title_height = (270 if design == "2a" else 220) if portrait else 170
-    title_size, title_lines = _fit_title(params.title, title_width, title_height, 112 if portrait else 68)
-    art_size = {
-        (True, "2a"): (1080, 500),
-        (True, "2b"): (984, 500),
-        (False, "2a"): (630, 640),
-        (False, "2b"): (590, 532),
-    }[(portrait, design)]
-    ctx = _base_context(params)
-    if design == "2a":
+    if story:
+        canvas = "story"
+        title_width = 950
+    elif portrait:
+        canvas = "portrait"
+        title_width = 960
+    else:
+        canvas = "landscape"
+        title_width = 420
+    if story:
+        title_height, max_title_size, min_title_size = 300, 102, 44
+    elif portrait:
+        title_height = 270 if design == "2a" else 220
+        max_title_size, min_title_size = 112, 18
+    else:
+        title_height, max_title_size, min_title_size = 150, 68, 18
+    title_size, title_lines = _fit_title(
+        params.title, title_width, title_height, max_title_size, min_size=min_title_size
+    )
+
+    if story:
+        subtitle_width = 950
+        author_width = 380 if design == "2a" else 950
+        frequency_width = 390 if design == "2a" else 460
+        author_font_size = 30
+        frequency_font_size = 28 if design == "2a" else 20
+        cta_font_size = 26
+        subtitle_max_lines = 3
+        subtitle_font_size = 32
+    elif design == "2a":
         subtitle_width = 960 if portrait else 420
-        author_width = 224 if portrait else 142
-        frequency_width = 320 if portrait else 180
+        author_width = 360 if portrait else 420
+        frequency_width = 420
+        author_font_size = 26 if portrait else 28
+        frequency_font_size = 28 if portrait else 26
+        cta_font_size = 26 if portrait else 28
+        subtitle_max_lines = 3
+        subtitle_font_size = 29 if portrait else 24
     else:
         subtitle_width = 960 if portrait else 420
         author_width = 700 if portrait else 370
-        frequency_width = 372 if portrait else 372
-    subtitle = _truncate_to_lines(
-        params.subtitle,
-        subtitle_width,
-        2 if not portrait or design == "2b" else 3,
-        29 if portrait else 24,
-        weight=500,
+        frequency_width = 372
+        author_font_size = 34 if portrait else 26
+        frequency_font_size = 20
+        cta_font_size = 28
+        subtitle_max_lines = 2 if portrait else 3
+        subtitle_font_size = 29 if portrait else 24
+    subtitle = _truncate_to_lines(params.subtitle, subtitle_width, subtitle_max_lines, subtitle_font_size, weight=500)
+    subtitle = _wrapped_text(subtitle, subtitle_font_size, subtitle_width, weight=500)
+    author_label = f"with {params.author_name}"
+    if story:
+        author_label = _truncate_to_lines(author_label, author_width, 2, author_font_size, weight=600)
+    author_size, author_lines = _fit_text(
+        author_label, author_width, author_font_size * 2 * 1.15, author_font_size, weight=600, line_height=1.15
     )
-    author_name = _truncate_to_lines(
-        params.author_name,
-        author_width,
-        2,
-        24 if design == "2a" and portrait else 23 if not portrait else 34,
-        weight=600,
-    )
+    author_label = _truncate_to_lines(author_label, author_width, 2, author_size, weight=600)
+    author_label = _wrapped_text(author_label, author_size, author_width, weight=600)
     recurring = (
-        _truncate_to_lines(
-            params.recurring, frequency_width, 2, 20 if design == "2b" else 24 if portrait else 16, weight=700
-        )
+        _truncate_to_lines(params.recurring, frequency_width, 2, frequency_font_size, weight=700)
         if params.recurring
         else ""
     )
+
+    portrait_heading_top = safe_area.top + 12
+    landscape_heading_top = safe_area.top + 18
+    portrait_footer_bottom = safe_area.bottom + 24
+    subtitle_lines = len(subtitle.splitlines()) if subtitle else 0
+    story_heading_top = safe_area.top
+    story_heading_height = title_size * 1.04 * title_lines
+    if subtitle:
+        story_heading_height += 20 + subtitle_font_size * 1.28 * subtitle_lines
+    if design == "2b":
+        story_heading_height += 18 + author_size * 1.15 * author_lines
+    story_footer_height = 104 if design == "2a" else 84
+    story_footer_top = round(story_heading_top + story_heading_height + 24)
+    story_art_top = round(story_footer_top + story_footer_height + 24)
+    if story:
+        art_size = (1080 if design == "2a" else 950, params.height - story_art_top)
+    elif portrait:
+        art_size = (1080, 500) if design == "2a" else (984, 500)
+    else:
+        art_size = (630, 640) if design == "2a" else (590, 532)
+    landscape_footer_top = round(
+        landscape_heading_top
+        + title_size * 1.04 * title_lines
+        + (20 + subtitle_font_size * 1.28 * subtitle_lines if subtitle else 0)
+        + 24
+    )
+    if story and design == "2b":
+        name_first_art_top = story_art_top
+    elif portrait and design == "2b":
+        heading_height = title_size * 1.04 * title_lines
+        if subtitle:
+            heading_height += 20 + subtitle_font_size * 1.28 * subtitle_lines
+        heading_height += 18 + author_size * 1.15 * author_lines
+        name_first_art_top = round(portrait_heading_top + heading_height + 28)
+    else:
+        name_first_art_top = 0
+
+    ctx = _base_context(params)
     ctx.update(
         **safe_area.template_context(),
-        portrait_heading_top=safe_area.top + 12,
+        portrait_heading_top=portrait_heading_top,
+        landscape_heading_top=landscape_heading_top,
+        landscape_footer_top=landscape_footer_top,
+        story_heading_top=story_heading_top,
+        story_art_top=story_art_top,
+        story_art_height=art_size[1],
+        story_footer_top=story_footer_top,
+        story_footer_height=story_footer_height,
+        portrait_footer_bottom=portrait_footer_bottom,
+        name_first_art_top=name_first_art_top,
+        landscape_art_left=650,
         title=_wrapped_text(params.title, title_size, title_width, letter_spacing_em=-0.035),
-        subtitle=_wrapped_text(subtitle, 29 if portrait else 24, subtitle_width, weight=500),
+        subtitle=subtitle,
+        subtitle_font_size=subtitle_font_size,
         recurring=recurring,
-        author_name=_wrapped_text(
-            author_name, 24 if design == "2a" and portrait else 23 if not portrait else 34, author_width, weight=600
-        ),
+        author_name=author_label,
         design=design,
-        canvas="portrait" if portrait else "landscape",
+        canvas=canvas,
         portrait=portrait,
+        story=story,
+        background_color=EVERGREEN_BACKGROUND_COLORS.get(
+            params.background_color, EVERGREEN_BACKGROUND_COLORS[EVERGREEN_DEFAULT_COLORS[design]]
+        ),
         title_font_size=title_size,
         title_lines=title_lines,
         title_width=title_width,
         title_height=title_height,
         art_src=_prepared_image(params.background_path, art_size, (0.5, 0.62)),
         avatar_crop_src=_prepared_image(params.author_img_path, (180, 180), (0.5, 0.5)),
-        author_font_size=34 if portrait else 23,
+        author_font_size=author_size,
+        frequency_font_size=frequency_font_size,
+        cta_font_size=cta_font_size,
     )
     html = render_to_string("img_gen/evergreen_space.html", ctx)
     return _render(html, params.width, params.height)

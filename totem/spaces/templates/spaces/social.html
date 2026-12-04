@@ -55,6 +55,20 @@
             download="{{ session.slug }}-tall.jpg"
             href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="4to5" %}">Download portrait</a>
         </div>
+        <div>
+          <h3 class="mb-3 text-base font-semibold leading-snug text-tslate">Instagram Story (9:16)</h3>
+          <img
+            class="h-auto w-full border"
+            src="{% url 'spaces:session_social_img' session_slug=session.slug image_format="9to16" %}"
+            alt="Instagram Story session card preview"
+            loading="lazy"
+            decoding="async" />
+          <a
+            class="mt-3 inline-flex rounded bg-tslate px-4 py-2 font-semibold text-white"
+            aria-label="Download Instagram Story session card"
+            download="{{ session.slug }}-story.jpg"
+            href="{% url 'spaces:session_social_img' session_slug=session.slug image_format="9to16" %}">Download Story</a>
+        </div>
       </div>
     </section>
     <section class="mt-12" aria-labelledby="space-cards">

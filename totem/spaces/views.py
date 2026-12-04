@@ -19,6 +19,8 @@ from totem.users import analytics
 from totem.users.models import User
 from totem.utils.hash import basic_hash
 from totem.utils.img_gen import (
+    EVERGREEN_BACKGROUND_COLORS,
+    EVERGREEN_DEFAULT_COLORS,
     EvergreenSpaceImageParams,
     SpaceImageParams,
     generate_evergreen_space_image,
@@ -69,7 +71,7 @@ def detail(request, slug):
         design = request.GET["social"]
         if design == "preview":
             return render(request, "spaces/space_social.html", {"object": space})
-        return _space_social_img(space, design, request.GET.get("format", ""))
+        return _space_social_img(space, design, request.GET.get("format", ""), request.GET.get("color", ""))
     session = space.next_session(request.user)
     if not session:
         return _space_detail(request, request.user, space, session)
@@ -260,6 +262,7 @@ def _evergreen_image_cache_key(space: Space, params: EvergreenSpaceImageParams) 
         params.subtitle,
         params.recurring,
         params.author_name,
+        params.background_color,
         space.image.name if space.image else "",
         space.author.profile_image.name if space.author.profile_image else "",
         os.stat(template_path).st_mtime_ns,
@@ -273,9 +276,10 @@ def _evergreen_image_cache_key(space: Space, params: EvergreenSpaceImageParams) 
     return f"evergreen-space-image:{digest}"
 
 
-def _space_social_img(space: Space, design: str, image_format: str) -> HttpResponse:
-    sizes = {"2to1": (1280, 640), "4to5": (1080, 1350)}
-    if design not in ("2a", "2b") or image_format not in sizes:
+def _space_social_img(space: Space, design: str, image_format: str, color: str = "") -> HttpResponse:
+    sizes = {"2to1": (1280, 640), "4to5": (1080, 1350), "9to16": (1080, 1920)}
+    color = color or EVERGREEN_DEFAULT_COLORS.get(design, "")
+    if design not in ("2a", "2b") or image_format not in sizes or color not in EVERGREEN_BACKGROUND_COLORS:
         raise Http404
     background = f"{settings.BASE_DIR}/totem/static/images/spaces/default-bg.jpg"
     if space.image:
@@ -298,6 +302,7 @@ def _space_social_img(space: Space, design: str, image_format: str) -> HttpRespo
         width=width,
         height=height,
         design=design,
+        background_color=color,
     )
     jpeg = cache.get_or_set(
         _evergreen_image_cache_key(space, params),
@@ -344,6 +349,7 @@ def session_social_img(request: HttpRequest, session_slug: str, image_format: st
         "square": SocialImage(height=1080, width=1080),
         "2to1": SocialImage(width=1280, height=640),
         "4to5": SocialImage(width=1080, height=1350),
+        "9to16": SocialImage(width=1080, height=1920),
     }.get(image_format)
     if not image_size:
         raise Http404

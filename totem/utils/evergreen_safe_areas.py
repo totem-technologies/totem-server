@@ -64,7 +64,19 @@ class CardSafeArea:
     def overlay_regions(
         self, display_width: int, display_height: int, presentation: str = "carousel"
     ) -> dict[str, Rect]:
-        """Model one feed presentation using fixed display-pixel control sizes."""
+        """Model interface controls at rendered display dimensions."""
+        if presentation == "story":
+            edge = 8
+            return {
+                "progress": Rect(edge, edge, display_width - edge, edge + 4),
+                "profile_and_menu": Rect(edge, 20, display_width - edge, 58),
+                "music_attribution": Rect(edge, display_height - 176, display_width - 58, display_height - 136),
+                "story_actions": Rect(
+                    display_width - 48, display_height - 200, display_width - edge, display_height - 90
+                ),
+                "link_or_cta": Rect(edge, display_height - 154, display_width - edge, display_height - 106),
+                "reply_and_reactions": Rect(edge, display_height - 74, display_width - edge, display_height - edge),
+            }
         edge = 10
         if presentation == "carousel":
             arrow = 36
@@ -114,12 +126,15 @@ CARD_SAFE_AREAS = {
     (1280, 640): CardSafeArea(1280, 640, left=60, top=120, right=60, bottom=120, crop_ratios=(1.91,)),
 }
 
-# Story is described separately from feed formats; image generation does not
-# currently expose Story exports.
-STORY_SAFE_AREA = CardSafeArea(1080, 1920, left=60, top=180, right=60, bottom=260, crop_ratios=(9 / 16,))
+# Meta's Instagram Stories image-ad guide recommends keeping important creative out of
+# the top 14%, bottom 35%, and 6% at each side. Organic Story UI varies by client/account.
+# https://www.facebook.com/business/ads-guide/image/instagram-story
+STORY_SAFE_AREA = CardSafeArea(1080, 1920, left=65, top=270, right=65, bottom=672, crop_ratios=(9 / 16,))
 
 
 def safe_area_for(width: int, height: int) -> CardSafeArea:
+    if (width, height) == (STORY_SAFE_AREA.width, STORY_SAFE_AREA.height):
+        return STORY_SAFE_AREA
     try:
         return CARD_SAFE_AREAS[(width, height)]
     except KeyError as error:
