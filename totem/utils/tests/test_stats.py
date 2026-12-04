@@ -3,7 +3,6 @@ from datetime import timezone as dt_timezone
 
 import pytest
 
-from totem.rooms.models import AdmissionEvent, SessionAdmission
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.tests.factories import UserFactory
 from totem.utils.stats import DateRange, compute_session_stats
@@ -21,7 +20,6 @@ def test_session_stats_count_distinct_joined_users_per_session():
     first.record_join(first_participant)
     first.record_join(second_participant)
     second.record_join(first_participant)
-    SessionAdmission.objects.create(session=first, user=first_participant, event=AdmissionEvent.JOINED)
 
     stats = compute_session_stats(
         date_range=DateRange(

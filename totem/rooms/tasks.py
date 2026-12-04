@@ -3,10 +3,10 @@ from datetime import timedelta
 
 from django.utils import timezone
 
-from totem.rooms.livekit import get_connected_participants, publish_state
+from totem.rooms.livekit import get_connected_participants
 from totem.rooms.models import Room
 from totem.rooms.schemas import EndReason, EndRoomEvent, RoomStatus
-from totem.rooms.state_machine import apply_event
+from totem.rooms.state_machine import apply_event, publish_latest_state
 from totem.spaces.models import Session
 from totem.users.models import User
 
@@ -24,7 +24,7 @@ def _end_session(session: Session, connected_participants: set[str]):
             else:
                 reason = EndReason.ROOM_EMPTY
 
-            state = apply_event(
+            apply_event(
                 session_slug=session.slug,
                 actor=keeper.slug,
                 event=EndRoomEvent(reason=reason),
@@ -35,7 +35,7 @@ def _end_session(session: Session, connected_participants: set[str]):
             logging.exception("Failed to end room for session %s", session.slug)
         else:
             try:
-                publish_state(session.slug, state)
+                publish_latest_state(session.slug)
             except Exception:
                 logging.exception("Failed to publish room state for session %s", session.slug)
 

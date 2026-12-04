@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from uuid import UUID, uuid4
 
 from django.db import transaction
 from django.http import HttpRequest
@@ -32,11 +31,10 @@ from .livekit import (
     mute_all_participants,
     mute_participant,
     participant_has_access,
-    publish_state,
     remove_participant,
     sync_participant_permissions,
 )
-from .models import AdmissionDecision, Room
+from .models import AdmissionEvent, Room, SessionAdmission
 from .schemas import (
     AcceptStickEvent,
     AdmissionAction,
@@ -59,13 +57,29 @@ from .schemas import (
     StartRoomEvent,
     TransitionError,
 )
-from .state_machine import apply_event, prune_participant
+from .state_machine import apply_event, prune_participant, publish_latest_state
 
 # rooms.schemas loads before Django's model registry is ready.
 AdmissionEntry.model_rebuild(_types_namespace={"PublicUserSchema": PublicUserSchema})
 
 router = Router(tags=["rooms"])
 logger = logging.getLogger(__name__)
+
+
+def _admission_revision(session_id: int) -> int:
+    return (
+        SessionAdmission.objects.filter(session_id=session_id).order_by("-pk").values_list("pk", flat=True).first() or 0
+    )
+
+
+def _room_state(room: Room, state: RoomState | None = None) -> RoomState:
+    state = state or room.to_state()
+    return state.model_copy(
+        update={
+            "approval_required": room.approval_required,
+            "admission_revision": _admission_revision(room.session_id),
+        }
+    )
 
 
 def _livekit_error_response(error: LiveKitConfigurationError | LiveKitPermissionError) -> Status[RoomErrorResponse]:
@@ -134,10 +148,13 @@ def post_event(
                 connected = None
 
         state = apply_event(session_slug, actor, body.event, body.last_seen_version, connected)
+        updated_room = Room.objects.for_session(session_slug).first()
+        if updated_room is not None:
+            state = _room_state(updated_room, state)
 
         # Side effects outside the DB transaction — best-effort.
         # If these fail, clients will catch up via polling.
-        publish_state(session_slug, state)
+        publish_latest_state(session_slug)
 
         try:
             match body.event:
@@ -158,7 +175,7 @@ def post_event(
             if room and room.session.space.meeting_provider == Space.MeetingProviderChoices.LIVEKIT:
                 admission.remove_revoked(session_slug, user, slug, RemoveReason.BAN)
             else:
-                remove_participant(session_slug, slug, reason=RemoveReason.BAN)
+                remove_participant(session_slug, slug, admission_state="blocked")
 
         return Status(200, state)
     except TransitionError as error:
@@ -198,7 +215,7 @@ def get_state(request: HttpRequest, session_slug: str) -> Status[RoomState] | St
             ),
         )
 
-    return Status(200, room.to_state())
+    return Status(200, _room_state(room))
 
 
 @router.post(
@@ -216,12 +233,15 @@ def reconcile_room(request: HttpRequest, session_slug: str) -> Status[RoomState]
         room = admission.require_room_keeper(session_slug, user)
         connected = admission.connected_admitted(room.session)
         if not connected:
-            return Status(200, room.to_state())
+            return Status(200, _room_state(room))
 
         state = apply_event(session_slug, user.slug, EmptyRoomEvent(), None, connected)
+        updated_room = Room.objects.for_session(session_slug).first()
+        if updated_room is not None:
+            state = _room_state(updated_room, state)
 
         # Side effect outside the DB transaction — best-effort.
-        publish_state(session_slug, state)
+        publish_latest_state(session_slug)
         return Status(200, state)
     except TransitionError as error:
         return RoomErrorResponse(code=error.code, message=error.message, detail=error.detail).as_http_response()
@@ -253,12 +273,14 @@ def join_room(
             room = getattr(session, "room", None)
             if room and room.status == RoomStatus.ENDED and not session.cancelled:
                 raise TransitionError(ErrorCode.ROOM_ALREADY_ENDED, "This session has ended")
+            if not user.is_authenticated:
+                admission.require_eligible(session, user)
             if not session.can_join(user):
                 admission.require_eligible(session, user)
                 raise TransitionError(ErrorCode.NOT_JOINABLE, "Session is not joinable at this time")
 
             entry = admission.admission_for(session, user)
-            decision = entry.decision if entry else AdmissionDecision.NONE
+            decision = entry.decision if entry else ""
             admission.require_eligible(session, user, decision)
             now = timezone.now()
             admitted = admission.is_admitted(session, user, decision)
@@ -276,19 +298,21 @@ def join_room(
             session.room = room
             if not admitted:
                 changed = False
-                if not deadline:
-                    request_id = uuid4()
-                    admission.append_event(
-                        session, user, admission.AdmissionEvent.REQUESTED, request_id, actor=user.slug
+                needs_reapproval = (
+                    decision == AdmissionEvent.REVOKED
+                    and entry is not None
+                    and entry.authorization is not None
+                    and (
+                        entry.action is None
+                        or entry.action.event != AdmissionEvent.REQUESTED
+                        or entry.action.pk < entry.authorization.pk
                     )
-                    decision = entry.decision if entry else AdmissionDecision.NONE
+                )
+                if (not deadline or needs_reapproval) and (room.approval_required or needs_reapproval):
+                    admission.append_event(session, user, AdmissionEvent.REQUESTED, user.slug)
                     changed = True
-                else:
-                    request_id = entry.request_id
-                if not room.approval_required and decision == AdmissionDecision.NONE:
-                    admission.append_event(
-                        session, user, admission.AdmissionEvent.ADMITTED, request_id, actor=user.slug
-                    )
+                if not room.approval_required and decision == "":
+                    admission.append_event(session, user, AdmissionEvent.ADMITTED, user.slug)
                     admitted = True
                     changed = True
                 if changed:
@@ -296,10 +320,8 @@ def join_room(
                 entry = admission.admission_for(session, user)
 
             profile_state = admission.admission_state(session, user, entry)
-            token = create_access_token(user, session.slug, admitted=admitted, admission_state=profile_state)
-            response = JoinResponse(
-                token=token, is_already_present=user.slug in connected, admission=admission.view(session, user, entry)
-            )
+            token = create_access_token(user, session.slug, admission_state=profile_state)
+            response = JoinResponse(token=token, is_already_present=user.slug in connected)
             if admitted:
                 attendance_candidate = connected.get(user.slug)
         if attendance_candidate is not None:
@@ -399,7 +421,7 @@ def remove(
     session_slug: str,
     participant_identity: str,
     reason: RemoveReason = RemoveReason.REMOVE,
-    request_id: UUID | None = None,
+    event_id: int | None = None,
 ) -> Status[RemoveParticipantPayload] | Status[RoomErrorResponse]:
     try:
         user: User = request.user  # type: ignore
@@ -423,8 +445,8 @@ def remove(
                 if participant_identity in room.banned_participants:
                     effective_reason = RemoveReason.BAN
                 if (
-                    request_id is not None
-                    and admission.current_request(session, request_id).user.slug != participant_identity
+                    event_id is not None
+                    and admission.current_request(session, event_id).user.slug != participant_identity
                 ):
                     raise TransitionError(ErrorCode.STALE_REQUEST, "The participant has a newer entry request")
                 admission_changed = (
@@ -432,13 +454,12 @@ def remove(
                 )
                 if removed_user is not None and effective_reason == RemoveReason.DECLINED:
                     entry = admission.admission_for(session, removed_user)
-                    if entry is not None and entry.request_event != admission.AdmissionEvent.DECLINED:
+                    if entry is not None and entry.request_outcome != AdmissionEvent.DECLINED:
                         admission.append_event(
                             session,
                             removed_user,
-                            admission.AdmissionEvent.DECLINED,
-                            entry.request_id,
-                            actor=user.slug,
+                            AdmissionEvent.DECLINED,
+                            user.slug,
                         )
                         admission_changed = True
                 before = room.to_state()
@@ -459,9 +480,17 @@ def remove(
                 prune_participant(room, participant_identity, actor=user.slug, state_before=before, connected=connected)
                 if admission_changed:
                     admission.notify_changed(session)
-            admission.remove_revoked(session_slug, user, participant_identity, effective_reason, request_id)
+            admission.remove_revoked(session_slug, user, participant_identity, effective_reason, event_id)
         else:
-            remove_participant(session_slug, participant_identity, reason=effective_reason)
+            remove_participant(
+                session_slug,
+                participant_identity,
+                admission_state={
+                    RemoveReason.REMOVE: "removed",
+                    RemoveReason.BAN: "blocked",
+                    RemoveReason.DECLINED: "declined",
+                }[effective_reason],
+            )
 
         if removed_user:
             analytics.user_removed_from_room(removed_user, session_slug)
@@ -483,7 +512,13 @@ def get_my_admission(request: HttpRequest, session_slug: str) -> AdmissionView |
     try:
         user: User = request.user  # type: ignore
         session = admission.get_session(session_slug)
-        return admission.view(session, user, admission.admission_for(session, user))
+        view = admission.view(session, user, admission.admission_for(session, user))
+        return AdmissionView(
+            state=view.state,
+            reason=view.reason,
+            event_id=view.event_id,
+            expires_at=view.expires_at,
+        )
     except TransitionError as error:
         return RoomErrorResponse(code=error.code, message=error.message, detail=error.detail).as_http_response()
 
@@ -498,29 +533,30 @@ def get_admission(request: HttpRequest, session_slug: str) -> AdmissionSnapshot 
         blocked = [
             status
             for status in admission.admission_statuses(session)
-            if status.decision == AdmissionDecision.BLOCKED
-            and status.request_id is not None
+            if status.decision == AdmissionEvent.BLOCKED
+            and status.event_id is not None
             and status.user.slug != admission.keeper_identity(session)
         ]
 
+        admission_revision = _admission_revision(session.pk)
         return AdmissionSnapshot(
             approval_required=session.room.approval_required if getattr(session, "room", None) else True,
-            admitted=sorted(admission.admitted_slugs(session)),
+            admission_revision=admission_revision,
             waiting=[
                 AdmissionEntry(
                     user=PublicUserSchema.model_validate(entry.user),
-                    request_id=entry.request_id,
+                    event_id=entry.event_id,
                     requested_at=entry.requested_at,
                     expires_at=deadline,
-                    reason="requires_reapproval" if entry.decision == AdmissionDecision.REVOKED else None,
+                    reason="requires_reapproval" if entry.decision == AdmissionEvent.REVOKED else None,
                 )
                 for entry, deadline in waiting
-                if entry.request_id is not None
+                if entry.event_id is not None
             ],
             permanently_declined=[
-                AdmissionEntry(user=PublicUserSchema.model_validate(entry.user), request_id=entry.request_id)
+                AdmissionEntry(user=PublicUserSchema.model_validate(entry.user), event_id=entry.event_id)
                 for entry in blocked
-                if entry.request_id is not None
+                if entry.event_id is not None
             ],
         )
     except TransitionError as error:
@@ -542,26 +578,33 @@ def update_settings(
                 room.approval_required = approval_required
                 room.save(update_fields=["approval_required", "date_modified"])
 
-            newly_approved: set[UUID] = set()
+            newly_approved: set[int] = set()
             if not approval_required:
                 waiting = [
-                    entry
-                    for entry, _ in admission.waiting_entries(session, timezone.now())
-                    if entry.decision == AdmissionDecision.NONE
+                    entry for entry, _ in admission.waiting_entries(session, timezone.now()) if entry.decision == ""
                 ]
                 newly_approved = admission.approve(session, waiting, actor=user.slug)
                 admission_changed = admission_changed or bool(newly_approved)
-            selected = set()
+            selected = set(newly_approved)
             if not approval_required:
-                selected = {
-                    status.request_id
+                admitted_user_ids = {
+                    status.user.pk
                     for status in admission.admission_statuses(session)
-                    if status.decision == AdmissionDecision.ADMITTED and status.request_id is not None
+                    if status.decision == AdmissionEvent.ADMITTED
                 }
-                selected.update(newly_approved)
+                latest_requests: dict[int, int] = {}
+                for user_id, event_id in (
+                    SessionAdmission.objects.filter(
+                        session=session, user_id__in=admitted_user_ids, event=AdmissionEvent.REQUESTED
+                    )
+                    .order_by("user_id", "-pk")
+                    .values_list("user_id", "pk")
+                ):
+                    latest_requests.setdefault(user_id, event_id)
+                selected.update(latest_requests.values())
 
         try:
-            admission.enforce_decisions(session_slug, user, selected, AdmissionDecision.ADMITTED)
+            admission.enforce_decisions(session_slug, user, selected, AdmissionEvent.ADMITTED)
         finally:
             if admission_changed:
                 admission.notify_changed(session)
@@ -579,61 +622,65 @@ def decide(
     try:
         user: User = request.user  # type: ignore
         action = body.decision
-        ids = set(body.request_ids)
+        ids = set(body.event_ids)
         livekit_error: LiveKitConfigurationError | LiveKitPermissionError | None = None
         with transaction.atomic():
             session = admission.get_session(session_slug, lock=True)
             admission.require_keeper(session, user)
-            entries = admission.selected_requests(session, ids)
+            entries = admission.selected_requests(session, ids, allow_historical=action == AdmissionAction.APPROVE)
+            if action == AdmissionAction.APPROVE:
+                for event_id in ids:
+                    admission.current_request(session, event_id)
             changed = False
             if action == AdmissionAction.APPROVE:
                 for entry in entries:
-                    if entry.decision == AdmissionDecision.ADMITTED:
+                    if entry.decision == AdmissionEvent.ADMITTED:
                         admission.require_eligible(session, entry.user, entry.decision)
                     else:
                         admission.require_waiting(session, entry)
-                previously_admitted = {
-                    entry.request_id for entry in entries if entry.decision == AdmissionDecision.ADMITTED
-                }
-                ids = admission.approve(session, entries, actor=user.slug)
-                changed = bool(ids - previously_admitted)
+                changed = any(entry.decision != AdmissionEvent.ADMITTED for entry in entries)
+                admission.approve(session, entries, actor=user.slug)
 
             else:
                 for entry in entries:
+                    request_event_id = entry.event_id
+                    if action == AdmissionAction.DECLINE:
+                        if request_event_id is None:
+                            raise TransitionError(ErrorCode.STALE_REQUEST, "This is no longer the current request")
+                        admission.current_request(session, request_event_id, entry.user)
                     if action == AdmissionAction.ALLOW:
-                        if entry.decision != AdmissionDecision.BLOCKED:
+                        if entry.decision != AdmissionEvent.BLOCKED:
                             raise TransitionError(
                                 ErrorCode.STALE_REQUEST, "The participant is no longer permanently declined"
                             )
-                        admission.append_event(session, entry.user, admission.AdmissionEvent.ALLOWED, actor=user.slug)
-                    elif action == AdmissionAction.PERMANENTLY_DECLINE and entry.decision == AdmissionDecision.BLOCKED:
+                        admission.append_event(session, entry.user, AdmissionEvent.ALLOWED, user.slug)
+                    elif action == AdmissionAction.PERMANENTLY_DECLINE and entry.decision == AdmissionEvent.BLOCKED:
                         continue
                     else:
                         admission.require_waiting(session, entry)
                         if action == AdmissionAction.PERMANENTLY_DECLINE:
-                            admission.append_event(
+                            blocked_event = admission.append_event(
                                 session,
                                 entry.user,
-                                admission.AdmissionEvent.BLOCKED,
-                                entry.request_id,
-                                actor=user.slug,
+                                AdmissionEvent.BLOCKED,
+                                user.slug,
                             )
+                            if entry.event_id is not None:
+                                ids.discard(entry.event_id)
+                            ids.add(blocked_event.pk)
                         else:
                             admission.append_event(
                                 session,
                                 entry.user,
-                                admission.AdmissionEvent.DECLINED,
-                                entry.request_id,
-                                actor=user.slug,
+                                AdmissionEvent.DECLINED,
+                                user.slug,
                             )
                     changed = True
                     if action == AdmissionAction.DECLINE:
-                        if entry.request_id is None:
-                            raise TransitionError(ErrorCode.STALE_REQUEST, "This is no longer the current request")
                         # Keep the Session lock until LiveKit removal finishes so a retry cannot race it.
                         try:
                             admission.remove_revoked(
-                                session_slug, user, entry.user.slug, RemoveReason.DECLINED, entry.request_id
+                                session_slug, user, entry.user.slug, RemoveReason.DECLINED, request_event_id
                             )
                         except (LiveKitConfigurationError, LiveKitPermissionError) as error:
                             livekit_error = livekit_error or error
@@ -642,15 +689,12 @@ def decide(
 
         if action == AdmissionAction.APPROVE:
             try:
-                admission.enforce_decisions(session_slug, user, ids, AdmissionDecision.ADMITTED)
+                admission.enforce_decisions(session_slug, user, ids, AdmissionEvent.ADMITTED)
             finally:
                 if changed:
                     admission.notify_changed(session)
-        elif action in {AdmissionAction.PERMANENTLY_DECLINE, AdmissionAction.ALLOW}:
-            decision = (
-                AdmissionDecision.BLOCKED if action == AdmissionAction.PERMANENTLY_DECLINE else AdmissionDecision.NONE
-            )
-            admission.enforce_decisions(session_slug, user, ids, decision)
+        elif action == AdmissionAction.PERMANENTLY_DECLINE:
+            admission.enforce_decisions(session_slug, user, ids, AdmissionEvent.BLOCKED)
         if livekit_error is not None:
             raise livekit_error
         return Status(204, None)
@@ -660,17 +704,17 @@ def decide(
         return _livekit_error_response(error)
 
 
-@router.delete("/{session_slug}/admission/entries/{request_id}", response={204: None, **ERROR_RESPONSES})
-def cancel(request: HttpRequest, session_slug: str, request_id: UUID) -> Status[None] | Status[RoomErrorResponse]:
+@router.delete("/{session_slug}/admission/entries/{event_id}", response={204: None, **ERROR_RESPONSES})
+def cancel(request: HttpRequest, session_slug: str, event_id: int) -> Status[None] | Status[RoomErrorResponse]:
     try:
         user: User = request.user  # type: ignore
         livekit_error: LiveKitConfigurationError | LiveKitPermissionError | None = None
         with transaction.atomic():
             session = admission.get_session(session_slug, lock=True)
-            entry = admission.current_request(session, request_id, user)
-            if entry.request_event != admission.AdmissionEvent.CANCELLED:
+            entry = admission.current_request(session, event_id, user)
+            if entry.request_outcome != AdmissionEvent.CANCELLED:
                 admission.require_waiting(session, entry)
-                admission.append_event(session, user, admission.AdmissionEvent.CANCELLED, request_id, actor=user.slug)
+                admission.append_event(session, user, AdmissionEvent.CANCELLED, user.slug)
                 admission.notify_changed(session)
                 entry = admission.admission_for(session, user)
             try:
@@ -704,20 +748,21 @@ def sync(
                     raise TransitionError(ErrorCode.NOT_FOUND, "Participant not found")
                 target = participant
             entry = admission.admission_for(session, target)
-            decision = entry.decision if entry else AdmissionDecision.NONE
+            decision = entry.decision if entry else ""
             if target == actor:
                 admission.require_eligible(session, actor, decision)
                 if not admission.is_admitted(session, actor, decision):
                     raise TransitionError(ErrorCode.NOT_IN_ROOM, "No current admission to synchronize")
             eligible = admission.eligibility_reason(session, target, decision) is None
             admitted = eligible and admission.is_admitted(session, target, decision)
-            if entry is not None and (not eligible or (not admitted and decision == AdmissionDecision.REVOKED)):
+            no_admission_state = entry is None or entry.action is None or entry.action.event == AdmissionEvent.ALLOWED
+            if target != actor and eligible and no_admission_state and not admission.is_keeper(session, target.slug):
+                return Status(204, None)
+            if entry is not None and (not eligible or (not admitted and decision == AdmissionEvent.REVOKED)):
                 admission.enforce_permissions(session, [entry])
             else:
                 profile_state = admission.admission_state(session, target, entry)
-                present = sync_participant_permissions(
-                    session_slug, target.slug, admitted=admitted, admission_state=profile_state
-                )
+                present = sync_participant_permissions(session_slug, target.slug, admission_state=profile_state)
                 if present is None or present.state == livekit_api.ParticipantInfo.State.DISCONNECTED:
                     raise TransitionError(ErrorCode.NOT_FOUND, "Participant is not connected to LiveKit")
                 if present.identity != target.slug:

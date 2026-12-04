@@ -73,6 +73,8 @@ class TestSessionAdmissionAdmin:
             "event",
         )
         assert "date_created" == SessionAdmissionAdmin.date_hierarchy
+        assert "request_id" not in SessionAdmissionAdmin.list_display
+        assert "request_id" not in SessionAdmissionAdmin.readonly_fields
         assert admin_client.get(reverse("admin:rooms_sessionadmission_add")).status_code == 403
         response = admin_client.get(reverse("admin:rooms_sessionadmission_change", args=[admission.pk]))
         assert response.status_code == 200
@@ -89,7 +91,6 @@ class TestSessionAdmissionAdmin:
             "session",
             "user",
             "event",
-            "request_id",
             "actor",
         }
         assert "allowed" in dict(SessionAdmission._meta.get_field("event").choices)

@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event
+from unittest.mock import patch
 
 import pytest
 from django.db import connections, transaction
@@ -29,11 +30,11 @@ from totem.rooms.state_machine import (
     _reconcile_talking_order,
     _require_keeper_in_room,
     apply_event,
+    publish_latest_state,
     record_join,
 )
-from totem.rooms.tests.attendance import mark_joined
 from totem.spaces.models import SessionPrompt, SessionRound, SessionRoundState
-from totem.spaces.tests.factories import SessionFactory
+from totem.spaces.tests.factories import SessionFactory, mark_joined
 from totem.users.models import User
 from totem.users.tests.factories import UserFactory
 
@@ -242,6 +243,33 @@ class TestRequireKeeperInRoom:
 # ---------------------------------------------------------------------------
 # Full apply_event integration tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+class TestRoomStateAdmissionMetadata:
+    def test_to_state_includes_approval_policy_and_latest_admission_id(self):
+        keeper = UserFactory()
+        room, _ = _setup_room(keeper, [keeper])
+        user = UserFactory()
+        first = SessionAdmission.objects.create(session=room.session, user=user, event=AdmissionEvent.REQUESTED)
+        latest = SessionAdmission.objects.create(session=room.session, user=user, event=AdmissionEvent.ADMITTED)
+        room.approval_required = False
+        room.save(update_fields=["approval_required"])
+
+        state = room.to_state()
+
+        assert state.approval_required is False
+        assert state.admission_revision == latest.pk
+        assert latest.pk > first.pk
+
+    def test_to_state_has_zero_revision_without_admission_events(self):
+        keeper = UserFactory()
+        room, _ = _setup_room(keeper, [keeper])
+
+        state = room.to_state()
+
+        assert state.approval_required is True
+        assert state.admission_revision == 0
 
 
 def _setup_room(keeper: User, attendees: list[User]):
@@ -1699,6 +1727,35 @@ class TestFullTurnCycle:
 # ---------------------------------------------------------------------------
 # Event log
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+class TestPublishLatestState:
+    @pytest.mark.django_db
+    def test_publishes_fresh_snapshot_while_session_lock_is_held(self):
+        keeper = UserFactory()
+        room, session_slug = _setup_room(keeper, [keeper])
+        room.approval_required = False
+        room.save(update_fields=["approval_required"])
+        admission = SessionAdmission.objects.create(
+            session=room.session,
+            user=keeper,
+            event=AdmissionEvent.ADMITTED,
+        )
+        published = []
+
+        def capture_publish(slug, state):
+            published.append((slug, state, connections["default"].in_atomic_block))
+
+        with patch("totem.rooms.state_machine.publish_state", side_effect=capture_publish):
+            publish_latest_state(session_slug)
+
+        assert len(published) == 1
+        slug, state, lock_transaction_open = published[0]
+        assert slug == session_slug
+        assert state.approval_required is False
+        assert state.admission_revision == admission.pk
+        assert lock_transaction_open
 
 
 @pytest.mark.django_db

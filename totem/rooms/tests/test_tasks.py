@@ -7,8 +7,7 @@ from django.utils import timezone
 from totem.rooms.models import Room
 from totem.rooms.schemas import EndReason, RoomStatus, TurnState
 from totem.rooms.tasks import end_sessions_without_keeper
-from totem.rooms.tests.attendance import joined_slugs, mark_joined
-from totem.spaces.tests.factories import SessionFactory, SpaceFactory
+from totem.spaces.tests.factories import SessionFactory, SpaceFactory, mark_joined
 from totem.users.tests.factories import UserFactory
 
 
@@ -32,9 +31,9 @@ class TestEndSessions:
         with (
             patch(
                 "totem.rooms.tasks.get_connected_participants",
-                return_value=set(joined_slugs(session)),
+                return_value=set(),
             ),
-            patch("totem.rooms.tasks.publish_state"),
+            patch("totem.rooms.tasks.publish_latest_state"),
         ):
             count = end_sessions_without_keeper()
 
@@ -55,9 +54,9 @@ class TestEndSessions:
         with (
             patch(
                 "totem.rooms.tasks.get_connected_participants",
-                return_value=set(joined_slugs(session)),
+                return_value={other_user.slug},
             ),
-            patch("totem.rooms.tasks.publish_state"),
+            patch("totem.rooms.tasks.publish_latest_state"),
         ):
             count = end_sessions_without_keeper()
 
@@ -76,16 +75,13 @@ class TestEndSessions:
         with (
             patch(
                 "totem.rooms.tasks.get_connected_participants",
-                return_value=set(joined_slugs(session)),
+                return_value=set(),
             ),
-            patch("totem.rooms.tasks.publish_state") as mock_publish,
+            patch("totem.rooms.tasks.publish_latest_state") as mock_publish,
         ):
             end_sessions_without_keeper()
 
-        mock_publish.assert_called_once()
-        session_slug_arg, room_state = mock_publish.call_args[0]
-        assert session_slug_arg == session.slug
-        assert room_state.status == RoomStatus.ENDED
+        mock_publish.assert_called_once_with(session.slug)
 
     def test_no_room_exists_does_not_crash(self):
         session, keeper = _make_active_session_without_keeper()
@@ -94,9 +90,9 @@ class TestEndSessions:
         with (
             patch(
                 "totem.rooms.tasks.get_connected_participants",
-                return_value=set(joined_slugs(session)),
+                return_value=set(),
             ),
-            patch("totem.rooms.tasks.publish_state"),
+            patch("totem.rooms.tasks.publish_latest_state"),
         ):
             count = end_sessions_without_keeper()
 
@@ -113,9 +109,9 @@ class TestEndSessions:
         with (
             patch(
                 "totem.rooms.tasks.get_connected_participants",
-                return_value=set(joined_slugs(session)),
+                return_value=set(),
             ),
-            patch("totem.rooms.tasks.publish_state") as mock_publish,
+            patch("totem.rooms.tasks.publish_latest_state") as mock_publish,
         ):
             end_sessions_without_keeper()
 
@@ -132,7 +128,7 @@ class TestEndSessions:
 
         call_count = 0
 
-        def flaky_publish(slug, state):
+        def flaky_publish(slug):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
@@ -140,7 +136,7 @@ class TestEndSessions:
 
         with (
             patch("totem.rooms.tasks.get_connected_participants", return_value=set()),
-            patch("totem.rooms.tasks.publish_state", side_effect=flaky_publish),
+            patch("totem.rooms.tasks.publish_latest_state", side_effect=flaky_publish),
         ):
             count = end_sessions_without_keeper()
 
@@ -153,7 +149,7 @@ class TestEndSessions:
 
         with (
             patch("totem.rooms.tasks.get_connected_participants", return_value=set()),
-            patch("totem.rooms.tasks.publish_state") as mock_publish,
+            patch("totem.rooms.tasks.publish_latest_state") as mock_publish,
         ):
             count = end_sessions_without_keeper()
 
@@ -172,7 +168,7 @@ class TestEndSessions:
 
         with (
             patch("totem.rooms.tasks.get_connected_participants", return_value=None),
-            patch("totem.rooms.tasks.publish_state") as mock_publish,
+            patch("totem.rooms.tasks.publish_latest_state") as mock_publish,
         ):
             count = end_sessions_without_keeper()
 

@@ -1,6 +1,5 @@
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
-from uuid import UUID, uuid4
 
 import pytest
 from django.test import Client
@@ -24,14 +23,19 @@ def _authenticate(client: Client, user: User) -> None:
 
 def join(client: Client, base: str, user: User, **body):
     _authenticate(client, user)
-    return client.post(f"{base}/join", query_params=body)
+    response = client.post(f"{base}/join", query_params=body)
+    if response.status_code == 200:
+        admission = client.get(f"{base}/admission/me").json()
+        payload = response.json()
+        response.json = lambda: {**payload, "admission": admission}
+    return response
 
 
-def decide(client: Client, base: str, keeper: User, request_id: str, decision: AdmissionAction):
+def decide(client: Client, base: str, keeper: User, event_id: int, decision: AdmissionAction):
     _authenticate(client, keeper)
     return client.post(
         f"{base}/admission/decision",
-        {"request_ids": [request_id], "decision": decision},
+        {"event_ids": [event_id], "decision": decision},
         content_type="application/json",
     )
 
@@ -63,12 +67,12 @@ class TestAdmission:
         session.attendees.add(keeper, member, other)
         presence = {}
 
-        def sync_permission(room: str, identity: str, *, admitted: bool, admission_state: str):
+        def sync_permission(room: str, identity: str, *, admission_state: str):
             participant = presence.get(identity)
             if participant is None:
                 return None
             participant = api.ParticipantInfo(
-                identity=identity, state=participant.state, permission=desired_permissions(admitted)
+                identity=identity, state=participant.state, permission=desired_permissions(admission_state)
             )
             presence[identity] = participant
             return participant
@@ -89,7 +93,7 @@ class TestAdmission:
             patch("totem.rooms.api.sync_participant_permissions", sync_permission),
             patch("totem.rooms.api.remove_participant", lambda *args, **kwargs: None),
             patch("totem.rooms.admission.remove_participant", lambda *args, **kwargs: None),
-            patch("totem.rooms.admission.publish_state", lambda *args: None),
+            patch("totem.rooms.api.publish_latest_state", lambda *args: None),
             patch("totem.rooms.state_machine.publish_state", lambda *args: None),
         ):
             yield
@@ -116,7 +120,6 @@ class TestAdmission:
         _authenticate(self.client, keeper)
         response = self.client.get(f"{self.base}/admission")
         assert response.status_code == 200
-        assert set(response.json()["admitted"]) == {keeper.slug, member.slug}
 
         room.status = RoomStatus.ENDED
         room.save(update_fields=["status"])
@@ -128,14 +131,14 @@ class TestAdmission:
         keeper = self.keeper
         member = self.member
         base = self.base
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         applied = Mock(return_value=set())
         with patch("totem.rooms.admission.apply_participant_permissions", applied):
             _authenticate(client, keeper)
 
             response = client.post(
                 f"{base}/admission/decision",
-                {"request_ids": [request_id], "decision": "approve"},
+                {"event_ids": [request_id], "decision": "approve"},
                 content_type="application/json",
             )
 
@@ -143,7 +146,7 @@ class TestAdmission:
             assert response.content == b""
             applied.assert_called_once()
             assert applied.call_args.args[0] == session.slug
-            assert applied.call_args.args[1][member.slug][0] is True
+            assert applied.call_args.args[1][member.slug] == "admitted"
 
     @pytest.mark.parametrize(
         "state, expected_status",
@@ -152,7 +155,7 @@ class TestAdmission:
     def test_self_sync_requires_active_participant(self, state: int, expected_status: int):
         client, keeper, base = self.client, self.keeper, self.base
         assert join(client, base, keeper).status_code == 200
-        info = api.ParticipantInfo(identity=keeper.slug, state=state, permission=desired_permissions(True))
+        info = api.ParticipantInfo(identity=keeper.slug, state=state, permission=desired_permissions("admitted"))
         self.presence[keeper.slug] = info
         response = client.post(f"{base}/admission/sync")
         assert response.status_code == expected_status
@@ -176,7 +179,7 @@ class TestAdmission:
         client, keeper, base = self.client, self.keeper, self.base
         assert join(client, base, keeper).status_code == 200
         self.presence[keeper.slug] = api.ParticipantInfo(
-            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("admitted")
         )
 
         with (
@@ -203,7 +206,7 @@ class TestAdmission:
         participant = api.ParticipantInfo(
             identity=keeper.slug,
             state=api.ParticipantInfo.ACTIVE,
-            permission=desired_permissions(True),
+            permission=desired_permissions("admitted"),
             attributes={"totem.admission.state": "admitted"},
         )
         lkapi = MagicMock()
@@ -232,7 +235,7 @@ class TestAdmission:
         client, keeper, base = self.client, self.keeper, self.base
         assert join(client, base, keeper).status_code == 200
         self.presence[keeper.slug] = api.ParticipantInfo(
-            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("admitted")
         )
         with (
             patch("totem.rooms.state_machine.publish_state", publish_state),
@@ -258,7 +261,7 @@ class TestAdmission:
         client, keeper, base = self.client, self.keeper, self.base
         assert join(client, base, keeper).status_code == 200
         participant = api.ParticipantInfo(
-            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("waiting")
         )
         with patch("totem.rooms.api.sync_participant_permissions", lambda *args, **kwargs: participant):
             response = client.post(f"{base}/admission/sync")
@@ -275,15 +278,15 @@ class TestAdmission:
         response = client.post(f"{base}/admission/sync")
         assert (response.status_code, response.json()["code"]) == (404, "not_found")
 
-    @pytest.mark.parametrize("request_ids", [[], [str(uuid4()) for _ in range(51)]])
-    def test_decision_rejects_empty_or_oversized_selection(self, request_ids):
+    @pytest.mark.parametrize("event_ids", [[], list(range(1, 52))])
+    def test_decision_rejects_empty_or_oversized_selection(self, event_ids):
         client = self.client
         keeper = self.keeper
         base = self.base
         _authenticate(client, keeper)
         response = client.post(
             f"{base}/admission/decision",
-            {"request_ids": request_ids, "decision": "approve"},
+            {"event_ids": event_ids, "decision": "approve"},
             content_type="application/json",
         )
         assert response.status_code == 422
@@ -304,17 +307,17 @@ class TestAdmission:
             assert not waiting.room_admin and not waiting.can_update_own_metadata
             assert not SessionAdmission.objects.filter(session=session, event=AdmissionEvent.JOINED).exists()
             assert (
-                decide(client, base, keeper, initial["admission"]["request_id"], AdmissionAction.APPROVE).status_code
+                decide(client, base, keeper, initial["admission"]["event_id"], AdmissionAction.APPROVE).status_code
                 == 204
             )
             assert apply.call_args.args[0] == session.slug
-            assert apply.call_args.args[1][member.slug][0] is True
+            assert apply.call_args.args[1][member.slug] == "admitted"
             assert not SessionAdmission.objects.filter(session=session, event=AdmissionEvent.JOINED).exists()
             with patch.object(timezone, "now", lambda: session.start + timedelta(minutes=21)):
                 assert not session.can_join(member)
                 assert join(client, base, member).status_code == 403
                 presence[member.slug] = api.ParticipantInfo(
-                    identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+                    identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("admitted")
                 )
                 assert client.get(f"{base}/admission/me").json()["state"] == "admitted"
                 assert client.get(f"{base}/admission/me").status_code == 200
@@ -328,14 +331,14 @@ class TestAdmission:
 
         client, keeper, member, base = self.client, self.keeper, self.member, self.base
         presence = self.presence
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         presence[member.slug] = api.ParticipantInfo(
-            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("waiting")
         )
         effects = []
 
-        def remove(room, identity, *, reason, admission_state):
-            effects.append(("remove", room, identity, reason, admission_state))
+        def remove(room, identity, *, admission_state):
+            effects.append(("remove", room, identity, admission_state))
             presence.pop(identity, None)
 
         publish = Mock(side_effect=lambda room: effects.append(("notify", room)))
@@ -346,23 +349,22 @@ class TestAdmission:
         ):
             response = decide(client, base, keeper, request_id, AdmissionAction.DECLINE)
 
-        assert response.status_code == 204
+        assert response.status_code == 204, response.json()
         entry = admission.admission_for(self.session, member)
-        assert entry.request_outcome == AdmissionEvent.DECLINED
-        assert entry.decision == "none"
+        assert entry.action.event == AdmissionEvent.DECLINED
+        assert entry.decision == ""
         assert [effect[0] for effect in effects] == ["remove", "notify"]
-        assert effects[0][3].value == "declined"
-        assert effects[0][4] == "not_waiting"
+        assert effects[0][3] == "declined"
         assert member.slug not in presence
         _authenticate(client, member)
-        assert client.get(f"{base}/admission/me").json()["reason"] == "declined"
+        assert client.get(f"{base}/admission/me").json()["state"] == "declined"
         _authenticate(client, keeper)
 
         assert decide(client, base, keeper, request_id, AdmissionAction.DECLINE).status_code == 409
         restarted = join(client, base, member)
         assert restarted.status_code == 200
         assert restarted.json()["is_already_present"] is False
-        new_request_id = restarted.json()["admission"]["request_id"]
+        new_request_id = restarted.json()["admission"]["event_id"]
         assert new_request_id != request_id
 
         with pytest.raises(TransitionError):
@@ -372,7 +374,7 @@ class TestAdmission:
     def test_temporary_decline_livekit_failure_keeps_decline_and_returns_error(self):
         from totem.rooms.admission import admission_for
 
-        request_id = join(self.client, self.base, self.member).json()["admission"]["request_id"]
+        request_id = join(self.client, self.base, self.member).json()["admission"]["event_id"]
 
         def fail(*args, **kwargs):
             raise LiveKitPermissionError("unavailable", "try again")
@@ -386,8 +388,8 @@ class TestAdmission:
             "unavailable",
         )
         entry = admission_for(self.session, self.member)
-        assert entry.request_outcome == AdmissionEvent.DECLINED
-        assert entry.decision == "none"
+        assert entry.action.event == AdmissionEvent.DECLINED
+        assert entry.decision == ""
 
     @pytest.mark.parametrize("decision", [AdmissionAction.DECLINE, AdmissionAction.PERMANENTLY_DECLINE])
     def test_declined_request_can_be_restarted_without_request_id(self, decision: AdmissionAction):
@@ -396,7 +398,7 @@ class TestAdmission:
             keeper = self.keeper
             member = self.member
             base = self.base
-            current = join(client, base, member).json()["admission"]["request_id"]
+            current = join(client, base, member).json()["admission"]["event_id"]
             assert decide(client, base, keeper, current, decision).status_code == 204
             assert decide(client, base, keeper, current, AdmissionAction.APPROVE).status_code == 409
         restarted = join(client, base, member)
@@ -404,42 +406,39 @@ class TestAdmission:
             assert restarted.status_code == 403
             assert restarted.json()["code"] == "permanently_declined"
             assert "token" not in restarted.json()
+            _authenticate(client, member)
+            blocked_event_id = client.get(f"{base}/admission/me").json()["event_id"]
             _authenticate(client, keeper)
             with patch("totem.rooms.admission.apply_participant_permissions", lambda *args: set()):
                 assert (
                     client.post(
                         f"{base}/admission/decision",
-                        {"request_ids": [current], "decision": "allow"},
+                        {"event_ids": [blocked_event_id], "decision": "allow"},
                         content_type="application/json",
                     ).status_code
                     == 204
                 )
             restarted = join(client, base, member)
         assert restarted.status_code == 200
-        new_id = restarted.json()["admission"]["request_id"]
+        new_id = restarted.json()["admission"]["event_id"]
         assert new_id != current
         retried = join(client, base, member)
         assert retried.status_code == 200
-        assert retried.json()["admission"]["request_id"] == new_id
+        assert retried.json()["admission"]["event_id"] == new_id
         assert decide(client, base, keeper, current, AdmissionAction.APPROVE).status_code == 409
         events = list(
             SessionAdmission.objects.filter(session=self.session, user=member)
             .order_by("date_created", "pk")
-            .values_list("event", "request_id")
+            .values_list("event", "pk")
         )
-        if decision == AdmissionAction.PERMANENTLY_DECLINE:
-            assert events == [
-                (AdmissionEvent.REQUESTED, UUID(current)),
-                (AdmissionEvent.BLOCKED, UUID(current)),
-                (AdmissionEvent.ALLOWED, None),
-                (AdmissionEvent.REQUESTED, UUID(new_id)),
-            ]
-        else:
-            assert events == [
-                (AdmissionEvent.REQUESTED, UUID(current)),
-                (AdmissionEvent.DECLINED, UUID(current)),
-                (AdmissionEvent.REQUESTED, UUID(new_id)),
-            ]
+        expected_events = (
+            [AdmissionEvent.REQUESTED, AdmissionEvent.BLOCKED, AdmissionEvent.ALLOWED, AdmissionEvent.REQUESTED]
+            if decision == AdmissionAction.PERMANENTLY_DECLINE
+            else [AdmissionEvent.REQUESTED, AdmissionEvent.DECLINED, AdmissionEvent.REQUESTED]
+        )
+        assert [event for event, _ in events] == expected_events
+        requested_ids = [pk for event, pk in events if event == AdmissionEvent.REQUESTED]
+        assert requested_ids == [current, new_id]
 
     @pytest.mark.parametrize("code, status", [("timeout", 504), ("unavailable", 503)])
     def test_livekit_errors_preserve_decisions_and_removal_can_retry(self, code, status):
@@ -447,7 +446,7 @@ class TestAdmission:
         keeper = self.keeper
         member = self.member
         base = self.base
-        current = join(client, base, member).json()["admission"]["request_id"]
+        current = join(client, base, member).json()["admission"]["event_id"]
 
         def fail(*args, **kwargs):
             raise LiveKitPermissionError(code, "try again")
@@ -462,7 +461,7 @@ class TestAdmission:
         assert join(client, base, member).json()["admission"]["state"] == "admitted"
         presence = self.presence
         presence[member.slug] = api.ParticipantInfo(
-            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("waiting")
         )
         sync = Mock(
             side_effect=[
@@ -470,7 +469,7 @@ class TestAdmission:
                 api.ParticipantInfo(
                     identity=member.slug,
                     state=api.ParticipantInfo.ACTIVE,
-                    permission=desired_permissions(True),
+                    permission=desired_permissions("admitted"),
                 ),
             ]
         )
@@ -478,7 +477,7 @@ class TestAdmission:
             assert client.post(f"{base}/admission/sync").status_code == status
             assert client.post(f"{base}/admission/sync").status_code == 204
         assert len(sync.call_args_list) == 2
-        assert all(call.kwargs["admitted"] for call in sync.call_args_list)
+
         assert all(call.kwargs["admission_state"] == "admitted" for call in sync.call_args_list)
         _authenticate(client, keeper)
         url = f"{base}/remove/{member.slug}"
@@ -493,7 +492,7 @@ class TestAdmission:
 
     def test_absent_connection_does_not_revoke_admission(self):
         client, member, keeper, base = self.client, self.member, self.keeper, self.base
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         with patch("totem.rooms.admission.apply_participant_permissions", Mock(return_value=set())):
             assert decide(client, base, keeper, request_id, AdmissionAction.APPROVE).status_code == 204
         _authenticate(client, member)
@@ -510,9 +509,9 @@ class TestAdmission:
         member = self.member
         keeper = self.keeper
         base = self.base
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         self.presence[member.slug] = api.ParticipantInfo(
-            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("waiting")
         )
         apply = Mock(return_value={member.slug})
         with (
@@ -524,7 +523,7 @@ class TestAdmission:
             assert decide(client, base, keeper, request_id, AdmissionAction.APPROVE).status_code == 204
             apply.assert_called_once()
             assert apply.call_args.args[0] == session.slug
-            assert apply.call_args.args[1][member.slug][0] is True
+            assert apply.call_args.args[1][member.slug] == "admitted"
             assert not SessionAdmission.objects.filter(session=session, event=AdmissionEvent.JOINED).exists()
 
     def test_expired_requests_are_not_actionable(self):
@@ -533,13 +532,13 @@ class TestAdmission:
         keeper = self.keeper
         member = self.member
         base = self.base
-        current = join(client, base, member).json()["admission"]["request_id"]
+        current = join(client, base, member).json()["admission"]["event_id"]
         with patch.object(timezone, "now", lambda: session.start + timedelta(minutes=21)):
             _authenticate(client, keeper)
             assert client.get(f"{base}/admission").json()["waiting"] == []
             assert decide(client, base, keeper, current, AdmissionAction.APPROVE).status_code == 409
             assert join(client, base, member).status_code == 403
-            assert client.get(f"{base}/admission/me").json()["reason"] == "expired"
+            assert client.get(f"{base}/admission/me").json()["state"] == "expired"
             assert join(client, base, member).status_code == 403
 
     def test_waiting_request_expiring_during_presence_lookup_is_rejected(self):
@@ -566,11 +565,11 @@ class TestAdmission:
         client, session, keeper, member, base = self.client, self.session, self.keeper, self.member, self.base
         session.seats = 1
         session.save(update_fields=["seats"])
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         self.presence[member.slug] = api.ParticipantInfo(
             identity=member.slug,
             state=api.ParticipantInfo.DISCONNECTED,
-            permission=desired_permissions(False),
+            permission=desired_permissions("waiting"),
         )
         apply = Mock(return_value=set())
         with patch("totem.rooms.admission.apply_participant_permissions", apply):
@@ -579,7 +578,7 @@ class TestAdmission:
             assert response.status_code == 204
             apply.assert_called_once()
             assert apply.call_args.args[0] == session.slug
-            assert apply.call_args.args[1][member.slug][0] is True
+            assert apply.call_args.args[1][member.slug] == "admitted"
             assert client.get(f"{base}/admission/me").json()["state"] == "admitted"
             session.refresh_from_db()
             assert session.seats == 1
@@ -598,15 +597,15 @@ class TestAdmission:
         extra = UserFactory()
         session.attendees.add(extra)
         with patch("totem.rooms.admission.apply_participant_permissions", Mock(return_value=set())):
-            first = join(client, base, extra).json()["admission"]["request_id"]
+            first = join(client, base, extra).json()["admission"]["event_id"]
             assert decide(client, base, keeper, first, AdmissionAction.APPROVE).status_code == 204
-            requests = [join(client, base, user).json()["admission"]["request_id"] for user in (member, other)]
+            requests = [join(client, base, user).json()["admission"]["event_id"] for user in (member, other)]
             attendees = set(session.attendees.values_list("pk", flat=True))
             _authenticate(client, keeper)
 
             response = client.post(
                 f"{base}/admission/decision",
-                {"request_ids": requests, "decision": "approve"},
+                {"event_ids": requests, "decision": "approve"},
                 content_type="application/json",
             )
 
@@ -629,7 +628,7 @@ class TestAdmission:
         with (
             patch("totem.rooms.state_machine.publish_state", state_publish),
             patch("totem.rooms.api.analytics", analytics),
-            patch("totem.rooms.api.publish_state", lambda *args: None),
+            patch("totem.rooms.api.publish_latest_state", lambda *args: None),
             patch("totem.rooms.api.mute_all_participants", lambda *args, **kwargs: None),
             patch("totem.rooms.admission.get_connected_participants", lambda _: set(presence)),
             patch(
@@ -640,7 +639,7 @@ class TestAdmission:
             keeper_join = join(client, base, keeper)
             assert keeper_join.status_code == 200
             presence[keeper.slug] = api.ParticipantInfo(
-                identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+                identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("admitted")
             )
             _authenticate(client, keeper)
             started = client.post(
@@ -652,13 +651,13 @@ class TestAdmission:
             assert started.json()["talking_order"] == [keeper.slug]
 
             first = join(client, base, member).json()
-            request_id = first["admission"]["request_id"]
+            request_id = first["admission"]["event_id"]
             presence[member.slug] = api.ParticipantInfo(
-                identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+                identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("waiting")
             )
             assert decide(client, base, keeper, request_id, AdmissionAction.APPROVE).status_code == 204
             presence[member.slug] = api.ParticipantInfo(
-                identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+                identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("admitted")
             )
             _authenticate(client, keeper)
             with django_capture_on_commit_callbacks(execute=True):
@@ -687,17 +686,17 @@ class TestAdmission:
             assert waiting["admission"]["state"] == "waiting"
             assert Room.objects.get(session=session).talking_order == [keeper.slug]
             assert (
-                decide(client, base, keeper, waiting["admission"]["request_id"], AdmissionAction.DECLINE).status_code
+                decide(client, base, keeper, waiting["admission"]["event_id"], AdmissionAction.DECLINE).status_code
                 == 204
             )
             assert Room.objects.get(session=session).talking_order == [keeper.slug]
             subsequent = join(client, base, member).json()
-            subsequent_request = subsequent["admission"]["request_id"]
-            assert subsequent_request != waiting["admission"]["request_id"]
+            subsequent_request = subsequent["admission"]["event_id"]
+            assert subsequent_request != waiting["admission"]["event_id"]
             assert decide(client, base, keeper, subsequent_request, AdmissionAction.APPROVE).status_code == 204
 
             presence[member.slug] = api.ParticipantInfo(
-                identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+                identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("admitted")
             )
             _authenticate(client, keeper)
             with django_capture_on_commit_callbacks(execute=True):
@@ -765,7 +764,7 @@ class TestAdmission:
             for user in (keeper, member, other):
                 assert join(client, self.base, user).status_code == 200
                 presence[user.slug] = api.ParticipantInfo(
-                    identity=user.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+                    identity=user.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("admitted")
                 )
 
         room = Room.objects.get(session=session)
@@ -837,11 +836,11 @@ class TestAdmission:
         assert published.call_args.args[1].version == room.state_version
 
         self.presence[keeper.slug] = api.ParticipantInfo(
-            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("admitted")
         )
         with (
             patch("totem.rooms.admission.get_room_participants", lambda _: self.presence),
-            patch("totem.rooms.api.publish_state", lambda *args: None),
+            patch("totem.rooms.api.publish_latest_state", lambda *args: None),
         ):
             response = self.client.post(f"{self.base}/state/reconcile")
         assert response.status_code == 200
@@ -869,19 +868,20 @@ class TestAdmission:
             assert (
                 client.post(
                     f"{base}/remove/{member.slug}",
-                    query_params={"request_id": initial["request_id"]},
                 ).status_code
                 == 200
             )
         waiting = join(client, base, member).json()["admission"]
-        assert waiting["reason"] == "requires_reapproval"
+        assert waiting["state"] == "waiting"
+        _authenticate(client, member)
+        assert client.get(f"{base}/admission/me").json()["state"] == "waiting"
         _authenticate(client, keeper)
-        assert client.get(f"{base}/admission").json()["waiting"][0]["request_id"] == waiting["request_id"]
+        assert client.get(f"{base}/admission").json()["waiting"][0]["event_id"] == waiting["event_id"]
         with patch("totem.rooms.admission.apply_participant_permissions", lambda *args: set()):
             assert (
                 client.post(
                     f"{base}/admission/decision",
-                    {"request_ids": [waiting["request_id"]], "decision": "approve"},
+                    {"event_ids": [waiting["event_id"]], "decision": "approve"},
                     content_type="application/json",
                 ).status_code
                 == 204
@@ -894,7 +894,7 @@ class TestAdmission:
         member = self.member
         other = self.other
         base = self.base
-        entry = join(client, base, member).json()["admission"]["request_id"]
+        entry = join(client, base, member).json()["admission"]["event_id"]
         path = f"{base}/admission/entries/{entry}"
         _authenticate(client, other)
         assert client.delete(path).status_code == 409
@@ -908,12 +908,12 @@ class TestAdmission:
         assert decide(client, base, keeper, entry, AdmissionAction.APPROVE).status_code == 409
         restarted = join(client, base, member)
         assert restarted.status_code == 200
-        assert restarted.json()["admission"]["request_id"] != entry
+        assert restarted.json()["admission"]["event_id"] != entry
         assert client.delete(path).status_code == 409
 
     def test_cancel_persists_outcome_when_livekit_sync_fails(self):
         member = self.member
-        request_id = join(self.client, self.base, member).json()["admission"]["request_id"]
+        request_id = join(self.client, self.base, member).json()["admission"]["event_id"]
         _authenticate(self.client, member)
 
         with patch(
@@ -932,7 +932,7 @@ class TestAdmission:
         keeper = self.keeper
         member = self.member
         base = self.base
-        entry = join(client, base, member).json()["admission"]["request_id"]
+        entry = join(client, base, member).json()["admission"]["event_id"]
         setattr(session, closed_field, True if closed_field == "cancelled" else timezone.now())
         session.save(update_fields=[closed_field])
         assert join(client, base, member).json()["detail"] == reason
@@ -957,10 +957,10 @@ class TestAdmission:
         assert grants(join(client, base, member).json()["token"], settings).can_publish
         presence = self.presence
         presence[keeper.slug] = api.ParticipantInfo(
-            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+            identity=keeper.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("admitted")
         )
         assert client.post(f"{base}/admission/sync?identity={keeper.slug}").status_code == 204
-        assert presence[keeper.slug].permission == desired_permissions(False)
+        assert presence[keeper.slug].permission == desired_permissions("waiting")
         assert not SessionAdmission.objects.filter(session=session, event=AdmissionEvent.JOINED).exists()
 
     @pytest.mark.django_db(transaction=True)
@@ -977,7 +977,7 @@ class TestAdmission:
         keeper = self.keeper
         member = self.member
         base = self.base
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         before_grant = Event()
         removed = Event()
         apply = Mock(return_value=set())
@@ -988,7 +988,7 @@ class TestAdmission:
             if (
                 lock
                 and not before_grant.is_set()
-                and session.admissions.filter(request_id=request_id, event=AdmissionEvent.ADMITTED).exists()
+                and session.admissions.filter(user=member, event=AdmissionEvent.ADMITTED).exists()
             ):
                 before_grant.set()
                 assert removed.wait(5)
@@ -1015,7 +1015,7 @@ class TestAdmission:
                 publish.assert_not_called()
                 _authenticate(client, keeper)
                 assert (
-                    client.post(f"{base}/remove/{member.slug}", query_params={"request_id": request_id}).status_code
+                    client.post(f"{base}/remove/{member.slug}", query_params={"event_id": request_id}).status_code
                     == 200
                 )
             finally:
@@ -1038,7 +1038,7 @@ class TestAdmission:
         keeper = self.keeper
         member = self.member
         base = self.base
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         with patch("totem.rooms.admission.apply_participant_permissions", Mock(return_value=set())):
             assert decide(client, base, keeper, request_id, AdmissionAction.APPROVE).status_code == 204
         entered_sync = Event()
@@ -1047,17 +1047,17 @@ class TestAdmission:
         removal_finished = Event()
         actions = []
 
-        def sync_permissions(room: str, identity: str, *, admitted: bool, admission_state: str):
-            actions.append(("sync", identity, admitted))
+        def sync_permissions(room: str, identity: str, *, admission_state: str):
+            actions.append(("sync", identity, admission_state))
             entered_sync.set()
             assert allow_sync.wait(5)
             return api.ParticipantInfo(
                 identity=identity,
                 state=api.ParticipantInfo.ACTIVE,
-                permission=desired_permissions(admitted),
+                permission=desired_permissions(admission_state),
             )
 
-        def apply_permissions(room: str, policies: dict[str, tuple[bool | None, str | None]]):
+        def apply_permissions(room: str, policies: dict[str, str]):
             actions.append(("apply", policies.copy()))
             return set(policies)
 
@@ -1101,7 +1101,7 @@ class TestAdmission:
 
             assert admission_for(session, member).decision == "revoked"
             assert joined_users(session) == [member]
-            assert actions == [("sync", member.slug, True), ("remove", member.slug)]
+            assert actions == [("sync", member.slug, "admitted"), ("remove", member.slug)]
             assert removal_finished.is_set()
 
     def test_decision_retry_keeps_its_original_selection(self):
@@ -1111,8 +1111,8 @@ class TestAdmission:
         member = self.member
         other = self.other
         base = self.base
-        captured = [join(client, base, user).json()["admission"]["request_id"] for user in (member, other)]
-        selected = {"request_ids": captured, "decision": "approve"}
+        captured = [join(client, base, user).json()["admission"]["event_id"] for user in (member, other)]
+        selected = {"event_ids": captured, "decision": "approve"}
 
         def fail(*args):
             raise LiveKitPermissionError("timeout", "uncertain")
@@ -1124,17 +1124,20 @@ class TestAdmission:
             )
         newcomer = UserFactory()
         session.attendees.add(newcomer)
-        new_request = join(client, base, newcomer).json()["admission"]["request_id"]
+        new_request = join(client, base, newcomer).json()["admission"]["event_id"]
         apply = Mock(return_value=set())
         _authenticate(client, keeper)
         with patch("totem.rooms.admission.apply_participant_permissions", apply):
             result = client.post(f"{base}/admission/decision", selected, content_type="application/json")
-            assert result.status_code == 204
+            assert result.status_code == 204, result.json()
             assert result.content == b""
             apply.assert_called_once()
             assert apply.call_args.args[0] == session.slug
-            assert {slug for slug, policy in apply.call_args.args[1].items() if policy[0]} == {member.slug, other.slug}
-            assert [entry["request_id"] for entry in client.get(f"{base}/admission").json()["waiting"]] == [new_request]
+            assert {slug for slug, policy in apply.call_args.args[1].items() if policy == "admitted"} == {
+                member.slug,
+                other.slug,
+            }
+            assert [entry["event_id"] for entry in client.get(f"{base}/admission").json()["waiting"]] == [new_request]
 
     def test_enabling_approval_does_not_touch_livekit(self):
         client, keeper, base = self.client, self.keeper, self.base
@@ -1161,7 +1164,7 @@ class TestAdmission:
         session.seats = 2
         session.save(update_fields=["seats"])
         with patch("totem.rooms.admission.apply_participant_permissions", Mock(return_value=set())):
-            member_request = join(client, base, member).json()["admission"]["request_id"]
+            member_request = join(client, base, member).json()["admission"]["event_id"]
             assert decide(client, base, keeper, member_request, AdmissionAction.APPROVE).status_code == 204
             revoked = UserFactory()
             session.attendees.add(revoked)
@@ -1169,31 +1172,31 @@ class TestAdmission:
             _authenticate(client, keeper)
             assert (
                 client.post(
-                    f"{base}/remove/{revoked.slug}", query_params={"request_id": revoked_request["request_id"]}
+                    f"{base}/remove/{revoked.slug}", query_params={"event_id": revoked_request["event_id"]}
                 ).status_code
                 == 200
             )
             revoked_waiting = join(client, base, revoked).json()["admission"]
-            assert revoked_waiting["reason"] == "requires_reapproval"
+            assert revoked_waiting["state"] == "waiting"
             blocked = UserFactory()
             session.attendees.add(blocked)
-            blocked_request = join(client, base, blocked).json()["admission"]["request_id"]
+            blocked_request = join(client, base, blocked).json()["admission"]["event_id"]
             assert decide(client, base, keeper, blocked_request, AdmissionAction.PERMANENTLY_DECLINE).status_code == 204
             join(client, base, other)
 
         from totem.rooms.livekit import apply_participant_permissions
 
         restricted = api.ParticipantInfo(
-            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("waiting")
         )
         correct = api.ParticipantInfo(
             identity=other.slug,
             state=api.ParticipantInfo.ACTIVE,
-            permission=desired_permissions(True),
+            permission=desired_permissions("admitted"),
             attributes={"totem.admission.state": "admitted"},
         )
         stale = api.ParticipantInfo(
-            identity=revoked.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(True)
+            identity=revoked.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("admitted")
         )
         lkapi = MagicMock()
         lkapi.__aenter__ = AsyncMock(return_value=lkapi)
@@ -1217,7 +1220,7 @@ class TestAdmission:
             update = lkapi.room.update_participant.await_args.args[0]
             assert update.room == session.slug
             assert update.identity == member.slug
-            assert update.permission == desired_permissions(True)
+            assert update.permission == desired_permissions("admitted")
             assert admission_for(session, member).decision == "admitted"
             assert admission_for(session, other).decision == "admitted"
             assert admission_for(session, revoked).decision == "revoked"
@@ -1242,7 +1245,7 @@ class TestAdmission:
 
             assert second.status_code == 204
             assert apply_permissions.call_args.args[0] == session.slug
-            assert apply_permissions.call_args.args[1][member.slug][0] is True
+            assert apply_permissions.call_args.args[1][member.slug] == "admitted"
             assert apply_permissions.call_count == 2
 
     def test_request_broadcast_runs_only_after_commit(self, django_capture_on_commit_callbacks):
@@ -1292,7 +1295,7 @@ class TestAdmission:
     def test_rolled_back_approval_does_not_broadcast(self):
         from totem.rooms import admission
 
-        request_id = join(self.client, self.base, self.member).json()["admission"]["request_id"]
+        request_id = join(self.client, self.base, self.member).json()["admission"]["event_id"]
         approve = admission.approve
         publish = Mock()
         enforce = Mock()
@@ -1310,7 +1313,7 @@ class TestAdmission:
             decide(self.client, self.base, self.keeper, request_id, AdmissionAction.APPROVE)
         publish.assert_not_called()
         enforce.assert_not_called()
-        assert not self.session.admissions.filter(request_id=request_id, event=AdmissionEvent.ADMITTED).exists()
+        assert not self.session.admissions.filter(user=self.member, event=AdmissionEvent.ADMITTED).exists()
 
     def test_committed_approval_broadcasts_even_when_permission_enforcement_fails(
         self, django_capture_on_commit_callbacks
@@ -1322,7 +1325,7 @@ class TestAdmission:
         base = self.base
         publish = Mock()
         with patch("totem.rooms.admission._publish_admission_invalidation", publish):
-            request_id = join(client, base, member).json()["admission"]["request_id"]
+            request_id = join(client, base, member).json()["admission"]["event_id"]
             publish.reset_mock()
             with patch(
                 "totem.rooms.admission.apply_participant_permissions",
@@ -1333,7 +1336,7 @@ class TestAdmission:
                 with django_capture_on_commit_callbacks(execute=True) as callbacks:
                     response = client.post(
                         f"{base}/admission/decision",
-                        {"request_ids": [request_id], "decision": "approve"},
+                        {"event_ids": [request_id], "decision": "approve"},
                         content_type="application/json",
                     )
 
@@ -1350,13 +1353,13 @@ class TestAdmission:
             self.member,
             self.base,
         )
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         events = []
         self.presence[member.slug] = api.ParticipantInfo(
-            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(False)
+            identity=member.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions("waiting")
         )
 
-        def enforce(room: str, permissions: dict[str, tuple[bool | None, str | None]]) -> set[str]:
+        def enforce(room: str, permissions: dict[str, str]) -> set[str]:
             from concurrent.futures import ThreadPoolExecutor
 
             from django.db import connections
@@ -1369,8 +1372,8 @@ class TestAdmission:
 
             with ThreadPoolExecutor(max_workers=1) as pool:
                 assert pool.submit(read_decision).result(timeout=5) == "admitted"
-            assert permissions[member.slug][0] is True
-            self.presence[member.slug].permission.CopyFrom(desired_permissions(True))
+            assert permissions[member.slug] == "admitted"
+            self.presence[member.slug].permission.CopyFrom(desired_permissions("admitted"))
             events.append("enforce")
             return {member.slug}
 
@@ -1378,7 +1381,7 @@ class TestAdmission:
             from django.db import connection
 
             assert not connection.in_atomic_block
-            assert self.presence[member.slug].permission == desired_permissions(True)
+            assert self.presence[member.slug].permission == desired_permissions("admitted")
             events.append(("notify", slug))
 
         with (
@@ -1427,11 +1430,11 @@ class TestAdmission:
             self.member,
             self.base,
         )
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         publish = Mock()
         with (
             patch("totem.rooms.admission.apply_participant_permissions", Mock(return_value=set())),
-            patch("totem.rooms.admission.publish_state", publish),
+            patch("totem.rooms.state_machine.publish_state", publish),
         ):
             _authenticate(client, keeper)
             response = decide(client, base, keeper, request_id, AdmissionAction.APPROVE)
@@ -1441,7 +1444,7 @@ class TestAdmission:
             publish.assert_called_once()
             room_state = publish.call_args.args[1]
             assert publish.call_args.args[0] == session.slug
-            assert room_state.metadata_invalidation_id is not None
+            assert room_state.admission_revision > 0
 
     def test_stale_approval_does_not_notify(self):
         client, session, keeper, member, base = (
@@ -1451,7 +1454,7 @@ class TestAdmission:
             self.member,
             self.base,
         )
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         publish = Mock()
         with (
             patch("totem.rooms.admission.apply_participant_permissions", Mock(return_value=set())),
@@ -1464,22 +1467,22 @@ class TestAdmission:
 
             assert response.status_code == 409
             publish.assert_not_called()
-            assert not session.admissions.filter(request_id=request_id, event=AdmissionEvent.ADMITTED).exists()
+            assert not session.admissions.filter(user=member, event=AdmissionEvent.ADMITTED).exists()
 
     @pytest.mark.parametrize(
-        ("remove_reason", "admission_reason"),
-        [("declined", "declined"), ("ban", "banned"), ("remove", "revoked")],
+        ("remove_reason", "admission_state"),
+        [("declined", "declined"), ("ban", "blocked"), ("remove", "removed")],
     )
-    def test_removal_reason_is_recoverable_from_admission_view(self, remove_reason, admission_reason):
+    def test_removal_state_is_recoverable_from_admission_view(self, remove_reason, admission_state):
         client, keeper, member, base = self.client, self.keeper, self.member, self.base
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         _authenticate(client, keeper)
 
-        response = client.post(f"{base}/remove/{member.slug}?reason={remove_reason}&request_id={request_id}")
+        response = client.post(f"{base}/remove/{member.slug}?reason={remove_reason}&event_id={request_id}")
 
         assert response.status_code == 200
         _authenticate(client, member)
-        assert client.get(f"{base}/admission/me").json()["reason"] == admission_reason
+        assert client.get(f"{base}/admission/me").json()["state"] == admission_state
 
     def test_ban_removal_retry_keeps_ban_reason(self):
         client = self.client
@@ -1487,14 +1490,14 @@ class TestAdmission:
         keeper = self.keeper
         member = self.member
         base = self.base
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         remove = Mock(side_effect=[LiveKitPermissionError("timeout", "unavailable"), None])
         with (
             patch("totem.rooms.admission.remove_participant", remove),
             patch("totem.rooms.admission._publish_admission_invalidation", Mock()),
         ):
             _authenticate(client, keeper)
-            url = f"{base}/remove/{member.slug}?reason=ban&request_id={request_id}"
+            url = f"{base}/remove/{member.slug}?reason=ban&event_id={request_id}"
 
             first = client.post(url)
             assert first.status_code == 504
@@ -1503,8 +1506,8 @@ class TestAdmission:
             assert second.status_code == 200
             remove.assert_has_calls(
                 [
-                    call(session.slug, member.slug, reason="ban", admission_state="blocked"),
-                    call(session.slug, member.slug, reason="ban", admission_state="blocked"),
+                    call(session.slug, member.slug, admission_state="blocked"),
+                    call(session.slug, member.slug, admission_state="blocked"),
                 ]
             )
 
@@ -1528,15 +1531,17 @@ class TestAdmission:
                 content_type="application/json",
             )
 
-        for user, admitted in ((keeper, True), (member, True)):
+        for user in (keeper, member):
             presence[user.slug] = api.ParticipantInfo(
-                identity=user.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(admitted)
+                identity=user.slug,
+                state=api.ParticipantInfo.ACTIVE,
+                permission=desired_permissions("admitted"),
             )
 
         with (
             patch("totem.rooms.admission.remove_participant", remove),
             patch("totem.rooms.admission._publish_admission_invalidation", Mock()),
-            patch("totem.rooms.api.publish_state", lambda *args: None),
+            patch("totem.rooms.api.publish_latest_state", lambda *args: None),
             patch("totem.rooms.api.mute_all_participants", lambda *args, **kwargs: None),
             patch("totem.rooms.admission.apply_participant_permissions", lambda *args, **kwargs: set()),
         ):
@@ -1553,8 +1558,8 @@ class TestAdmission:
             assert member.slug in Room.objects.get(session=session).banned_participants
             remove.assert_has_calls(
                 [
-                    call(session.slug, member.slug, reason="ban", admission_state="blocked"),
-                    call(session.slug, member.slug, reason="ban", admission_state="blocked"),
+                    call(session.slug, member.slug, admission_state="blocked"),
+                    call(session.slug, member.slug, admission_state="blocked"),
                 ]
             )
 
@@ -1569,7 +1574,7 @@ class TestAdmission:
             patch("totem.rooms.admission._publish_admission_invalidation", publish),
             patch("totem.rooms.admission.apply_participant_permissions", Mock(return_value=set())),
         ):
-            request_id = join(client, base, member).json()["admission"]["request_id"]
+            request_id = join(client, base, member).json()["admission"]["event_id"]
             publish.reset_mock()
             with django_capture_on_commit_callbacks(execute=True) as callbacks:
                 response = client.delete(f"{base}/admission/entries/{request_id}")
@@ -1577,7 +1582,7 @@ class TestAdmission:
             assert len(callbacks) == 1
             publish.assert_called_once_with(session.slug)
 
-            request_id = join(client, base, member).json()["admission"]["request_id"]
+            request_id = join(client, base, member).json()["admission"]["event_id"]
             publish.reset_mock()
             with django_capture_on_commit_callbacks(execute=True) as callbacks:
                 response = decide(client, base, keeper, request_id, AdmissionAction.DECLINE)
@@ -1585,7 +1590,7 @@ class TestAdmission:
             assert len(callbacks) == 1
             publish.assert_called_once_with(session.slug)
 
-            request_id = join(client, base, member).json()["admission"]["request_id"]
+            request_id = join(client, base, member).json()["admission"]["event_id"]
             publish.reset_mock()
             with django_capture_on_commit_callbacks(execute=True) as callbacks:
                 response = decide(client, base, keeper, request_id, AdmissionAction.PERMANENTLY_DECLINE)
@@ -1593,9 +1598,12 @@ class TestAdmission:
             assert len(callbacks) == 1
             publish.assert_called_once_with(session.slug)
 
+            _authenticate(client, member)
+            blocked_event_id = client.get(f"{base}/admission/me").json()["event_id"]
+            _authenticate(client, keeper)
             publish.reset_mock()
             with django_capture_on_commit_callbacks(execute=True) as callbacks:
-                response = decide(client, base, keeper, request_id, AdmissionAction.ALLOW)
+                response = decide(client, base, keeper, blocked_event_id, AdmissionAction.ALLOW)
             assert response.status_code == 204
             assert len(callbacks) == 1
             publish.assert_called_once_with(session.slug)
@@ -1615,10 +1623,12 @@ class TestAdmission:
         presence = self.presence
         base = self.base
         publish = Mock()
-        request_id = join(client, base, member).json()["admission"]["request_id"]
-        for user, admitted in ((keeper, True), (member, False)):
+        request_id = join(client, base, member).json()["admission"]["event_id"]
+        for user, admission_state in ((keeper, "admitted"), (member, "waiting")):
             presence[user.slug] = api.ParticipantInfo(
-                identity=user.slug, state=api.ParticipantInfo.ACTIVE, permission=desired_permissions(admitted)
+                identity=user.slug,
+                state=api.ParticipantInfo.ACTIVE,
+                permission=desired_permissions(admission_state),
             )
 
         def event(event_type: str, version: int, **details):
@@ -1630,7 +1640,7 @@ class TestAdmission:
 
         with (
             patch("totem.rooms.admission._publish_admission_invalidation", publish),
-            patch("totem.rooms.api.publish_state", lambda *args: None),
+            patch("totem.rooms.api.publish_latest_state", lambda *args: None),
             patch("totem.rooms.api.mute_all_participants", lambda *args, **kwargs: None),
             patch("totem.rooms.admission.apply_participant_permissions", lambda *args, **kwargs: set()),
         ):
@@ -1662,7 +1672,7 @@ class TestAdmission:
     def test_request_decline_retry_approval_preserves_request_history(self):
         client, keeper, member, base = self.client, self.keeper, self.member, self.base
         with patch("totem.rooms.admission.apply_participant_permissions", lambda *args, **kwargs: set()):
-            first_id = join(client, base, member).json()["admission"]["request_id"]
+            first_id = join(client, base, member).json()["admission"]["event_id"]
             assert decide(client, base, keeper, first_id, AdmissionAction.APPROVE).status_code == 204
         _authenticate(client, keeper)
         assert client.post(f"{base}/remove/{member.slug}").status_code == 200
@@ -1670,47 +1680,50 @@ class TestAdmission:
         with patch("totem.rooms.admission.apply_participant_permissions", lambda *args, **kwargs: set()):
             second = join(client, base, member)
             assert second.status_code == 200
-            second_id = second.json()["admission"]["request_id"]
+            second_id = second.json()["admission"]["event_id"]
             assert second_id != first_id
             assert decide(client, base, keeper, second_id, AdmissionAction.DECLINE).status_code == 204
             third = join(client, base, member)
             assert third.status_code == 200
-            third_id = third.json()["admission"]["request_id"]
+            third_id = third.json()["admission"]["event_id"]
             assert third_id != second_id
             assert decide(client, base, keeper, third_id, AdmissionAction.APPROVE).status_code == 204
 
         history = list(
             SessionAdmission.objects.filter(session=self.session, user=member)
             .order_by("date_created", "pk")
-            .values_list("event", "request_id")
+            .values_list("event", "pk")
         )
-        assert history == [
-            (AdmissionEvent.REQUESTED, UUID(first_id)),
-            (AdmissionEvent.ADMITTED, UUID(first_id)),
-            (AdmissionEvent.REVOKED, UUID(first_id)),
-            (AdmissionEvent.REQUESTED, UUID(second_id)),
-            (AdmissionEvent.DECLINED, UUID(second_id)),
-            (AdmissionEvent.REQUESTED, UUID(third_id)),
-            (AdmissionEvent.ADMITTED, UUID(third_id)),
+        assert [event for event, _ in history] == [
+            AdmissionEvent.REQUESTED,
+            AdmissionEvent.ADMITTED,
+            AdmissionEvent.REVOKED,
+            AdmissionEvent.REQUESTED,
+            AdmissionEvent.DECLINED,
+            AdmissionEvent.REQUESTED,
+            AdmissionEvent.ADMITTED,
         ]
+        assert [pk for event, pk in history if event == AdmissionEvent.REQUESTED] == [first_id, second_id, third_id]
         _authenticate(client, member)
         assert client.get(f"{base}/admission/me").json()["state"] == "admitted"
 
     def test_removal_and_reconnection_preserve_prior_admission_events(self):
         client, keeper, member, base = self.client, self.keeper, self.member, self.base
         with patch("totem.rooms.admission.apply_participant_permissions", lambda *args, **kwargs: set()):
-            request_id = join(client, base, member).json()["admission"]["request_id"]
+            request_id = join(client, base, member).json()["admission"]["event_id"]
             assert decide(client, base, keeper, request_id, AdmissionAction.APPROVE).status_code == 204
         _authenticate(client, keeper)
         assert client.post(f"{base}/remove/{member.slug}").status_code == 200
         reconnected = join(client, base, member)
         assert reconnected.status_code == 200
         assert reconnected.json()["admission"]["state"] == "waiting"
+        _authenticate(client, member)
+        assert client.get(f"{base}/admission/me").json()["state"] == "waiting"
 
         history = list(
             SessionAdmission.objects.filter(session=self.session, user=member)
             .order_by("date_created", "pk")
-            .values_list("event", "request_id")
+            .values_list("event", "pk")
         )
         assert [event for event, _ in history] == [
             AdmissionEvent.REQUESTED,
@@ -1718,17 +1731,17 @@ class TestAdmission:
             AdmissionEvent.REVOKED,
             AdmissionEvent.REQUESTED,
         ]
-        assert str(history[0][1]) == str(history[1][1]) == request_id
-        assert str(history[3][1]) != request_id
+        assert history[0] == (AdmissionEvent.REQUESTED, request_id)
+        assert history[3] == (AdmissionEvent.REQUESTED, reconnected.json()["admission"]["event_id"])
 
-    def test_expired_request_and_stale_request_ids_do_not_mutate_history(self):
+    def test_expired_request_and_stale_event_ids_do_not_mutate_history(self):
         client, keeper, member, base = self.client, self.keeper, self.member, self.base
-        request_id = join(client, base, member).json()["admission"]["request_id"]
+        request_id = join(client, base, member).json()["admission"]["event_id"]
         with patch.object(timezone, "now", lambda: self.session.start + timedelta(minutes=21)):
             before = list(
                 SessionAdmission.objects.filter(session=self.session, user=member)
                 .order_by("date_created", "pk")
-                .values_list("event", "request_id")
+                .values_list("event", "pk")
             )
             assert decide(client, base, keeper, request_id, AdmissionAction.APPROVE).status_code == 409
             assert join(client, base, member).status_code == 403
@@ -1736,19 +1749,19 @@ class TestAdmission:
                 list(
                     SessionAdmission.objects.filter(session=self.session, user=member)
                     .order_by("date_created", "pk")
-                    .values_list("event", "request_id")
+                    .values_list("event", "pk")
                 )
                 == before
             )
 
         with patch("totem.rooms.admission.apply_participant_permissions", Mock(return_value=set())):
-            stale = decide(client, base, keeper, str(uuid4()), AdmissionAction.APPROVE)
+            stale = decide(client, base, keeper, 99999999, AdmissionAction.APPROVE)
         assert stale.status_code == 409
         assert (
             list(
                 SessionAdmission.objects.filter(session=self.session, user=member)
                 .order_by("date_created", "pk")
-                .values_list("event", "request_id")
+                .values_list("event", "pk")
             )
             == before
         )

@@ -468,6 +468,18 @@ class TestSessionModel:
         assert closes == session.start + datetime.timedelta(minutes=10)
         assert not any(SessionAdmission._meta.db_table in query["sql"] for query in queries)
 
+    def test_joined_annotation_is_not_reused_for_another_user(self, db):
+        session = SessionFactory(start=timezone.now() + timezone.timedelta(days=1), duration_minutes=60)
+        first_user = UserFactory()
+        other_user = UserFactory()
+        session._joined_by_user = True
+        session._joined_by_user_id = first_user.pk
+
+        opens, closes = join_window(session, other_user)
+
+        assert opens == session.start - datetime.timedelta(minutes=15)
+        assert closes == session.start + datetime.timedelta(minutes=10)
+
     def test_precomputed_join_state_uses_shared_policy_without_admission_queries(self, db):
         session = SessionFactory(start=timezone.now() + timezone.timedelta(minutes=5), duration_minutes=60)
         user = UserFactory()

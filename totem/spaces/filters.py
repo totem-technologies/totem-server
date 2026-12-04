@@ -1,7 +1,17 @@
 import datetime
 from dataclasses import dataclass
 
-from django.db.models import BooleanField, Count, Exists, OuterRef, Prefetch, Q, Value, prefetch_related_objects
+from django.db.models import (
+    BooleanField,
+    Count,
+    Exists,
+    IntegerField,
+    OuterRef,
+    Prefetch,
+    Q,
+    Value,
+    prefetch_related_objects,
+)
 from django.urls import reverse
 from django.utils import timezone
 
@@ -30,12 +40,15 @@ def author_circle_count_prefetch(author_path: str = "author") -> Prefetch:
 
 
 def annotate_joined_status(queryset, user: User | None):
-    if user is None or not user.is_authenticated:
-        return queryset.annotate(_joined_by_user=Value(False, output_field=BooleanField()))
+    user_id = user.pk if user is not None and user.is_authenticated else None
+    joined = (
+        Exists(SessionAdmission.objects.filter(session_id=OuterRef("pk"), user_id=user_id, event=AdmissionEvent.JOINED))
+        if user_id is not None
+        else Value(False, output_field=BooleanField())
+    )
     return queryset.annotate(
-        _joined_by_user=Exists(
-            SessionAdmission.objects.filter(session_id=OuterRef("pk"), user_id=user.pk, event=AdmissionEvent.JOINED)
-        )
+        _joined_by_user=joined,
+        _joined_by_user_id=Value(user_id, output_field=IntegerField()),
     )
 
 
@@ -47,6 +60,7 @@ def prefetch_joined_status(sessions: list[Session], user: User) -> None:
     )
     for session in sessions:
         session._joined_by_user = session.pk in joined_ids
+        session._joined_by_user_id = user.pk if user.is_authenticated else None
 
 
 def upcoming_sessions_queryset(user: User | None = None) -> SessionQuerySet:
@@ -247,12 +261,11 @@ def session_detail_schema(
         joinable = can_join(
             session,
             user,
-            is_joined=getattr(session, "_joined_by_user", None),
             attending=attending,
         )
     else:
-        join_opens_at, join_closes_at = join_window(session, user, is_joined=False)
-        joinable = can_join(session, user, is_joined=False, attending=False)
+        join_opens_at, join_closes_at = join_window(session, user)
+        joinable = can_join(session, user, attending=False)
 
     # When this session can no longer be attended, point people at the
     # space's next one.
@@ -324,8 +337,10 @@ def _conflict_join_state(
 ) -> tuple[datetime.datetime, datetime.datetime | None, bool]:
     attendees = session._prefetched_objects_cache.get("attendees", ())
     attending = any(attendee.pk == user.pk for attendee in attendees)
-    opens, closes = join_window(session, user, is_joined=is_joined)
-    joinable = can_join(session, user, is_joined=is_joined, attending=attending)
+    session._joined_by_user = is_joined
+    session._joined_by_user_id = user.pk
+    opens, closes = join_window(session, user)
+    joinable = can_join(session, user, attending=attending)
     return opens, closes, joinable
 
 

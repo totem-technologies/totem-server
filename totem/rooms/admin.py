@@ -17,7 +17,7 @@ from totem.utils.admin import StaleDataCheckAdminMixin
 
 @admin.register(SessionAdmission)
 class SessionAdmissionAdmin(admin.ModelAdmin):
-    list_display = ("date_created", "session", "user", "event", "request_id", "actor")
+    list_display = ("date_created", "session", "user", "event", "actor")
     list_filter = (
         ("session", admin.RelatedOnlyFieldListFilter),
         ("user", admin.RelatedOnlyFieldListFilter),
@@ -26,7 +26,7 @@ class SessionAdmissionAdmin(admin.ModelAdmin):
     search_fields = ("session__slug", "session__title", "user__slug", "user__email", "user__name")
     date_hierarchy = "date_created"
     list_select_related = ("session", "user")
-    readonly_fields = ("date_created", "session", "user", "event", "request_id", "actor")
+    readonly_fields = ("date_created", "session", "user", "event", "actor")
 
     def get_queryset(self, request):
         queryset = super().get_queryset(request).select_related("session__space", "session__room", "user")

@@ -100,7 +100,6 @@ def test_computes_engagement_rsvp_and_feedback_metrics():
     first = SessionFactory(space=space, start=as_of - timedelta(days=2))
     first.attendees.add(keeper, returning, newcomer, no_show)
     _record_join(first, keeper, returning, newcomer)
-    _record_join(first, returning)
 
     second = SessionFactory(space=space, start=as_of - timedelta(days=1))
     second.attendees.add(keeper, returning)

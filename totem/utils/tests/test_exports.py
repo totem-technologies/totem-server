@@ -8,7 +8,6 @@ from django.urls import reverse
 from django.utils import timezone
 
 from totem.onboard.tests.factories import OnboardModelFactory
-from totem.rooms.models import AdmissionEvent, SessionAdmission
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.tests.factories import UserFactory
 from totem.utils.exports import csv_response
@@ -146,7 +145,6 @@ class TestGrantMetricsExport:
         session = SessionFactory(start=timezone.now() - timedelta(days=10))
         session.attendees.add(user)
         session.record_join(user)
-        SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.JOINED)
 
         url = reverse("admin:exports_download", args=["grant-metrics"])
         response = admin_client.get(url, {"year": str(timezone.now().year)})

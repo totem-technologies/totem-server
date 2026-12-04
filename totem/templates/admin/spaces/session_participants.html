@@ -13,7 +13,8 @@
 {% block extrahead %}
   {{ block.super }}
   <style>
-    .participant-page { max-width: 1440px; }
+    .participant-page { max-width: 1440px; min-width: 0; }
+    .breadcrumbs { white-space: normal; overflow-wrap: anywhere; }
     .participant-heading { margin: 1.5rem 0 1rem; }
     .participant-heading h1 { margin-bottom: .3rem; }
     .participant-subtitle { color: var(--body-quiet-color); margin: 0; }
@@ -50,19 +51,24 @@
     .participant-badge.joined, .participant-badge.first-time { border-color: var(--primary); }
     .participant-badge.first-time { color: var(--primary); }
     .participant-badge.banned { border-color: var(--error-fg); color: var(--error-fg); }
-    .participant-quiet { color: var(--body-quiet-color); }
+    .participant-quiet { color: var(--body-quiet-color); overflow-wrap: anywhere; }
     .participant-history { margin-top: .35rem; font-size: .85rem; }
     .participant-history summary { cursor: pointer; color: var(--link-fg); }
     .participant-history ul { margin: .4rem 0 0; padding-left: 1.2rem; }
     .participant-history code { overflow-wrap: anywhere; }
     .participant-back { margin-top: 1.25rem; }
     @media (max-width: 760px) {
+      #header { display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
+      #branding, #user-tools { float: none; min-width: 0; max-width: 100%; }
+      #user-tools { text-align: left; white-space: normal; overflow-wrap: anywhere; }
+      #content, #content-main { box-sizing: border-box; min-width: 0; max-width: 100%; width: 100%; }
+      .participant-page, .participant-quiet { box-sizing: border-box; min-width: 0; max-width: 100%; }
       .participant-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .participant-stat:nth-child(2) { border-right: 0; }
       .participant-stat:nth-child(-n+2) { border-bottom: 1px solid var(--border-color); }
       .participant-tools { align-items: stretch; flex-direction: column; }
-      .participant-filters { align-items: stretch; flex-wrap: wrap; }
-      .participant-filters input { min-width: 0; flex: 1 1 12rem; }
+      .participant-filters { align-items: stretch; flex-direction: column; }
+      .participant-filters input, .participant-filters select, .participant-filters button { box-sizing: border-box; max-width: 100%; min-width: 0; width: 100%; }
       .participant-table thead { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
       .participant-table, .participant-table tbody, .participant-table tr, .participant-table th, .participant-table td { display: block; width: auto; }
       .participant-table tr { border: 1px solid var(--border-color); border-radius: 6px; margin-bottom: .7rem; padding: .65rem .8rem; }
@@ -164,9 +170,8 @@
                     <ul>
                       {% for event in participant.history %}
                         <li>
-                          {% if event.actor == "historical_import" %}Imported historical record{% elif event.event == "joined" %}Joined{% elif event.event == "requested" %}Requested access{% elif event.event == "admitted" %}Admitted{% elif event.event == "revoked" %}Access revoked{% elif event.event == "blocked" %}Blocked{% elif event.event == "declined" %}Request declined{% elif event.event == "cancelled" %}Request cancelled{% elif event.event == "allowed" %}Allowed{% else %}{{ event.event|capfirst }}{% endif %}
+                          {% if event.actor == "historical_import" %}Imported historical record{% elif event.event == "requested" %}Requested access{% elif event.event == "declined" %}Request declined{% elif event.event == "revoked" %}Access revoked{% elif event.event == "cancelled" %}Request cancelled{% else %}{{ event.get_event_display|capfirst }}{% endif %}
                           <span class="participant-quiet"> · {% if event.actor == "historical_import" %}imported {{ event.date_created|date:"D M j, Y, P" }} (original date unknown){% else %}{{ event.date_created|date:"D M j, Y, P" }}{% if event.actor %} · by {{ event.actor }}{% endif %}{% endif %}</span>
-                          {% if event.request_id %}<details><summary>Diagnostic request ID</summary><code>{{ event.request_id }}</code></details>{% endif %}
                         </li>
                       {% endfor %}
                     </ul>

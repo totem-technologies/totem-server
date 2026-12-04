@@ -3,7 +3,7 @@ from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Q
 
 from totem.rooms.admission import eligibility_reason
-from totem.rooms.models import AdmissionDecision, AdmissionEvent, RoomStatus, SessionAdmission
+from totem.rooms.models import AdmissionEvent, RoomStatus, SessionAdmission
 from totem.spaces.models import Session, Space
 from totem.users.models import User
 
@@ -158,7 +158,6 @@ class Command(BaseCommand):
             and eligibility_reason(
                 sessions[session_id],
                 users[user_id],
-                AdmissionDecision.NONE,
                 attendees={users[user_id]} if (session_id, user_id) in attended_pairs else set(),
             )
             is None

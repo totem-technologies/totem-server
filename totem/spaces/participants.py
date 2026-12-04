@@ -6,33 +6,15 @@ attendee/joined many-to-many fields.
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from uuid import UUID
 
-from django.db.models import Count, Q
+from django.db.models import Count, Q, prefetch_related_objects
 from django.utils import timezone
 
-from totem.rooms.admission import AdmissionStatus, admission_statuses, closure_reason, keeper_identity, waiting_deadline
-from totem.rooms.models import AdmissionDecision, AdmissionEvent, Room, SessionAdmission
+from totem.rooms.admission import AdmissionStatus, admission_statuses, keeper_identity, view
+from totem.rooms.models import AdmissionEvent, Room, SessionAdmission
 from totem.users.models import User
 
 from .models import Session
-
-
-@dataclass(frozen=True)
-class AdmissionHistory:
-    event: str
-    date_created: datetime
-    actor: str
-    request_id: UUID | None
-
-    @property
-    def imported(self) -> bool:
-        return self.actor == "historical_import"
-
-    @property
-    def label(self) -> str:
-        return AdmissionEvent(self.event).label
 
 
 @dataclass(frozen=True)
@@ -51,7 +33,7 @@ class ParticipantInsight:
     registered: bool
     status: str | None
     approval_required: bool
-    history: list[AdmissionHistory]
+    history: list[SessionAdmission]
 
     @property
     def attendance_percent(self) -> int:
@@ -101,48 +83,43 @@ class ParticipantInsights(list[ParticipantInsight]):
 
 def _participant_status(
     user_id: int,
-    user_slug: str,
+    user: User,
     statuses: dict[int, AdmissionStatus],
     is_livekit: bool,
-    keeper_slug: str,
-    is_active: bool,
     is_banned: bool,
-    registered: bool,
-    closure: str | None,
     session: Session,
 ) -> str | None:
     if not is_livekit:
         return None
-    if not is_active:
-        return "not_eligible"
     if is_banned:
         return "banned"
     status = statuses.get(user_id)
-    is_keeper = user_slug == keeper_slug
-    if status and status.decision == AdmissionDecision.BLOCKED and not is_keeper:
-        return "permanently_declined"
-    if status and status.request_outcome:
-        return status.request_outcome
-    if status and status.decision == AdmissionDecision.REVOKED and status.request_event != AdmissionEvent.REQUESTED:
-        return "revoked"
-    if not registered:
-        return "not_eligible"
-    if is_keeper or (status and status.decision == AdmissionDecision.ADMITTED):
+    if user.slug == keeper_identity(session):
         return "admitted"
-    if status is None:
-        return closure
-    if status.request_event == AdmissionEvent.REQUESTED:
-        if closure:
-            return "expired"
-        now = timezone.now()
-        deadline = waiting_deadline(session, status, now)
-        expired_at = max(session.start, status.requested_at) + timedelta(minutes=20) if status.requested_at else None
-        return "expired" if deadline is None and expired_at is not None and expired_at <= now else "waiting"
-    return closure
+    if status and status.action and session.ended():
+        past_session_status = {
+            AdmissionEvent.DECLINED: "declined",
+            AdmissionEvent.CANCELLED: "cancelled",
+            AdmissionEvent.REVOKED: "revoked",
+            AdmissionEvent.REQUESTED: "expired",
+        }.get(status.action.event)
+        if past_session_status:
+            return past_session_status
+    if status and status.decision == AdmissionEvent.REVOKED and not status.request_outcome:
+        return "revoked"
+    admission_view = view(session, user, status)
+    if admission_view.reason and admission_view.state in ("blocked", "closed", "not_waiting"):
+        return admission_view.reason
+    if admission_view.state == "removed":
+        return "revoked"
+    if admission_view.state == "not_waiting" and status and status.decision == AdmissionEvent.REVOKED:
+        return "revoked"
+    return admission_view.state
 
 
 def participant_insights(session: Session) -> ParticipantInsights:
     now = timezone.now()
+    prefetch_related_objects([session], "attendees")
 
     def history(relation: str) -> Q:
         """Sessions that count towards a person's record: earlier than this one,
@@ -177,16 +154,13 @@ def participant_insights(session: Session) -> ParticipantInsights:
     )
     banned = _globally_banned_slugs([row["slug"] for row in rows])
     admission_users = {status.user.pk: status for status in admission_statuses(session, participant_ids)}
-    event_rows = (
-        SessionAdmission.objects.filter(session=session, user_id__in=participant_ids)
-        .order_by("user_id", "date_created", "pk")
-        .values("user_id", "event", "date_created", "actor", "request_id")
+    users = User.objects.in_bulk(participant_ids)
+    event_rows = SessionAdmission.objects.filter(session=session, user_id__in=participant_ids).order_by(
+        "user_id", "date_created", "pk"
     )
-    histories: dict[int, list[AdmissionHistory]] = {}
+    histories: dict[int, list[SessionAdmission]] = {}
     for event in event_rows:
-        histories.setdefault(event["user_id"], []).append(
-            AdmissionHistory(event["event"], event["date_created"], event["actor"], event["request_id"])
-        )
+        histories.setdefault(event.user_id, []).append(event)
     joined = set(
         SessionAdmission.objects.filter(session=session, event=AdmissionEvent.JOINED).values_list(
             "user__slug", flat=True
@@ -195,8 +169,6 @@ def participant_insights(session: Session) -> ParticipantInsights:
     room = getattr(session, "room", None)
     approval_required = room.approval_required if room else True
     is_livekit = session.space.meeting_provider == session.space.MeetingProviderChoices.LIVEKIT
-    keeper_slug = keeper_identity(session)
-    closure = closure_reason(session)
     banned_this_session = set(room.banned_participants) if room else set()
     return ParticipantInsights(
         [
@@ -214,14 +186,10 @@ def participant_insights(session: Session) -> ParticipantInsights:
                 registered=row["pk"] in attendee_ids,
                 status=_participant_status(
                     row["pk"],
-                    row["slug"],
+                    users[row["pk"]],
                     admission_users,
                     is_livekit,
-                    keeper_slug,
-                    row["is_active"],
                     row["slug"] in banned_this_session,
-                    row["pk"] in attendee_ids,
-                    closure.value if closure else None,
                     session,
                 ),
                 approval_required=approval_required,

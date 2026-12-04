@@ -3,6 +3,8 @@ import datetime
 from factory import Faker, SubFactory, post_generation
 from factory.django import DjangoModelFactory
 
+from totem.rooms.models import AdmissionEvent, SessionAdmission
+from totem.users.models import User
 from totem.users.tests.factories import UserFactory
 from totem.utils.factories import BaseMetaFactory
 
@@ -38,6 +40,12 @@ class SessionFactory(DjangoModelFactory, metaclass=BaseMetaFactory[Session]):
 
     class Meta:  # type: ignore
         model = Session
+
+
+def mark_joined(session: Session, *users: User) -> None:
+    SessionAdmission.objects.bulk_create(
+        [SessionAdmission(session=session, user=user, event=AdmissionEvent.JOINED) for user in users]
+    )
 
 
 class SpaceCategoryFactory(DjangoModelFactory, metaclass=BaseMetaFactory[SpaceCategory]):

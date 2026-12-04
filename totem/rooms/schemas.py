@@ -10,7 +10,6 @@ from __future__ import annotations
 from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Annotated, Literal, Optional, Union
-from uuid import UUID
 
 from ninja import Field, Schema, Status
 from pydantic import ConfigDict
@@ -141,6 +140,8 @@ class RoomState(Schema):
     session_slug: str
     version: int
     status: RoomStatus
+    approval_required: bool = True
+    admission_revision: int = 0
     turn_state: TurnState
     status_detail: StatusDetail
     current_speaker: Optional[str] = None  # user slug
@@ -151,7 +152,6 @@ class RoomState(Schema):
     round_number: int
     round_message: Optional[str] = None
     round_prompt_id: int | None = None
-    metadata_invalidation_id: UUID | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -259,16 +259,18 @@ class EventRequest(Schema):
 
 
 class AdmissionView(Schema):
-    state: Literal["not_waiting", "waiting", "admitted", "blocked", "closed"]
+    state: Literal[
+        "waiting", "admitted", "blocked", "closed", "declined", "cancelled", "expired", "removed", "not_waiting"
+    ]
     # EligibilityReason or RequestOutcome, plus requires_reapproval, expired, or revoked.
     reason: str | None = None
-    request_id: UUID | None = None
+    event_id: int | None = None
     expires_at: datetime | None = None
 
 
 class AdmissionEntry(Schema):
     user: PublicUserSchema
-    request_id: UUID
+    event_id: int
     reason: Literal["requires_reapproval"] | None = None
     requested_at: datetime | None = None
     expires_at: datetime | None = None
@@ -276,9 +278,9 @@ class AdmissionEntry(Schema):
 
 class AdmissionSnapshot(Schema):
     approval_required: bool
+    admission_revision: int
     waiting: list[AdmissionEntry]
     permanently_declined: list[AdmissionEntry]
-    admitted: list[str]
 
 
 class JoinResponse(Schema):
@@ -286,7 +288,6 @@ class JoinResponse(Schema):
 
     token: str
     is_already_present: bool
-    admission: AdmissionView
 
 
 class RoomErrorResponse(Schema):
@@ -355,5 +356,5 @@ class AdmissionAction(str, Enum):
 
 
 class AdmissionDecisionInput(Schema):
-    request_ids: list[UUID] = Field(min_length=1, max_length=50)
+    event_ids: list[int] = Field(min_length=1, max_length=50)
     decision: AdmissionAction

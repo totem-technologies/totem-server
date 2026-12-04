@@ -1,5 +1,4 @@
 import datetime
-from uuid import uuid4
 
 import pytest
 from django.db import connection
@@ -174,14 +173,12 @@ class TestParticipantInsights:
         session = SessionFactory(space__meeting_provider="livekit")
         admitted, declined = UserFactory(), UserFactory()
         session.attendees.add(admitted, declined)
-        request_id = uuid4()
         SessionAdmission.objects.create(session=session, user=admitted, event=AdmissionEvent.ADMITTED)
-        SessionAdmission.objects.create(
-            session=session, user=declined, event=AdmissionEvent.REVOKED, request_id=request_id
+        request = SessionAdmission.objects.create(session=session, user=declined, event=AdmissionEvent.REQUESTED)
+        SessionAdmission.objects.filter(pk=request.pk).update(
+            date_created=timezone.now() - datetime.timedelta(minutes=1)
         )
-        SessionAdmission.objects.create(
-            session=session, user=declined, event=AdmissionEvent.DECLINED, request_id=request_id
-        )
+        SessionAdmission.objects.create(session=session, user=declined, event=AdmissionEvent.DECLINED)
 
         insights = {insight.pk: insight for insight in participant_insights(session)}
 
@@ -194,9 +191,7 @@ class TestParticipantInsights:
         )
         user = UserFactory()
         session.attendees.add(user)
-        request = SessionAdmission.objects.create(
-            session=session, user=user, event=AdmissionEvent.REQUESTED, request_id=uuid4()
-        )
+        request = SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.REQUESTED)
         SessionAdmission.objects.filter(pk=request.pk).update(date_created=timezone.now() - datetime.timedelta(hours=1))
 
         (insight,) = participant_insights(session)
@@ -212,21 +207,19 @@ class TestParticipantInsights:
 
         (insight,) = participant_insights(session)
 
-        assert insight.history[0].imported is True
-        assert insight.history[0].label == "Joined"
+        assert insight.history[0].actor == "historical_import"
+        assert insight.history[0].get_event_display().capitalize() == "Joined"
 
     def test_past_session_keeps_revoked_and_declined_admission_states(self):
         session = past_session(space__meeting_provider="livekit")
         revoked, declined = UserFactory(), UserFactory()
         session.attendees.add(revoked, declined)
-        declined_request = uuid4()
         SessionAdmission.objects.create(session=session, user=revoked, event=AdmissionEvent.REVOKED)
-        SessionAdmission.objects.create(
-            session=session, user=declined, event=AdmissionEvent.REVOKED, request_id=declined_request
+        request = SessionAdmission.objects.create(session=session, user=declined, event=AdmissionEvent.REQUESTED)
+        SessionAdmission.objects.filter(pk=request.pk).update(
+            date_created=timezone.now() - datetime.timedelta(minutes=1)
         )
-        SessionAdmission.objects.create(
-            session=session, user=declined, event=AdmissionEvent.DECLINED, request_id=declined_request
-        )
+        SessionAdmission.objects.create(session=session, user=declined, event=AdmissionEvent.DECLINED)
 
         insights = {insight.pk: insight for insight in participant_insights(session)}
 
@@ -283,7 +276,6 @@ class TestParticipantInsights:
             user=requested_user,
             event=AdmissionEvent.REQUESTED,
             actor="participant",
-            request_id=uuid4(),
         )
 
         insights = {insight.pk: insight for insight in participant_insights(session)}
@@ -292,6 +284,6 @@ class TestParticipantInsights:
         assert insights[joined_user.pk].status == "not_eligible"
         assert insights[joined_user.pk].history[0].actor == "keeper"
         assert insights[requested_user.pk].status == "waiting"
-        assert insights[requested_user.pk].history[0].request_id == requested.request_id
+        assert insights[requested_user.pk].history[0].pk == requested.pk
         assert participant_insights(session).unique_joined == 1
         assert participant_insights(session).waiting == 1

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from functools import partial
 from typing import TYPE_CHECKING
 
 from django.db import transaction
@@ -286,6 +285,17 @@ def _bump_prompts_revision(session: Session) -> None:
     session.save(update_fields=["prompts_revision", "date_modified"])
 
 
+def publish_latest_state(session_slug: str) -> None:
+    """Publish a fresh room snapshot while holding the Session row lock."""
+    from totem.spaces.models import Session
+
+    with transaction.atomic():
+        session = Session.objects.select_for_update().filter(slug=session_slug).first()
+        room = Room.objects.filter(session=session).first() if session else None
+        if room is not None:
+            publish_state(session_slug, room.to_state())
+
+
 def persist_room_state_change(
     room: Room,
     state_before: RoomState,
@@ -310,7 +320,7 @@ def persist_room_state_change(
         snapshot=state.dict(),
     )
     if publish:
-        transaction.on_commit(partial(publish_state, room.session.slug, state))
+        transaction.on_commit(lambda slug=room.session.slug: publish_latest_state(slug))
     return state
 
 

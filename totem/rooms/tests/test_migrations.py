@@ -1,5 +1,5 @@
 from django.conf import settings
-from django.db import connection
+from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TransactionTestCase
 
@@ -214,21 +214,27 @@ class ImportJoinedSessionsMigrationTests(TransactionTestCase):
             {self.users[0].pk, self.users[3].pk},
         )
 
+    def test_joined_admission_is_unique_per_session_and_user(self):
+        Admission = self.apps.get_model("rooms", "SessionAdmission")
+        session_id, user_id = next(iter(Admission.objects.filter(event="joined").values_list("session_id", "user_id")))
+
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Admission.objects.create(session_id=session_id, user_id=user_id, event="joined")
+
+        Admission.objects.create(session_id=session_id, user_id=user_id, event="admitted")
+
     def test_repeated_migration_import_is_idempotent(self):
         from importlib import import_module
 
         migration = import_module("totem.rooms.migrations.0006_room_approval_required_sessionadmission")
         Admission = self.apps.get_model("rooms", "SessionAdmission")
+        self.assertNotIn("request_id", {field.name for field in Admission._meta.get_fields()})
         before = list(
-            Admission.objects.order_by("session_id", "user_id").values_list(
-                "session_id", "user_id", "event", "request_id", "actor"
-            )
+            Admission.objects.order_by("session_id", "user_id").values_list("session_id", "user_id", "event", "actor")
         )
         with connection.schema_editor() as schema_editor:
             migration.import_joined_sessions(self.apps, schema_editor)
         after = list(
-            Admission.objects.order_by("session_id", "user_id").values_list(
-                "session_id", "user_id", "event", "request_id", "actor"
-            )
+            Admission.objects.order_by("session_id", "user_id").values_list("session_id", "user_id", "event", "actor")
         )
         self.assertEqual(after, before)

@@ -121,14 +121,15 @@ class Room(BaseModel):
             round_number=self.round_number,
             round_message=round.prompt or None if round else None,
             round_prompt_id=round.prepared_prompt_id if round else None,
+            approval_required=self.approval_required,
+            admission_revision=(
+                SessionAdmission.objects.filter(session_id=self.session_id)
+                .order_by("-pk")
+                .values_list("pk", flat=True)
+                .first()
+                or 0
+            ),
         )
-
-
-class AdmissionDecision(models.TextChoices):
-    NONE = "none"
-    ADMITTED = "admitted"
-    REVOKED = "revoked"
-    BLOCKED = "blocked"
 
 
 class AdmissionEvent(models.TextChoices):
@@ -153,16 +154,17 @@ class SessionAdmission(models.Model):
     session = models.ForeignKey("spaces.Session", on_delete=models.CASCADE, related_name="admissions")
     user = models.ForeignKey("users.User", on_delete=models.CASCADE, related_name="session_admissions")
     event = models.CharField(max_length=24, choices=AdmissionEvent.choices)
-    request_id = models.UUIDField(null=True, db_index=True)
+
     actor = models.CharField(max_length=50, blank=True)
 
     class Meta:
         ordering = ["date_created", "pk"]
-        indexes = [
-            models.Index(fields=["session", "user", "event", "-date_created"], name="admsessusr_evt_dt_idx"),
-            models.Index(
-                fields=["session", "user", "request_id", "event", "-date_created"],
-                name="admsessusr_req_evt_dt_idx",
+        indexes = [models.Index(fields=["session", "user", "event", "-date_created"], name="admsessusr_evt_dt_idx")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["session", "user"],
+                condition=models.Q(event=AdmissionEvent.JOINED),
+                name="unique_joined_admission_per_session_user",
             ),
         ]
 

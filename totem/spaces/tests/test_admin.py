@@ -1,7 +1,6 @@
 import csv
 import datetime
 import io
-from uuid import uuid4
 
 import pytest
 from django.contrib import admin
@@ -369,13 +368,8 @@ class TestSessionParticipantsView:
         session.space.meeting_provider = session.space.MeetingProviderChoices.LIVEKIT
         session.space.save(update_fields=["meeting_provider"])
         user = UserFactory(name="Cancelled requester")
-        request_id = uuid4()
-        SessionAdmission.objects.create(
-            session=session, user=user, event=AdmissionEvent.REQUESTED, request_id=request_id
-        )
-        SessionAdmission.objects.create(
-            session=session, user=user, event=AdmissionEvent.CANCELLED, request_id=request_id
-        )
+        SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.REQUESTED)
+        SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.CANCELLED)
 
         content = admin_client.get(reverse("admin:spaces_session_participants", args=[session.pk])).content.decode()
 
@@ -404,13 +398,8 @@ class TestSessionParticipantsView:
         session.space.save(update_fields=["meeting_provider"])
         user = UserFactory(name="Declined twice")
         for _ in range(2):
-            request_id = uuid4()
-            SessionAdmission.objects.create(
-                session=session, user=user, event=AdmissionEvent.REQUESTED, request_id=request_id
-            )
-            SessionAdmission.objects.create(
-                session=session, user=user, event=AdmissionEvent.DECLINED, request_id=request_id
-            )
+            SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.REQUESTED)
+            SessionAdmission.objects.create(session=session, user=user, event=AdmissionEvent.DECLINED)
 
         content = admin_client.get(reverse("admin:spaces_session_participants", args=[session.pk])).content.decode()
         row_start = content.rfind("<tr", 0, content.index(user.email))
@@ -419,6 +408,7 @@ class TestSessionParticipantsView:
         assert row.count("Request declined") >= 2
         assert row.count("Requested access") == 2
         assert "Access revoked" not in row
+        assert "Diagnostic request ID" not in row
 
     def test_filter_form_persists_search_and_status(self, admin_client):
         session = SessionFactory()

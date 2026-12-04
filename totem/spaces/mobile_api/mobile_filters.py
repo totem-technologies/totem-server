@@ -77,7 +77,6 @@ def session_detail_schema(session: Session, user: User):
         joinable=can_join(
             session,
             user,
-            is_joined=getattr(session, "_joined_by_user", None),
             attending=attending,
         ),
         ended=ended,
@@ -114,7 +113,6 @@ def next_session_schema(next_session: Session, user: User):
         joinable=can_join(
             next_session,
             user,
-            is_joined=getattr(next_session, "_joined_by_user", None),
             attending=attending,
         ),
     )
