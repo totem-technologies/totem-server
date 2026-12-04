@@ -33,6 +33,8 @@ class Conversation(SluggedModel):
         indexes = [
             models.Index(fields=["keeper", "-latest_message_at", "-id"], name="msg_conv_keeper_activity"),
             models.Index(fields=["participant", "-latest_message_at", "-id"], name="msg_conv_part_activity"),
+            models.Index(fields=["keeper", "keeper_revision", "id"], name="msg_keeper_sync_rev"),
+            models.Index(fields=["participant", "participant_revision", "id"], name="msg_part_sync_rev"),
         ]
 
 

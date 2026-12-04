@@ -51,6 +51,16 @@ class MessagePageSchema(Schema):
     after_cursor: str | None
 
 
+class SyncResponseSchema(Schema):
+    revision: str
+    server_revision: str
+    changed: bool
+    reset: bool
+    total_unread_count: int
+    conversations: list[ConversationSummarySchema]
+    next_cursor: str | None
+
+
 class ReadMessageSchema(Schema):
     up_to_sequence: int = Field(ge=0)
 

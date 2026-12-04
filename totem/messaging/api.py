@@ -1,3 +1,6 @@
+from typing import Literal
+
+from django.db import transaction
 from django.db.models import Q
 from django.http import Http404, HttpRequest
 from django.shortcuts import get_object_or_404
@@ -10,8 +13,10 @@ from .cursors import (
     InvalidCursor,
     decode_inbox_cursor,
     decode_message_cursor,
+    decode_sync_cursor,
     encode_inbox_cursor,
     encode_message_cursor,
+    encode_sync_cursor,
 )
 from .models import Conversation, InboxState, Message
 from .policy import can_access_conversation, can_message
@@ -25,6 +30,7 @@ from .schemas import (
     ReadMessageSchema,
     ReadStateSchema,
     SendMessageSchema,
+    SyncResponseSchema,
 )
 from .services import (
     ConversationForbidden,
@@ -42,6 +48,8 @@ MAX_INBOX_PAGE_SIZE = 50
 DEFAULT_MESSAGE_PAGE_SIZE = 30
 MAX_MESSAGE_PAGE_SIZE = 100
 MAX_PEER_SEARCH_LENGTH = 100
+DEFAULT_SYNC_PAGE_SIZE = 50
+MAX_SYNC_PAGE_SIZE = 100
 
 
 def _authorized_conversation(user: User, conversation_id: str) -> Conversation:
@@ -94,6 +102,142 @@ def _summary_schema(conversation: Conversation, user: User) -> ConversationSumma
 
 def _message_cursor_error() -> HttpError:
     return HttpError(400, "Invalid or expired cursor.")
+
+
+def _unchanged_sync_response(state: InboxState) -> SyncResponseSchema:
+    return SyncResponseSchema(
+        revision=str(state.revision),
+        server_revision=str(state.revision),
+        changed=False,
+        reset=False,
+        total_unread_count=state.total_unread_count,
+        conversations=[],
+        next_cursor=None,
+    )
+
+
+def _sync_page(
+    user: User,
+    state: InboxState,
+    *,
+    mode: Literal["bootstrap", "delta"],
+    base_revision: int,
+    anchor_revision: int,
+    reset: bool,
+    limit: int,
+    after_revision: int | None = None,
+    after_pk: int | None = None,
+    cursor_reset: bool | None = None,
+) -> SyncResponseSchema:
+    revision_field = (
+        "keeper_revision" if KeeperProfile.objects.filter(user_id=user.pk).exists() else "participant_revision"
+    )
+    conversations = Conversation.objects.filter(
+        Q(keeper_id=user.pk) | Q(participant_id=user.pk),
+        latest_message_at__isnull=False,
+        **{f"{revision_field}__gt": base_revision, f"{revision_field}__lte": anchor_revision},
+    ).select_related("keeper", "participant", "latest_message", "keeper__keeper_profile", "participant__keeper_profile")
+    if after_revision is not None and after_pk is not None:
+        conversations = conversations.filter(
+            Q(**{f"{revision_field}__gt": after_revision}) | Q(**{revision_field: after_revision}, pk__gt=after_pk)
+        )
+
+    rows = list(conversations.order_by(revision_field, "pk")[: limit + 1])
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    next_cursor = None
+    if has_more and rows:
+        last = rows[-1]
+        next_cursor = encode_sync_cursor(
+            user_id=user.pk,
+            mode=mode,
+            anchor_revision=anchor_revision,
+            base_revision=base_revision,
+            last_revision=getattr(last, revision_field),
+            last_conversation_pk=last.pk,
+            reset=reset if cursor_reset is None else cursor_reset,
+        )
+
+    visible_rows = [conversation for conversation in rows if can_access_conversation(user, conversation)]
+    return SyncResponseSchema(
+        revision=str(anchor_revision),
+        server_revision=str(state.revision),
+        changed=True,
+        reset=reset,
+        total_unread_count=state.total_unread_count,
+        conversations=[_summary_schema(conversation, user) for conversation in visible_rows],
+        next_cursor=next_cursor,
+    )
+
+
+@router.get("/sync", response=SyncResponseSchema, url_name="messages_sync")
+def sync_messages(
+    request: HttpRequest,
+    revision: str | None = None,
+    cursor: str | None = None,
+    limit: int = Query(DEFAULT_SYNC_PAGE_SIZE, ge=1, le=MAX_SYNC_PAGE_SIZE),
+) -> SyncResponseSchema:
+    user: User = request.user  # type: ignore
+    if revision is not None and cursor is not None:
+        raise HttpError(400, "Provide either revision or cursor, not both.")
+
+    if cursor is not None:
+        try:
+            sync_cursor = decode_sync_cursor(cursor, user_id=user.pk)
+        except InvalidCursor as error:
+            raise _message_cursor_error() from error
+        with transaction.atomic():
+            state, _created = InboxState.objects.get_or_create(user=user)
+            state = InboxState.objects.select_for_update().get(pk=state.pk)
+            if sync_cursor.anchor_revision > state.revision:
+                raise _message_cursor_error()
+            return _sync_page(
+                user,
+                state,
+                mode=sync_cursor.mode,
+                base_revision=sync_cursor.base_revision,
+                anchor_revision=sync_cursor.anchor_revision,
+                reset=False,
+                limit=limit,
+                after_revision=sync_cursor.last_revision,
+                after_pk=sync_cursor.last_conversation_pk,
+                cursor_reset=sync_cursor.reset,
+            )
+
+    since_revision: int | None = None
+    if revision is not None:
+        try:
+            since_revision = int(revision)
+        except ValueError as error:
+            raise HttpError(400, "Revision must be a non-negative integer.") from error
+        if since_revision < 0:
+            raise HttpError(400, "Revision must be a non-negative integer.")
+
+    state, _created = InboxState.objects.get_or_create(user=user)
+    if since_revision is not None and since_revision > state.revision:
+        raise HttpError(400, "Revision is newer than the server revision.")
+    if since_revision is not None and since_revision == state.revision and state.reset_revision <= since_revision:
+        return _unchanged_sync_response(state)
+
+    with transaction.atomic():
+        state = InboxState.objects.select_for_update().get(pk=state.pk)
+        if since_revision is not None and since_revision > state.revision:
+            raise HttpError(400, "Revision is newer than the server revision.")
+        if since_revision is not None and since_revision == state.revision and state.reset_revision <= since_revision:
+            return _unchanged_sync_response(state)
+
+        reset = since_revision is None or since_revision < state.reset_revision
+        mode = "bootstrap" if reset else "delta"
+        base_revision = 0 if reset else since_revision or 0
+        return _sync_page(
+            user,
+            state,
+            mode=mode,
+            base_revision=base_revision,
+            anchor_revision=state.revision,
+            reset=reset,
+            limit=limit,
+        )
 
 
 @router.get("/conversations", response=ConversationPageSchema, url_name="messages_conversations")

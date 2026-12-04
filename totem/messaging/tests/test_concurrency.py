@@ -1,9 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
 from django.test import Client
 from django.urls import reverse
 
@@ -73,6 +73,54 @@ def test_concurrent_sends_advance_sequences_without_lost_unread_updates():
     assert conversation.latest_message_sequence == 2
     assert conversation.participant_unread_count == 2
     assert participant_state.total_unread_count == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_sync_revisions_follow_lock_and_commit_order():
+    keeper = KeeperProfileFactory().user
+    participants = [UserFactory(), UserFactory()]
+    conversations = []
+    for participant in participants:
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        conversations.append(Conversation.objects.create(keeper=keeper, participant=participant))
+
+    first_write_done = Event()
+    allow_first_commit = Event()
+    second_write_started = Event()
+
+    def first_write() -> None:
+        close_old_connections()
+        try:
+            with transaction.atomic():
+                send_message(keeper, conversations[0].slug, "first", uuid4())
+                first_write_done.set()
+                assert allow_first_commit.wait(timeout=5)
+        finally:
+            close_old_connections()
+
+    def second_write() -> None:
+        close_old_connections()
+        try:
+            assert first_write_done.wait(timeout=5)
+            second_write_started.set()
+            send_message(keeper, conversations[1].slug, "second", uuid4())
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(first_write)
+        assert first_write_done.wait(timeout=5)
+        second = executor.submit(second_write)
+        assert second_write_started.wait(timeout=5)
+        allow_first_commit.set()
+        first.result(timeout=10)
+        second.result(timeout=10)
+
+    revisions = list(
+        Conversation.objects.filter(keeper=keeper).order_by("keeper_revision").values_list("keeper_revision", flat=True)
+    )
+    assert revisions == [1, 2]
 
 
 @pytest.mark.django_db(transaction=True)
