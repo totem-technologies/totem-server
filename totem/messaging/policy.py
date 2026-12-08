@@ -37,8 +37,14 @@ def can_start_conversation(user: User, peer: User) -> bool:
     return peer.pk in eligible_peer_ids(user, {peer.pk})
 
 
-def _has_history(conversation: Conversation) -> bool:
+def has_message_history(conversation: Conversation) -> bool:
     return conversation.latest_message_id is not None or conversation.messages.exists()
+
+
+def conversation_pairs_for_user(user_id: int, peer_ids: list[int]) -> QuerySet[Conversation]:
+    return Conversation.objects.filter(
+        Q(keeper_id=user_id, participant_id__in=peer_ids) | Q(participant_id=user_id, keeper_id__in=peer_ids)
+    )
 
 
 def can_view_conversation(user: User, conversation: Conversation) -> bool:
@@ -47,8 +53,8 @@ def can_view_conversation(user: User, conversation: Conversation) -> bool:
         return False
     if not conversation.keeper.is_active or not conversation.participant.is_active:
         return False
-    if _has_history(conversation):
-        return conversation.keeper_was_keeper and not conversation.participant_was_keeper
+    if has_message_history(conversation):
+        return conversation.roles_were_eligible
     if not is_messaging_keeper(conversation.keeper) or is_messaging_keeper(conversation.participant):
         return False
     peer = conversation.participant if user.pk == conversation.keeper_id else conversation.keeper
@@ -62,27 +68,16 @@ def can_send_conversation(user: User, conversation: Conversation) -> bool:
     if not conversation.keeper.is_active or not conversation.participant.is_active:
         return False
     if (
-        not conversation.keeper_was_keeper
-        or conversation.participant_was_keeper
+        not conversation.roles_were_eligible
         or not is_messaging_keeper(conversation.keeper)
         or is_messaging_keeper(conversation.participant)
     ):
         return False
-    if _has_history(conversation):
+    if has_message_history(conversation):
         return True
     return can_start_conversation(
         user, conversation.participant if user.pk == conversation.keeper_id else conversation.keeper
     )
-
-
-def can_access_conversation(user: User, conversation: Conversation) -> bool:
-    """Backward-compatible name for view authorization."""
-    return can_view_conversation(user, conversation)
-
-
-def can_message(user: User, peer: User) -> bool:
-    """Backward-compatible name for new-conversation eligibility."""
-    return can_start_conversation(user, peer)
 
 
 def can_manage_session_audience(user: User, session: Session) -> bool:
@@ -99,9 +94,9 @@ def eligible_session_participants(session: Session, audience: str) -> QuerySet[U
     return recipients.order_by("pk")
 
 
-def session_messaging_capabilities(user: User, sessions: list[Session]) -> dict[int, tuple[bool, bool, bool]]:
+def session_messaging_capabilities(user: User, sessions: list[Session]) -> dict[int, tuple[bool, bool]]:
     if not user.is_active:
-        return {session.pk: (False, False, False) for session in sessions}
+        return {session.pk: (False, False) for session in sessions}
 
     is_keeper = is_messaging_keeper(user)
     managed_ids = {session.pk for session in sessions if session.space.author_id == user.pk} if is_keeper else set()
@@ -125,7 +120,4 @@ def session_messaging_capabilities(user: User, sessions: list[Session]) -> dict[
             .values_list("pk", flat=True)
         )
 
-    return {
-        session.pk: (session.pk in startable_ids, session.pk in managed_ids, session.pk in managed_ids)
-        for session in sessions
-    }
+    return {session.pk: (session.pk in startable_ids, session.pk in managed_ids) for session in sessions}

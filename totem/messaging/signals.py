@@ -2,7 +2,7 @@ from collections import defaultdict
 
 from django.db import transaction
 from django.db.models import Q
-from django.db.models.signals import post_save, pre_delete, pre_save
+from django.db.models.signals import post_save, pre_delete
 from django.dispatch import receiver
 
 from totem.users.models import KeeperProfile, User
@@ -77,24 +77,6 @@ def _refresh_user_conversations(user_id: int, *, inaccessible: bool = False, res
         if reset:
             state.reset_revision = state.revision
         state.save(update_fields=["revision", "total_unread_count", "reset_revision"])
-
-
-@receiver(pre_save, sender=User)
-def remember_active_status(sender: type[User], instance: User, **kwargs: object) -> None:
-    update_fields = kwargs.get("update_fields")
-    should_check = update_fields is None or "is_active" in update_fields
-    instance._messaging_previous_active = (
-        User.objects.filter(pk=instance.pk).values_list("is_active", flat=True).first()
-        if instance.pk is not None and should_check
-        else None
-    )
-
-
-@receiver(post_save, sender=User)
-def refresh_after_active_status_change(sender: type[User], instance: User, **kwargs: object) -> None:
-    previous_active = getattr(instance, "_messaging_previous_active", None)
-    if previous_active is not None and previous_active != instance.is_active:
-        _refresh_user_conversations(instance.pk, inaccessible=not instance.is_active, reset=True)
 
 
 @receiver(post_save, sender=KeeperProfile)

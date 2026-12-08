@@ -4,6 +4,8 @@ from auditlog.admin import LogEntryAdmin
 from auditlog.models import LogEntry
 from django.contrib import admin
 from django.contrib.auth import admin as auth_admin
+from django.db import transaction
+from django.db.models import QuerySet
 from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import render
 from django.urls import URLPattern, URLResolver, path, reverse
@@ -85,6 +87,13 @@ class UserAdmin(UserAdminImpersonateMixin, ExportCsvMixin, auth_admin.UserAdmin)
             "user_change_url": reverse("admin:users_user_change", args=[user.pk]),
         }
         return render(request, "admin/users/user_sessions.html", context)
+
+    @override
+    def delete_queryset(self, request: HttpRequest, queryset: QuerySet[User]) -> None:
+        with transaction.atomic():
+            user_ids = list(queryset.values_list("pk", flat=True))
+            list(User.objects.select_for_update().filter(pk__in=user_ids).order_by("pk"))
+            super().delete_queryset(request, queryset)
 
     def has_add_permission(self, request: HttpRequest) -> bool:
         # Other admins ask this when rendering user relation widgets (attendees,

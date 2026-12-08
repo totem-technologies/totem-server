@@ -10,6 +10,7 @@ from totem.api.api import mobile_api
 from totem.notifications.models import FCMDevice
 from totem.notifications.schemas import MessageNotificationPayload
 from totem.notifications.services import initialize_firebase, send_message_notifications
+from totem.users.models import User
 from totem.users.tests.factories import UserFactory
 from totem.utils.pool import ThreadPool
 
@@ -91,6 +92,38 @@ def test_missing_credentials_prevent_delivery_without_deactivating_fid():
     send.assert_not_called()
     device.refresh_from_db()
     assert device.active
+
+
+@pytest.mark.django_db
+def test_inactive_recipient_account_is_not_notified():
+    recipient = UserFactory(is_active=False)
+    FCMDevice.objects.create(user=recipient, fid="inactive-account-installation")
+    with (
+        patch("totem.notifications.services.initialize_firebase", return_value=True) as initialize,
+        patch("totem.notifications.services.messaging.send") as send,
+    ):
+        send_message_notifications([(recipient.pk, "conversation", "message")])
+
+    initialize.assert_not_called()
+    send.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_account_deactivated_before_delivery_is_rechecked():
+    recipient = UserFactory()
+    FCMDevice.objects.create(user=recipient, fid="deactivated-before-delivery")
+
+    def deactivate_recipient():
+        User.objects.filter(pk=recipient.pk).update(is_active=False)
+        return True
+
+    with (
+        patch("totem.notifications.services.initialize_firebase", side_effect=deactivate_recipient),
+        patch("totem.notifications.services.messaging.send") as send,
+    ):
+        send_message_notifications([(recipient.pk, "conversation", "message")])
+
+    send.assert_not_called()
 
 
 @pytest.mark.django_db
@@ -182,6 +215,35 @@ def test_message_notification_payload_is_registered_in_mobile_openapi():
     assert payload_schema["required"] == ["type", "conversation_id", "message_id"]
     assert set(payload_schema["properties"]) == {"type", "conversation_id", "message_id"}
     assert payload_schema["properties"]["type"]["const"] == "message_received"
+
+    operations = {
+        operation["operationId"]
+        for path_item in schema["paths"].values()
+        for operation in path_item.values()
+        if isinstance(operation, dict) and "operationId" in operation
+    }
+    assert {
+        "messages_sync",
+        "messages_conversations",
+        "messages_conversation_create",
+        "messages_conversation_detail",
+        "messages_history",
+        "messages_send",
+        "messages_read",
+        "messages_recipients",
+        "messages_session_participants",
+        "messages_session_participant_profile",
+        "messages_session_send",
+    } <= operations
+    assert {
+        "MessageSchema",
+        "ConversationSummarySchema",
+        "ConversationPageSchema",
+        "MessagePageSchema",
+        "SyncResponseSchema",
+        "BulkSessionMessageSchema",
+        "BulkSessionMessageResponseSchema",
+    } <= schema["components"]["schemas"].keys()
 
 
 def test_worker_queue_submission_is_nonblocking_when_full():

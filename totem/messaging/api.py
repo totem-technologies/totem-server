@@ -2,7 +2,20 @@ from datetime import timedelta
 from typing import Any, Literal, cast
 
 from django.db import transaction
-from django.db.models import BigIntegerField, Case, Count, Exists, F, OuterRef, Q, QuerySet, Subquery, When
+from django.db.models import (
+    BigIntegerField,
+    BooleanField,
+    Case,
+    Count,
+    Exists,
+    F,
+    OuterRef,
+    Q,
+    QuerySet,
+    Subquery,
+    Value,
+    When,
+)
 from django.db.models.functions import Coalesce
 from django.http import Http404, HttpRequest
 from django.shortcuts import get_object_or_404
@@ -25,10 +38,11 @@ from .cursors import (
 )
 from .models import Conversation, InboxState, Message
 from .policy import (
-    can_access_conversation,
     can_manage_session_audience,
-    can_message,
     can_send_conversation,
+    can_start_conversation,
+    can_view_conversation,
+    conversation_pairs_for_user,
     eligible_session_participants,
     is_messaging_keeper,
 )
@@ -62,6 +76,7 @@ from .services import (
     MessageConflict,
     _lock_messaging_users,
     mark_read,
+    reorient_empty_conversation,
     send_message,
 )
 from .throttling import consume_local_limit, consume_persistent_limit
@@ -110,7 +125,7 @@ def _authorized_conversation(user: User, conversation_id: str) -> Conversation:
         ),
         slug=conversation_id,
     )
-    if not can_access_conversation(user, conversation):
+    if not can_view_conversation(user, conversation):
         raise Http404
     return conversation
 
@@ -234,7 +249,7 @@ def _sync_page(
             last_conversation_pk=last.pk,
         )
 
-    visible_rows = [conversation for conversation in rows if can_access_conversation(user, conversation)]
+    visible_rows = [conversation for conversation in rows if can_view_conversation(user, conversation)]
     return SyncResponseSchema(
         revision=str(base_revision if next_cursor else anchor_revision),
         server_revision=str(state.revision),
@@ -327,6 +342,7 @@ def list_conversations(
     cursor: str | None = None,
 ) -> ConversationPageSchema:
     user: User = request.user  # type: ignore
+    consume_local_limit(user.pk, "inbox", limit=120, window=timedelta(minutes=1))
     normalized_search = (search or "").strip()
     if len(normalized_search) > MAX_PEER_SEARCH_LENGTH:
         raise HttpError(422, "invalid_request")
@@ -381,7 +397,7 @@ def list_conversations(
                 revision=sync_revision,
             )
 
-        visible_rows = [conversation for conversation in rows if can_access_conversation(user, conversation)]
+        visible_rows = [conversation for conversation in rows if can_view_conversation(user, conversation)]
         return ConversationPageSchema(
             items=[_summary_schema(conversation, user) for conversation in visible_rows],
             next_cursor=next_cursor,
@@ -409,22 +425,27 @@ def resolve_conversation(request: HttpRequest, payload: ConversationCreateSchema
         user = locked_users[user.pk]
         recipient = locked_users[recipient.pk]
         conversation = (
-            Conversation.objects.select_related(
+            conversation_pairs_for_user(user.pk, [recipient.pk])
+            .select_for_update(of=("self",))
+            .select_related(
                 "keeper",
                 "participant",
                 "latest_message__sender",
                 "keeper__keeper_profile",
                 "participant__keeper_profile",
             )
-            .filter(Q(keeper=user, participant=recipient) | Q(keeper=recipient, participant=user))
             .first()
         )
         if conversation is not None:
-            if not can_access_conversation(user, conversation):
-                raise Http404
-            return _summary_schema(conversation, user)
+            if can_view_conversation(user, conversation):
+                return _summary_schema(conversation, user)
+            if can_start_conversation(user, recipient):
+                keeper, participant = (user, recipient) if is_messaging_keeper(user) else (recipient, user)
+                if reorient_empty_conversation(conversation, keeper, participant):
+                    return _summary_schema(conversation, user)
+            raise Http404
 
-        if not can_message(user, recipient):
+        if not can_start_conversation(user, recipient):
             raise Http404
         consume_persistent_limit(user.pk, "conversation_create", limit=30, window=timedelta(minutes=1))
         if is_messaging_keeper(user):
@@ -584,11 +605,10 @@ def list_recipients(
     cursor: str | None = None,
 ) -> RecipientPageSchema:
     user: User = request.user  # type: ignore
+    consume_local_limit(user.pk, "recipients", limit=60, window=timedelta(minutes=1))
     normalized_search = (search or "").strip()
     if len(normalized_search) > MAX_RECIPIENT_SEARCH_LENGTH:
         raise HttpError(422, "invalid_request")
-    if normalized_search:
-        consume_persistent_limit(user.pk, "search", limit=60, window=timedelta(minutes=1))
     role: Literal["keeper", "participant"] = "participant" if is_messaging_keeper(user) else "keeper"
     marker = None
     if cursor:
@@ -602,7 +622,7 @@ def list_recipients(
         except InvalidCursor as error:
             raise _message_cursor_error() from error
         marker = (decoded.relevant_at, decoded.name, decoded.user_pk)
-    role, rows, total_count = recipient_page(
+    role, rows = recipient_page(
         user,
         search=normalized_search,
         limit=limit + 1,
@@ -622,13 +642,20 @@ def list_recipients(
             name=last.name,
             user_pk=last.peer_id,
         )
-    peers_by_id = {peer.pk: peer for peer in User.objects.filter(pk__in=[row.peer_id for row in page])}
-    return RecipientPageSchema(
-        items=[
+    peers_by_id = {
+        peer.pk: peer
+        for peer in User.objects.only(
+            "pk", "slug", "name", "profile_avatar_type", "profile_avatar_seed", "profile_image"
+        ).filter(pk__in=[row.peer_id for row in page])
+    }
+    items: list[RecipientSchema] = []
+    for row in page:
+        peer = peers_by_id.get(row.peer_id)
+        if peer is None:
+            continue
+        items.append(
             RecipientSchema(
-                **_peer_schema(peers_by_id[row.peer_id]).dict(),
-                role=role,
-                can_message=True,
+                **_peer_schema(peer).dict(),
                 relevant_session=_relevant_session(
                     {
                         "slug": row.session_slug,
@@ -638,30 +665,45 @@ def list_recipients(
                     }
                 ),
             )
-            for row in page
-        ],
-        next_cursor=next_cursor,
-        total_count=total_count,
+        )
+    return RecipientPageSchema(items=items, next_cursor=next_cursor)
+
+
+def _annotated_session_participants(
+    session: Session,
+    audience: Literal["attendees", "joined"],
+    *,
+    include_email: bool = False,
+) -> QuerySet[User]:
+    users = eligible_session_participants(session, audience).only(
+        "pk",
+        "slug",
+        "name",
+        "profile_avatar_type",
+        "profile_avatar_seed",
+        "profile_image",
+        "date_joined",
+        *(["email"] if include_email else []),
     )
-
-
-def _annotated_session_participants(session: Session, audience: Literal["attendees", "joined"]) -> QuerySet[User]:
-    users = eligible_session_participants(session, audience)
     attendee_through = cast(Any, Session._meta.get_field("attendees")).remote_field.through
     joined_through = cast(Any, Session._meta.get_field("joined")).remote_field.through
-    registered = attendee_through.objects.filter(session_id=session.pk, user_id=OuterRef("pk"))
-    attended = joined_through.objects.filter(session_id=session.pk, user_id=OuterRef("pk"))
-    joined_sessions = (
-        Session.objects.filter(joined__pk=OuterRef("pk"))
+    session_count = (
+        joined_through.objects.filter(user_id=OuterRef("pk"))
         .order_by()
-        .values("joined")
-        .annotate(_session_count=Count("pk"))
+        .values("user_id")
+        .annotate(_session_count=Count("session_id"))
         .values("_session_count")[:1]
     )
+    if audience == "attendees":
+        registered = Value(True, output_field=BooleanField())
+        attended = Exists(joined_through.objects.filter(session_id=session.pk, user_id=OuterRef("pk")))
+    else:
+        registered = Exists(attendee_through.objects.filter(session_id=session.pk, user_id=OuterRef("pk")))
+        attended = Value(True, output_field=BooleanField())
     return users.annotate(
-        _registered=Exists(registered),
-        _attended=Exists(attended),
-        _session_count=Coalesce(Subquery(joined_sessions), 0),
+        _registered=registered,
+        _attended=attended,
+        _session_count=Coalesce(Subquery(session_count), 0),
     )
 
 
@@ -676,13 +718,12 @@ def _session_participant_page(
 ) -> tuple[list[SessionParticipantSchema], str, str | None, int, int]:
     keeper: User = request.user  # type: ignore
     session = _authorized_session(keeper, session_slug)
+    consume_local_limit(keeper.pk, "session_participants", limit=60, window=timedelta(minutes=1))
     audience_users, version = session_audience(session, audience)
-    total_eligible_count = audience_users.count()
+    total_eligible_count = len(audience_users)
     normalized_search = (search or "").strip()
     if len(normalized_search) > MAX_RECIPIENT_SEARCH_LENGTH:
         raise HttpError(422, "invalid_request")
-    if normalized_search:
-        consume_persistent_limit(keeper.pk, "search", limit=60, window=timedelta(minutes=1))
     users = _annotated_session_participants(session, audience)
     if normalized_search:
         users = users.filter(name__icontains=normalized_search)
@@ -723,7 +764,6 @@ def _session_participant_page(
             attended_this_session=bool(getattr(participant, "_attended")),
             session_count=int(getattr(participant, "_session_count")),
             date_joined=participant.date_joined,
-            can_message=True,
         )
         for participant in page
     ]
@@ -770,14 +810,16 @@ def get_session_participant_profile(
 ) -> SessionParticipantProfileSchema:
     keeper: User = request.user  # type: ignore
     session = _authorized_session(keeper, session_slug)
-    participant = get_object_or_404(_annotated_session_participants(session, audience), slug=user_slug)
+    consume_local_limit(keeper.pk, "session_participants", limit=60, window=timedelta(minutes=1))
+    participant = get_object_or_404(
+        _annotated_session_participants(session, audience, include_email=True), slug=user_slug
+    )
     return SessionParticipantProfileSchema(
         **_peer_schema(participant).dict(),
         registered=bool(getattr(participant, "_registered")),
         attended_this_session=bool(getattr(participant, "_attended")),
         session_count=int(getattr(participant, "_session_count")),
         date_joined=participant.date_joined,
-        can_message=True,
         email=participant.email,
     )
 

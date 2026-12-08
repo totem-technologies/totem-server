@@ -47,7 +47,7 @@ def upcoming_recommended_sessions(user: User | None, categories: list[str] | Non
 def session_detail_schema(
     session: Session,
     user: User,
-    messaging_capabilities: tuple[bool, bool, bool] | None = None,
+    messaging_capabilities: tuple[bool, bool] | None = None,
 ):
     if messaging_capabilities is None:
         messaging_capabilities = session_messaging_capabilities(user, [session])[session.pk]
@@ -90,8 +90,7 @@ def session_detail_schema(
         user_timezone=str("UTC"),
         meeting_provider=space.meeting_provider,
         can_message_keeper=messaging_capabilities[0],
-        can_view_participants=messaging_capabilities[1],
-        can_message_participants=messaging_capabilities[2],
+        can_message_participants=messaging_capabilities[1],
     )
 
 

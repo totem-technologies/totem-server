@@ -10,12 +10,19 @@ from sentry_sdk.types import Event, Hint, Log
 MESSAGING_API_PREFIX = "/api/mobile/protected/messages"
 
 
+def _messaging_request_is_active() -> bool:
+    from totem.utils.middleware import is_messaging_request_active
+
+    return is_messaging_request_active()
+
+
 def _is_messaging_event(event: dict[str, Any]) -> bool:
     request_url = (event.get("request") or {}).get("url") or ""
     path = urlsplit(request_url).path
     transaction = event.get("transaction") or ""
     return (
-        path == MESSAGING_API_PREFIX
+        _messaging_request_is_active()
+        or path == MESSAGING_API_PREFIX
         or path.startswith(f"{MESSAGING_API_PREFIX}/")
         or transaction.startswith(MESSAGING_API_PREFIX)
     )
@@ -60,6 +67,7 @@ def redact_messaging_event(event: Event, _hint: Hint) -> Event:
 
     for thread in (event.get("threads") or {}).get("values", []):
         _redact_stacktrace(thread.get("stacktrace"))
+    _redact_stacktrace(event.get("stacktrace"))
 
     return event
 

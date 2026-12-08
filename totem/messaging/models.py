@@ -20,8 +20,7 @@ class Conversation(SluggedModel):
     latest_message = models.ForeignKey(
         "Message", null=True, blank=True, on_delete=models.SET_NULL, related_name="latest_in_conversations"
     )
-    keeper_was_keeper = models.BooleanField(default=False)
-    participant_was_keeper = models.BooleanField(default=False)
+    roles_were_eligible = models.BooleanField(default=False)
     latest_message_at = models.DateTimeField(null=True, blank=True)
     latest_message_sequence = models.PositiveBigIntegerField(default=0)
     keeper_read_through_sequence = models.PositiveBigIntegerField(default=0)
@@ -54,8 +53,7 @@ class Conversation(SluggedModel):
                     "user_id", flat=True
                 )
             )
-            self.keeper_was_keeper = self.keeper_id in keeper_ids
-            self.participant_was_keeper = self.participant_id in keeper_ids
+            self.roles_were_eligible = self.keeper_id in keeper_ids and self.participant_id not in keeper_ids
         return super().save(*args, **kwargs)
 
 

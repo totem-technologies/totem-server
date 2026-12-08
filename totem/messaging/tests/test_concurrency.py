@@ -438,3 +438,98 @@ def test_read_send_race_preserves_unread_for_the_newer_message():
     assert conversation.participant_read_through_sequence == 1
     assert conversation.participant_unread_count == 1
     assert participant_state.total_unread_count == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_identical_bulk_requests_persist_and_count_once():
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant)
+    audience_version = session_audience(session, "attendees")[1]
+    request_id = uuid4()
+    barrier = Barrier(2)
+
+    def send():
+        close_old_connections()
+        try:
+            actor = User.objects.get(pk=keeper.pk)
+            barrier.wait(timeout=5)
+            return send_session_message(
+                actor,
+                session.slug,
+                body="One delivery",
+                client_request_id=request_id,
+                audience_version=audience_version,
+                audience="attendees",
+                recipient_slugs=[participant.slug],
+                all_recipients=False,
+                excluded_recipient_slugs=[],
+            )
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = [future.result(timeout=15) for future in (executor.submit(send), executor.submit(send))]
+
+    assert [result.sent_count for result in results] == [1, 1]
+    assert sum(result.created for result in results) == 1
+    assert Conversation.objects.filter(keeper=keeper, participant=participant).count() == 1
+    assert Message.objects.filter(conversation__keeper=keeper).count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_direct_resolution_overlapping_bulk_send_uses_one_canonical_conversation():
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant)
+    audience_version = session_audience(session, "attendees")[1]
+    token = generate_jwt_token(keeper)
+    barrier = Barrier(2)
+    resolve_url = reverse("mobile-api:messages_conversations")
+
+    def resolve():
+        close_old_connections()
+        try:
+            client = Client(HTTP_AUTHORIZATION=f"Bearer {token}")
+            barrier.wait(timeout=5)
+            response = client.post(
+                resolve_url,
+                data={"recipient_slug": participant.slug},
+                content_type="application/json",
+            )
+            assert response.status_code == 200
+            return response.json()["id"]
+        finally:
+            close_old_connections()
+
+    def bulk_send():
+        close_old_connections()
+        try:
+            actor = User.objects.get(pk=keeper.pk)
+            barrier.wait(timeout=5)
+            return send_session_message(
+                actor,
+                session.slug,
+                body="Bulk delivery",
+                client_request_id=uuid4(),
+                audience_version=audience_version,
+                audience="attendees",
+                recipient_slugs=[participant.slug],
+                all_recipients=False,
+                excluded_recipient_slugs=[],
+            )
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        resolved = executor.submit(resolve)
+        sent = executor.submit(bulk_send)
+        conversation_id = resolved.result(timeout=15)
+        result = sent.result(timeout=15)
+
+    conversation = Conversation.objects.get(keeper=keeper, participant=participant)
+    assert conversation.slug == conversation_id
+    assert result.sent_count == 1
+    assert Message.objects.filter(conversation=conversation).count() == 1

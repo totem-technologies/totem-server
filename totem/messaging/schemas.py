@@ -71,15 +71,12 @@ class RelevantSessionSchema(Schema):
 
 
 class RecipientSchema(PeerSummarySchema):
-    role: Literal["keeper", "participant"]
-    can_message: bool
     relevant_session: RelevantSessionSchema | None
 
 
 class RecipientPageSchema(Schema):
     items: list[RecipientSchema]
     next_cursor: str | None
-    total_count: int
 
 
 class SessionParticipantSchema(PeerSummarySchema):
@@ -87,7 +84,6 @@ class SessionParticipantSchema(PeerSummarySchema):
     attended_this_session: bool
     session_count: int
     date_joined: datetime
-    can_message: bool
 
 
 class SessionParticipantProfileSchema(SessionParticipantSchema):

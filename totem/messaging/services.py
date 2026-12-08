@@ -8,7 +8,7 @@ from django.db import transaction
 from totem.users.models import User
 
 from .models import Conversation, InboxState, Message
-from .policy import can_send_conversation, can_view_conversation
+from .policy import can_send_conversation, can_view_conversation, has_message_history
 from .throttling import consume_persistent_limit
 
 
@@ -76,11 +76,30 @@ def _ensure_inbox_states(user_ids: set[int]) -> None:
 
 
 def _lock_inbox_states(user_ids: set[int]) -> dict[int, InboxState]:
-    _ensure_inbox_states(user_ids)
     return {
         state.user_id: state
         for state in InboxState.objects.select_for_update().filter(user_id__in=user_ids).order_by("user_id")
     }
+
+
+def reorient_empty_conversation(conversation: Conversation, keeper: User, participant: User) -> bool:
+    if (
+        has_message_history(conversation)
+        or conversation.latest_message_sequence != 0
+        or conversation.keeper_read_through_sequence != 0
+        or conversation.participant_read_through_sequence != 0
+        or conversation.keeper_unread_count != 0
+        or conversation.participant_unread_count != 0
+        or conversation.keeper_revision != 0
+        or conversation.participant_revision != 0
+    ):
+        return False
+
+    conversation.keeper = keeper
+    conversation.participant = participant
+    conversation.roles_were_eligible = True
+    conversation.save(update_fields=["keeper", "participant", "roles_were_eligible", "date_modified"])
+    return True
 
 
 def _lock_authorized_conversation(

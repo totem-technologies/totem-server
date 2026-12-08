@@ -67,7 +67,7 @@ def send_message_notifications(recipients: list[tuple[int, str, str]]) -> None:
     if not payloads:
         return
 
-    devices = list(FCMDevice.objects.filter(user_id__in=payloads, active=True))
+    devices = list(FCMDevice.objects.filter(user_id__in=payloads, user__is_active=True, active=True))
     _deliver_notifications(
         devices,
         "Totem",
@@ -96,12 +96,16 @@ def _deliver_notifications(
         return False
 
     expected = {(device.pk, device.user_id, device.fid, device.updated_at) for device in devices}
+    if not initialize_firebase():
+        return False
+
+    current_devices = FCMDevice.objects.filter(pk__in=[identity[0] for identity in expected], active=True)
+    if data_by_user_id is not None:
+        current_devices = current_devices.filter(user__is_active=True)
     current = [
-        device
-        for device in FCMDevice.objects.filter(pk__in=[identity[0] for identity in expected], active=True)
-        if (device.pk, device.user_id, device.fid, device.updated_at) in expected
+        device for device in current_devices if (device.pk, device.user_id, device.fid, device.updated_at) in expected
     ]
-    if not current or not initialize_firebase():
+    if not current:
         return False
 
     delivered: list[DeviceIdentity] = []
