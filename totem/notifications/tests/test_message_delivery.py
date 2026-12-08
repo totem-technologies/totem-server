@@ -1,4 +1,6 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -251,6 +253,28 @@ def test_worker_queue_submission_is_nonblocking_when_full():
     assert pool.try_add_task(lambda: None)
     assert not pool.try_add_task(lambda: None)
     assert pool.queue.qsize() == 1
+
+
+@override_settings(TOTEM_ASYNC_WORKER_QUEUE_ENABLED=False)
+def test_try_add_task_waits_for_completion_when_queue_is_disabled():
+    pool = ThreadPool(num_threads=1, error_callback=None)
+    started = Event()
+    resume = Event()
+
+    def task():
+        started.set()
+        assert resume.wait(timeout=5)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            submitted = executor.submit(pool.try_add_task, task)
+            assert started.wait(timeout=5)
+            assert not submitted.done()
+            resume.set()
+            assert submitted.result(timeout=5)
+    finally:
+        resume.set()
+        pool.stop()
 
 
 def test_worker_closes_database_connections_and_survives_job_failure():

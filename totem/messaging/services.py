@@ -60,8 +60,8 @@ class ReadState:
     revision: int
 
 
-def _lock_messaging_users(user_ids: set[int]) -> dict[int, User]:
-    users = {user.pk: user for user in User.objects.select_for_update().filter(pk__in=user_ids).order_by("pk")}
+def _get_messaging_users(user_ids: set[int]) -> dict[int, User]:
+    users = {user.pk: user for user in User.objects.filter(pk__in=user_ids).order_by("pk")}
     if users.keys() != user_ids or any(not user.is_active for user in users.values()):
         raise ConversationForbidden
     return users
@@ -116,9 +116,9 @@ def _lock_authorized_conversation(
 
     user_ids = {initial.keeper_id, initial.participant_id}
     _ensure_inbox_states(user_ids)
-    locked_users = _lock_messaging_users(user_ids)
-    user = locked_users[user.pk]
     states = _lock_inbox_states(user_ids)
+    users = _get_messaging_users(user_ids)
+    user = users[user.pk]
     try:
         conversation = (
             Conversation.objects.select_for_update(of=("self",))

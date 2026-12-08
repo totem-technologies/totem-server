@@ -1,12 +1,37 @@
 from typing import TYPE_CHECKING, Any, Mapping
 
 from django.contrib.auth.models import BaseUserManager
+from django.db import models, transaction
 
 if TYPE_CHECKING:
     from totem.users.models import User
 
 
-class TotemUserManager(BaseUserManager):
+class TotemUserQuerySet(models.QuerySet):
+    def update(self, **kwargs: Any) -> int:
+        if "is_active" not in kwargs:
+            return super().update(**kwargs)
+
+        with transaction.atomic(using=self.db):
+            previous = dict(self.values_list("pk", "is_active"))
+            updated = super().update(**kwargs)
+            current = dict(
+                self.model._base_manager.using(self.db).filter(pk__in=previous).values_list("pk", "is_active")
+            )
+            changed = [
+                (user_id, current[user_id])
+                for user_id, active in previous.items()
+                if user_id in current and current[user_id] != active
+            ]
+            if changed:
+                from totem.messaging.signals import _refresh_user_conversations
+
+                for user_id, active in sorted(changed):
+                    _refresh_user_conversations(user_id, inaccessible=not active, reset=True)
+            return updated
+
+
+class TotemUserManager(BaseUserManager.from_queryset(TotemUserQuerySet)):
     """Custom manager for an email-only User model (no username)."""
 
     @classmethod

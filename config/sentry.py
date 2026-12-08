@@ -16,16 +16,51 @@ def _messaging_request_is_active() -> bool:
     return is_messaging_request_active()
 
 
+def _transaction_method(event: dict[str, Any]) -> str | None:
+    request = event.get("request") or {}
+    method = request.get("method")
+    if method:
+        return method.upper()
+    transaction = event.get("transaction") or ""
+    candidate = transaction.split(" ", 1)[0]
+    return candidate if candidate in {"GET", "POST", "PUT", "PATCH", "DELETE"} else None
+
+
+def _transaction_path(transaction: str) -> str:
+    return transaction.split(" ", 1)[-1] if " " in transaction else transaction
+
+
 def _is_messaging_event(event: dict[str, Any]) -> bool:
     request_url = (event.get("request") or {}).get("url") or ""
     path = urlsplit(request_url).path
-    transaction = event.get("transaction") or ""
+    transaction = _transaction_path(event.get("transaction") or "")
     return (
         _messaging_request_is_active()
         or path == MESSAGING_API_PREFIX
         or path.startswith(f"{MESSAGING_API_PREFIX}/")
-        or transaction.startswith(MESSAGING_API_PREFIX)
+        or transaction == MESSAGING_API_PREFIX
+        or transaction.startswith(f"{MESSAGING_API_PREFIX}/")
     )
+
+
+def _safe_messaging_path(path: str) -> str:
+    if path == MESSAGING_API_PREFIX:
+        return path
+    if not path.startswith(f"{MESSAGING_API_PREFIX}/"):
+        return MESSAGING_API_PREFIX
+
+    parts = path[len(MESSAGING_API_PREFIX) + 1 :].strip("/").split("/")
+    if parts in (["sync"], ["conversations"], ["recipients"]):
+        return f"{MESSAGING_API_PREFIX}/{'/'.join(parts)}"
+    if len(parts) == 2 and parts[0] == "conversations":
+        return f"{MESSAGING_API_PREFIX}/conversations/{{conversation_id}}"
+    if len(parts) == 3 and parts[0] == "conversations" and parts[2] in {"messages", "read"}:
+        return f"{MESSAGING_API_PREFIX}/conversations/{{conversation_id}}/{parts[2]}"
+    if len(parts) == 3 and parts[0] == "sessions" and parts[2] in {"participants", "messages"}:
+        return f"{MESSAGING_API_PREFIX}/sessions/{{session_slug}}/{parts[2]}"
+    if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "participants":
+        return f"{MESSAGING_API_PREFIX}/sessions/{{session_slug}}/participants/{{user_slug}}"
+    return MESSAGING_API_PREFIX
 
 
 def _redact_stacktrace(stacktrace: dict[str, Any] | None) -> None:
@@ -41,13 +76,16 @@ def redact_messaging_event(event: Event, _hint: Hint) -> Event:
         return event
 
     request = event.get("request")
+    original_url = (request or {}).get("url") or _transaction_path(event.get("transaction") or "")
+    request_url = urlsplit(original_url)
+    safe_path = _safe_messaging_path(request_url.path)
     if request is not None:
-        request_url = urlsplit(request.get("url", ""))
-        request["url"] = urlunsplit((request_url.scheme, request_url.netloc, MESSAGING_API_PREFIX, "", ""))
+        request["url"] = urlunsplit((request_url.scheme, request_url.netloc, safe_path, "", ""))
         for key in ("data", "cookies", "headers", "query_string", "env"):
             request.pop(key, None)
 
-    event["transaction"] = "mobile.messages"
+    method = _transaction_method(event)
+    event["transaction"] = f"{method} {safe_path}" if method else safe_path
     event["message"] = "Messaging request failed"
     for key in ("user", "extra", "contexts", "tags", "spans"):
         event.pop(key, None)
@@ -93,7 +131,7 @@ def init_sentry(dsn: str, environment: str) -> bool:
         environment=environment,
         traces_sample_rate=0.1,
         profiles_sample_rate=0.1,
-        send_default_pii=False,
+        send_default_pii=True,
         before_send=redact_messaging_event,
         before_send_transaction=redact_messaging_event,
         before_send_log=redact_sentry_log,

@@ -33,7 +33,7 @@ class UserSchema(ModelSchema):
 
     @staticmethod
     def resolve_is_messaging_keeper(obj: User) -> bool:
-        return obj.is_active and KeeperProfile.objects.filter(user_id=obj.pk).exists()
+        return obj.is_active and obj.is_keeper()
 
     @staticmethod
     def resolve_profile_image(obj: User):

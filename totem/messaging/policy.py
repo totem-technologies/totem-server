@@ -1,24 +1,13 @@
 from django.db.models import Q, QuerySet
 
 from totem.spaces.models import Session
-from totem.users.models import KeeperProfile, User
+from totem.users.models import User
 
 from .models import Conversation
 
 
 def is_messaging_keeper(user: User) -> bool:
-    if not user.is_active:
-        return False
-    cached = getattr(user, "_messaging_keeper_cache", None)
-    if cached is not None:
-        return cached
-    profile_cache = user._state.fields_cache
-    if "keeper_profile" in profile_cache:
-        result = profile_cache["keeper_profile"] is not None
-    else:
-        result = KeeperProfile.objects.filter(user_id=user.pk).exists()
-    setattr(user, "_messaging_keeper_cache", result)
-    return result
+    return user.is_active and user.is_keeper()
 
 
 def eligible_peer_ids(user: User, candidate_ids: set[int] | None = None) -> set[int]:
@@ -61,7 +50,7 @@ def can_view_conversation(user: User, conversation: Conversation) -> bool:
     return can_start_conversation(user, peer)
 
 
-def can_send_conversation(user: User, conversation: Conversation) -> bool:
+def can_send_conversation(user: User, conversation: Conversation, *, relationship_is_eligible: bool = False) -> bool:
     """Send only while the original Keeper/participant roles remain valid."""
     if user.pk not in {conversation.keeper_id, conversation.participant_id}:
         return False
@@ -75,7 +64,7 @@ def can_send_conversation(user: User, conversation: Conversation) -> bool:
         return False
     if has_message_history(conversation):
         return True
-    return can_start_conversation(
+    return relationship_is_eligible or can_start_conversation(
         user, conversation.participant if user.pk == conversation.keeper_id else conversation.keeper
     )
 

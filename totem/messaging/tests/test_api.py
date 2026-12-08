@@ -6,7 +6,7 @@ from django.http import HttpResponse
 from django.test import Client, RequestFactory
 from django.urls import reverse
 
-from config.sentry import redact_messaging_event, redact_sentry_log
+from config.sentry import init_sentry, redact_messaging_event, redact_sentry_log
 from totem.messaging.models import Conversation, Message, MessagingRateLimit
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.tests.factories import KeeperProfileFactory, UserFactory
@@ -371,6 +371,7 @@ class TestMessagingPrivacy:
             "message": message_body,
             "transaction": "/api/mobile/protected/messages/conversations/private-id/messages",
             "request": {
+                "method": "POST",
                 "url": "https://example.test/api/mobile/protected/messages/conversations/private-id/messages?q=private",
                 "data": {"body": message_body},
                 "query_string": "q=private",
@@ -399,7 +400,19 @@ class TestMessagingPrivacy:
         assert "authorization" not in serialized
         assert redacted["exception"]["values"][0]["stacktrace"]["frames"][0].get("vars") is None
         assert redacted["stacktrace"]["frames"][0].get("vars") is None
-        assert redacted["request"]["url"] == "https://example.test/api/mobile/protected/messages"
+        safe_thread_path = "/api/mobile/protected/messages/conversations/{conversation_id}/messages"
+        assert redacted["request"]["url"] == f"https://example.test{safe_thread_path}"
+        assert redacted["transaction"] == f"POST {safe_thread_path}"
+
+        history_event = {
+            "request": {
+                "method": "GET",
+                "url": "https://example.test/api/mobile/protected/messages/conversations/another-id/messages",
+            }
+        }
+        redact_messaging_event(history_event, {})
+        assert history_event["transaction"] == f"GET {safe_thread_path}"
+        assert history_event["transaction"] != redacted["transaction"]
         assert "extra" not in redacted
         assert "contexts" not in redacted
         assert "tags" not in redacted
@@ -411,6 +424,13 @@ class TestMessagingPrivacy:
         other_event = {"message": "unrelated diagnostic", "request": {"url": "https://example.test/other"}}
         assert redact_messaging_event(other_event, {}) is other_event
         assert other_event["message"] == "unrelated diagnostic"
+
+    def test_sentry_global_default_pii_setting_is_preserved(self, monkeypatch):
+        options = {}
+        monkeypatch.setattr("config.sentry.sentry_sdk.init", lambda **kwargs: options.update(kwargs))
+
+        assert init_sentry("dsn", "production")
+        assert options["send_default_pii"] is True
 
     def test_request_scoped_sentry_redaction_covers_logs_without_url_metadata(self):
         message_body = "private message body"
@@ -438,7 +458,10 @@ class TestMessagingPrivacy:
         )
 
         assert response.status_code == 422
-        assert response.json() == {"detail": "invalid_request"}
+        errors = response.json()["detail"]
+        assert errors
+        assert any("client_message_id" in error["loc"] for error in errors)
+        assert all(set(error) <= {"loc", "msg", "type"} for error in errors)
         assert b"private message body" not in response.content
         assert "no-store" in response["Cache-Control"]
         assert "private" in response["Cache-Control"]

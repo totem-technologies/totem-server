@@ -8,6 +8,8 @@ from django.test import Client
 from django.urls import reverse
 
 from totem.api.auth import generate_jwt_token
+from totem.messaging import api as messaging_api
+from totem.messaging import services as messaging_services
 from totem.messaging import workflows as messaging_workflows
 from totem.messaging.models import Conversation, InboxState, Message
 from totem.messaging.services import ConversationForbidden, mark_read, send_message
@@ -38,12 +40,12 @@ def test_initial_inbox_anchor_cannot_miss_a_concurrent_send():
         finally:
             close_old_connections()
 
-    def send() -> None:
+    def send() -> int:
         close_old_connections()
         try:
             barrier.wait(timeout=5)
             sender = User.objects.get(pk=keeper.pk)
-            send_message(sender, conversation.slug, "racing send", uuid4())
+            return send_message(sender, conversation.slug, "racing send", uuid4())[0].sequence
         finally:
             close_old_connections()
 
@@ -51,18 +53,117 @@ def test_initial_inbox_anchor_cannot_miss_a_concurrent_send():
         inbox_future = executor.submit(load_inbox)
         send_future = executor.submit(send)
         inbox = inbox_future.result(timeout=10)
-        send_future.result(timeout=10)
+        sent_sequence = send_future.result(timeout=10)
 
-    if conversation.slug not in {item["id"] for item in inbox["items"]}:
+    summary = next((item for item in inbox["items"] if item["id"] == conversation.slug), None)
+    if summary is None or summary["latest_message_sequence"] < sent_sequence:
         delta = (
             Client(HTTP_AUTHORIZATION=f"Bearer {token}")
             .get(reverse("mobile-api:messages_sync"), {"revision": inbox["sync_revision"]})
             .json()
         )
-        assert conversation.slug in {item["id"] for item in delta["conversations"]}
-    else:
-        conversation.refresh_from_db()
-        assert int(inbox["sync_revision"]) >= conversation.keeper_revision
+        delta_summary = next(item for item in delta["conversations"] if item["id"] == conversation.slug)
+        assert delta_summary["latest_message_sequence"] >= sent_sequence
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("endpoint", ["inbox", "sync"])
+def test_polling_reads_do_not_block_a_send_for_the_same_user(endpoint, monkeypatch):
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant)
+    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+    send_message(keeper, conversation.slug, "existing message", uuid4())
+
+    read_paused = Event()
+    resume_read = Event()
+    original = messaging_api._summary_schema if endpoint == "inbox" else messaging_api._sync_page
+
+    def pause_after_state_read(*args, **kwargs):
+        read_paused.set()
+        assert resume_read.wait(timeout=5)
+        return original(*args, **kwargs)
+
+    target = "_summary_schema" if endpoint == "inbox" else "_sync_page"
+    monkeypatch.setattr(messaging_api, target, pause_after_state_read)
+    token = generate_jwt_token(keeper)
+    url = reverse(f"mobile-api:messages_{'conversations' if endpoint == 'inbox' else 'sync'}")
+
+    def poll() -> None:
+        close_old_connections()
+        try:
+            params = {} if endpoint == "inbox" else {"revision": "0"}
+            response = Client(HTTP_AUTHORIZATION=f"Bearer {token}").get(url, params)
+            assert response.status_code == 200
+        finally:
+            close_old_connections()
+
+    def send() -> None:
+        close_old_connections()
+        try:
+            sender = User.objects.get(pk=keeper.pk)
+            send_message(sender, conversation.slug, "concurrent message", uuid4())
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        poll_future = executor.submit(poll)
+        try:
+            assert read_paused.wait(timeout=5)
+            send_future = executor.submit(send)
+            send_future.result(timeout=3)
+        finally:
+            resume_read.set()
+        poll_future.result(timeout=5)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_send_does_not_block_unrelated_user_profile_updates(monkeypatch):
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant)
+    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+
+    lock_acquired = Event()
+    resume_send = Event()
+    original = messaging_services._lock_authorized_conversation
+
+    def pause_after_messaging_locks(*args, **kwargs):
+        result = original(*args, **kwargs)
+        lock_acquired.set()
+        assert resume_send.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(messaging_services, "_lock_authorized_conversation", pause_after_messaging_locks)
+
+    def send() -> None:
+        close_old_connections()
+        try:
+            sender = User.objects.get(pk=keeper.pk)
+            send_message(sender, conversation.slug, "message", uuid4())
+        finally:
+            close_old_connections()
+
+    def update_profile() -> None:
+        close_old_connections()
+        try:
+            profile = User.objects.get(pk=keeper.pk)
+            profile.name = "Updated profile"
+            profile.save(update_fields=["name"])
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        send_future = executor.submit(send)
+        try:
+            assert lock_acquired.wait(timeout=5)
+            update_future = executor.submit(update_profile)
+            update_future.result(timeout=3)
+        finally:
+            resume_send.set()
+        send_future.result(timeout=5)
 
 
 @pytest.mark.django_db(transaction=True)

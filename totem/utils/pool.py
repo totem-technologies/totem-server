@@ -116,6 +116,8 @@ class ThreadPool:
             self.queue.put_nowait(item_instance)
         except Full:
             return False
+        if settings.TOTEM_ASYNC_WORKER_QUEUE_ENABLED is False:
+            self.queue.join()
         return True
 
     def wait_completion(self) -> None:

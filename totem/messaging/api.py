@@ -74,7 +74,9 @@ from .services import (
     InvalidMessageBody,
     InvalidReadMarker,
     MessageConflict,
-    _lock_messaging_users,
+    _ensure_inbox_states,
+    _get_messaging_users,
+    _lock_inbox_states,
     mark_read,
     reorient_empty_conversation,
     send_message,
@@ -297,7 +299,7 @@ def sync_messages(
         raise _message_cursor_error() from error
 
     with transaction.atomic():
-        state = InboxState.objects.select_for_update().get(pk=state.pk)
+        state = InboxState.objects.get(pk=state.pk)
         if sync_cursor is not None:
             if sync_cursor.anchor_revision > state.revision:
                 raise _message_cursor_error()
@@ -356,7 +358,6 @@ def list_conversations(
 
     with transaction.atomic():
         inbox_state, _created = InboxState.objects.get_or_create(user=user)
-        inbox_state = InboxState.objects.select_for_update().get(pk=inbox_state.pk)
         sync_revision = inbox_state.revision if inbox_cursor is None else inbox_cursor[2]
         if sync_revision > inbox_state.revision:
             raise _message_cursor_error()
@@ -418,8 +419,11 @@ def resolve_conversation(request: HttpRequest, payload: ConversationCreateSchema
         recipient = User.objects.filter(slug=payload.recipient_slug).first()
         if recipient is None:
             raise Http404
+        user_ids = {user.pk, recipient.pk}
+        _ensure_inbox_states(user_ids)
+        _lock_inbox_states(user_ids)
         try:
-            locked_users = _lock_messaging_users({user.pk, recipient.pk})
+            locked_users = _get_messaging_users(user_ids)
         except ConversationForbidden as error:
             raise Http404 from error
         user = locked_users[user.pk]

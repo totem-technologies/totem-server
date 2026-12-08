@@ -98,7 +98,12 @@ class MessagingPrivacyMiddleware:
                 except (TypeError, ValueError):
                     payload = None
                 if isinstance(payload, dict) and isinstance(payload.get("detail"), list):
-                    response.content = json.dumps({"detail": "invalid_request"}).encode()
+                    safe_details = [
+                        {key: error[key] for key in ("loc", "msg", "type") if key in error}
+                        for error in payload["detail"]
+                        if isinstance(error, dict)
+                    ]
+                    response.content = json.dumps({"detail": safe_details}).encode()
                     response["Content-Type"] = "application/json"
                     if "Content-Length" in response:
                         response["Content-Length"] = str(len(response.content))

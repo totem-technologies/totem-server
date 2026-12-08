@@ -240,6 +240,35 @@ class TestBulkMessagingWorkflows:
             assert len(inbox["items"]) == 1
             assert inbox["items"][0]["peer"]["slug"] == keeper.slug
 
+    def test_bulk_send_uses_validated_audience_for_existing_empty_conversation(self, monkeypatch):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        Conversation.objects.create(keeper=keeper, participant=participant)
+        client = Client()
+        client.force_login(keeper)
+        participants_url = reverse("mobile-api:messages_session_participants", kwargs={"session_slug": session.slug})
+        version = client.get(participants_url).json()["audience_version"]
+
+        def unexpected_eligibility_query(*args, **kwargs):
+            pytest.fail("Bulk send repeated relationship eligibility lookup for a validated audience member")
+
+        monkeypatch.setattr("totem.messaging.policy.eligible_peer_ids", unexpected_eligibility_query)
+        response = _post_session_message(
+            client,
+            session,
+            {
+                "body": "Reminder",
+                "client_request_id": str(uuid4()),
+                "audience_version": version,
+                "recipient_slugs": [participant.slug],
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["sent_count"] == 1
+
     def test_bulk_rejects_stale_audience_and_invalid_subset_atomically(self):
         keeper = KeeperProfileFactory().user
         first = UserFactory()

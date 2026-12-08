@@ -5,7 +5,7 @@ from auditlog.registry import auditlog
 from django.contrib import admin
 from django.db import IntegrityError, transaction
 
-from totem.messaging.models import Conversation, InboxState, Message
+from totem.messaging.models import BulkMessageRequest, Conversation, InboxState, Message, MessagingRateLimit
 from totem.messaging.policy import can_send_conversation, can_start_conversation, can_view_conversation
 from totem.rooms.models import Room
 from totem.spaces.tests.factories import SessionFactory, SpaceFactory
@@ -220,6 +220,25 @@ class TestMessagingLifecycle:
         assert conversation.participant_read_through_sequence == 2
         assert not can_view_conversation(participant, conversation)
 
+    def test_queryset_deactivation_invalidates_messaging_state(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        conversation = Conversation.objects.create(
+            keeper=keeper,
+            participant=participant,
+            latest_message_sequence=1,
+            keeper_unread_count=1,
+        )
+        keeper_state = InboxState.objects.create(user=keeper, total_unread_count=1)
+
+        User.objects.filter(pk=participant.pk).update(is_active=False)
+
+        conversation.refresh_from_db()
+        keeper_state.refresh_from_db()
+        assert conversation.keeper_unread_count == 0
+        assert keeper_state.total_unread_count == 0
+        assert keeper_state.reset_revision == keeper_state.revision > 0
+
     @pytest.mark.parametrize(
         "save_path",
         ["refresh", "update_fields"],
@@ -284,6 +303,9 @@ class TestMessagingLifecycle:
 
 
 class TestMessagingModelRegistration:
-    def test_message_model_is_not_audited_or_registered_in_admin(self):
-        assert not auditlog.contains(Message)
+    def test_high_churn_messaging_models_are_not_audited(self):
+        for model in (Conversation, InboxState, Message, MessagingRateLimit, BulkMessageRequest):
+            assert not auditlog.contains(model)
+
+    def test_message_model_is_not_registered_in_admin(self):
         assert not admin.site.is_registered(Message)

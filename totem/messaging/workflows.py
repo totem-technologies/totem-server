@@ -14,15 +14,14 @@ from .models import BulkMessageRequest, Conversation, InboxState, Message
 from .policy import (
     can_manage_session_audience,
     can_send_conversation,
-    can_start_conversation,
     conversation_pairs_for_user,
     eligible_session_participants,
 )
 from .services import (
     ConversationForbidden,
     _ensure_inbox_states,
+    _get_messaging_users,
     _lock_inbox_states,
-    _lock_messaging_users,
     _schedule_message_notifications,
     reorient_empty_conversation,
 )
@@ -173,8 +172,10 @@ def send_session_message(
     )
     existing = _existing_bulk_result(keeper.pk, client_request_id, request_hash)
     if existing is not None:
+        _ensure_inbox_states({keeper.pk})
+        _lock_inbox_states({keeper.pk})
         try:
-            keeper = _lock_messaging_users({keeper.pk})[keeper.pk]
+            keeper = _get_messaging_users({keeper.pk})[keeper.pk]
         except ConversationForbidden as error:
             raise SessionForbidden from error
         try:
@@ -197,9 +198,11 @@ def send_session_message(
         excluded_recipient_slugs=excluded_recipient_slugs,
     )
     lock_ids = initial_ids if _valid and initial_count <= MAX_SESSION_MESSAGE_AUDIENCE else []
-    _ensure_inbox_states({keeper.pk, *lock_ids})
+    user_ids = {keeper.pk, *lock_ids}
+    _ensure_inbox_states(user_ids)
+    states = _lock_inbox_states(user_ids)
     try:
-        locked_users = _lock_messaging_users({keeper.pk, *lock_ids})
+        locked_users = _get_messaging_users(user_ids)
     except ConversationForbidden as error:
         raise SessionForbidden from error
     keeper = locked_users[keeper.pk]
@@ -231,12 +234,12 @@ def send_session_message(
         raise InvalidRecipientSelection
     if selected_count > MAX_SESSION_MESSAGE_AUDIENCE:
         raise AudienceLimitExceeded
-    if not set(selected_ids).issubset(locked_users):
+    selected_id_set = set(selected_ids)
+    if not selected_id_set.issubset(locked_users):
         raise AudienceChanged
 
     consume_persistent_limit(keeper.pk, "bulk_send", limit=5, window=timedelta(minutes=1))
     recipients = [locked_users[user_id] for user_id in selected_ids]
-    states = _lock_inbox_states({keeper.pk, *selected_ids})
     pair_queryset = conversation_pairs_for_user(keeper.pk, selected_ids)
     existing_conversations = list(
         pair_queryset.select_for_update(of=("self",)).select_related(
@@ -249,11 +252,10 @@ def send_session_message(
         if recipient_id in conversations_by_recipient:
             raise InvalidRecipientSelection
         recipient = locked_users[recipient_id]
-        if not can_send_conversation(keeper, conversation):
-            if not can_start_conversation(keeper, recipient) or not reorient_empty_conversation(
-                conversation, keeper, recipient
-            ):
-                raise InvalidRecipientSelection
+        if not can_send_conversation(
+            keeper, conversation, relationship_is_eligible=recipient_id in selected_id_set
+        ) and not reorient_empty_conversation(conversation, keeper, recipient):
+            raise InvalidRecipientSelection
         conversations_by_recipient[recipient_id] = conversation
 
     new_conversations = [
