@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import models, router, transaction
 from django.db.models import (
     BooleanField,
     CharField,
@@ -182,10 +182,27 @@ class User(AdminURLMixin, SluggedModel, AbstractUser):
     def __str__(self):
         return f"<User: {self.name}, slug: {self.slug}, email: {self.email}>"
 
+    @classmethod
+    def from_db(cls, db: str, field_names: list[str], values: list[Any], *, fetch_mode: Any = None) -> "User":
+        user = super().from_db(db, field_names, values, fetch_mode=fetch_mode)
+        user._messaging_loaded_is_active = user.__dict__.get("is_active")
+        return user
+
+    def refresh_from_db(self, using: str | None = None, fields: Any = None, from_queryset: Any = None) -> None:
+        super().refresh_from_db(using=using, fields=fields, from_queryset=from_queryset)
+        if fields is None or "is_active" in fields:
+            self._messaging_loaded_is_active = self.__dict__.get("is_active")
+
     def save(self, *args: Any, **kwargs: Any) -> None:
-        # A bounce is a fact about one address, so a new address starts clean.
         update_fields = kwargs.get("update_fields")
         writes_email = update_fields is None or "email" in update_fields
+        deferred_fields = self.get_deferred_fields() if update_fields is None else set()
+        writes_active_status = (
+            "is_active" in update_fields if update_fields is not None else "is_active" not in deferred_fields
+        )
+        previous_active = self.__dict__.get("_messaging_loaded_is_active")
+        if writes_active_status and self.pk is not None and (previous_active is None or update_fields is not None):
+            previous_active = User.objects.filter(pk=self.pk).values_list("is_active", flat=True).first()
         if writes_email and self.email_bounced_at is not None and self.pk is not None:
             stored_email = User.objects.filter(pk=self.pk).values_list("email", flat=True).first()
             if stored_email is not None and stored_email != self.email:
@@ -193,6 +210,19 @@ class User(AdminURLMixin, SluggedModel, AbstractUser):
                 if update_fields is not None:
                     kwargs["update_fields"] = {*update_fields, "email_bounced_at"}
         super().save(*args, **kwargs)
+        if writes_active_status:
+            self._messaging_loaded_is_active = self.is_active
+            if previous_active is not None and previous_active != self.is_active:
+                from totem.messaging.signals import _refresh_user_conversations
+
+                _refresh_user_conversations(self.pk, inaccessible=not self.is_active, reset=True)
+
+    def delete(self, using: str | None = None, keep_parents: bool = False) -> tuple[int, dict[str, int]]:
+        database = using or router.db_for_write(self.__class__, instance=self)
+        with transaction.atomic(using=database):
+            if self.pk is not None:
+                User.objects.using(database).select_for_update().filter(pk=self.pk).exists()
+            return super().delete(using=database, keep_parents=keep_parents)
 
     def clean(self):
         super().clean()

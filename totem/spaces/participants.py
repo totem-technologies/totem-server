@@ -50,7 +50,7 @@ def _globally_banned_slugs(slugs: list[str]) -> set[str]:
     return {slug for banned in banned_lists for slug in banned} & set(slugs)
 
 
-def participant_insights(session: Session) -> list[ParticipantInsight]:
+def participant_insights(session: Session, user_ids: list[int] | None = None) -> list[ParticipantInsight]:
     now = timezone.now()
 
     def history(relation: str) -> Q:
@@ -63,7 +63,7 @@ def participant_insights(session: Session) -> list[ParticipantInsight]:
 
     # Select by pk rather than annotating session.attendees directly: filtering on
     # sessions_attending would make the annotation reuse that same (session-scoped) join.
-    attendee_ids = list(session.attendees.values_list("pk", flat=True))
+    attendee_ids = user_ids if user_ids is not None else list(session.attendees.values_list("pk", flat=True))
     rows = list(
         User.objects.filter(pk__in=attendee_ids)
         .annotate(
@@ -74,7 +74,7 @@ def participant_insights(session: Session) -> list[ParticipantInsight]:
         .values("pk", "slug", "name", "email", "rsvp_count", "attended_count")
     )
     banned = _globally_banned_slugs([row["slug"] for row in rows])
-    joined = set(session.joined.values_list("slug", flat=True))
+    joined = set(session.joined.filter(pk__in=attendee_ids).values_list("slug", flat=True))
     return [
         ParticipantInsight(
             pk=row["pk"],

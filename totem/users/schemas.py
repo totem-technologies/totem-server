@@ -29,6 +29,11 @@ class PublicUserSchema(ModelSchema):
 class UserSchema(ModelSchema):
     profile_avatar_type: ProfileAvatarTypeEnum
     circle_count: int
+    is_messaging_keeper: bool
+
+    @staticmethod
+    def resolve_is_messaging_keeper(obj: User) -> bool:
+        return obj.is_active and KeeperProfile.objects.filter(user_id=obj.pk).exists()
 
     @staticmethod
     def resolve_profile_image(obj: User):
