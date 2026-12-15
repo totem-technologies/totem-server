@@ -2,11 +2,16 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
-from django.db import connection
+from django.contrib.postgres.fields import ArrayField
+from django.db import models
+from django.db.models import Exists, F, Func, OuterRef, Q, QuerySet, Subquery, Value
+from django.db.models.functions import Coalesce, NullIf
 
 from totem.rooms.models import Room
-from totem.spaces.models import Session, Space
-from totem.users.models import KeeperProfile, User
+from totem.spaces.models import Session
+from totem.users.models import User
+
+from .models import Conversation, Message
 
 
 @dataclass(frozen=True)
@@ -19,100 +24,88 @@ class RecipientRow:
     session_cancelled: bool
 
 
-def _quoted_model_table(model: Any) -> str:
-    return connection.ops.quote_name(model._meta.db_table)
-
-
-def _quoted_column(model: Any, field_name: str) -> str:
-    return connection.ops.quote_name(model._meta.get_field(field_name).column)
-
-
-def _recipient_relations_sql(
+def _recipient_queryset(
     user: User,
     *,
-    candidate_ids: set[int] | None = None,
-    role: Literal["keeper", "participant"] | None = None,
     search: str = "",
-) -> tuple[str, list[Any], Literal["keeper", "participant"]]:
-    if role is None:
-        from .policy import is_messaging_keeper
-
-        role = "participant" if is_messaging_keeper(user) else "keeper"
-    is_keeper = role == "participant"
-    q = connection.ops.quote_name
-    session_table = _quoted_model_table(Session)
-    space_table = _quoted_model_table(Space)
-    user_table = _quoted_model_table(User)
-    profile_table = _quoted_model_table(KeeperProfile)
-    room_table = _quoted_model_table(Room)
-    session_id = _quoted_column(Session, "id")
-    space_id = _quoted_column(Session, "space")
-    space_pk = _quoted_column(Space, "id")
-    author_id = _quoted_column(Space, "author")
-    room_session_id = _quoted_column(Room, "session")
-    banned_slugs = _quoted_column(Room, "banned_participants")
-    keeper_user_id = _quoted_column(KeeperProfile, "user")
-    peer_id = _quoted_column(User, "id")
-
-    branches: list[str] = []
-    params: list[Any] = []
-    for relationship in (Session.attendees.through, Session.joined.through):
-        relation_table = _quoted_model_table(relationship)
-        relation_session_id = _quoted_column(relationship, "session")
-        relation_user_id = _quoted_column(relationship, "user")
-        if is_keeper:
-            peer_join = f"peer.{peer_id} = relation.{relation_user_id}"
-            eligibility = (
-                f"space.{author_id} = %s AND peer.{q('is_active')} "
-                f"AND NOT EXISTS (SELECT 1 FROM {profile_table} profile "
-                f"WHERE profile.{keeper_user_id} = peer.{peer_id}) "
-                f"AND (room.{room_session_id} IS NULL OR "
-                f"NOT (peer.{q('slug')} = ANY(room.{banned_slugs})))"
-            )
-            branch_params: list[Any] = [user.pk]
-        else:
-            peer_join = f"peer.{peer_id} = space.{author_id}"
-            eligibility = (
-                f"relation.{relation_user_id} = %s AND peer.{q('is_active')} "
-                f"AND EXISTS (SELECT 1 FROM {profile_table} profile "
-                f"WHERE profile.{keeper_user_id} = peer.{peer_id}) "
-                f"AND (room.{room_session_id} IS NULL OR NOT (%s = ANY(room.{banned_slugs})))"
-            )
-            branch_params = [user.pk, user.slug]
-        if candidate_ids is not None:
-            eligibility += f" AND peer.{peer_id} = ANY(%s)"
-            branch_params.append(list(candidate_ids))
-        if search:
-            eligibility += f" AND peer.{q('name')} ILIKE %s"
-            branch_params.append(f"%{connection.ops.prep_for_like_query(search)}%")
-        branches.append(
-            f"""
-            SELECT peer.{peer_id} AS peer_id,
-                   session.{session_id} AS session_id,
-                   session.{_quoted_column(Session, "slug")} AS session_slug,
-                   COALESCE(NULLIF(session.{_quoted_column(Session, "title")}, ''), space.{_quoted_column(Space, "title")}) AS session_title,
-                   session.{_quoted_column(Session, "start")} AS relevant_at,
-                   session.{_quoted_column(Session, "cancelled")} AS session_cancelled
-            FROM {relation_table} relation
-            JOIN {session_table} session ON session.{session_id} = relation.{relation_session_id}
-            JOIN {space_table} space ON space.{space_pk} = session.{space_id}
-            JOIN {user_table} peer ON {peer_join}
-            LEFT JOIN {room_table} room ON room.{room_session_id} = session.{session_id}
-            WHERE {eligibility}
-            """
+    candidate_ids: set[int] | None = None,
+    role: Literal["keeper", "participant"],
+) -> QuerySet[User]:
+    attendee_through: Any = Session.attendees.through
+    joined_through: Any = Session.joined.through
+    if role == "participant":
+        attendee_membership = attendee_through.objects.filter(
+            session_id=OuterRef("pk"), user_id=OuterRef(OuterRef("pk"))
         )
-        params.extend(branch_params)
-    cte = "WITH relationships AS MATERIALIZED (" + " UNION ALL ".join(branches) + ")"
-    return cte, params, role
+        joined_membership = joined_through.objects.filter(session_id=OuterRef("pk"), user_id=OuterRef(OuterRef("pk")))
+        sessions = Session.objects.filter(space__author_id=user.pk).filter(
+            Exists(attendee_membership) | Exists(joined_membership)
+        )
+        peer_slug_array = Func(
+            OuterRef(OuterRef("slug")),
+            function="ARRAY",
+            template="ARRAY[%(expressions)s]",
+            output_field=ArrayField(models.CharField(max_length=50)),
+        )
+        banned_rooms = Room.objects.filter(
+            session_id=OuterRef("pk"),
+            banned_participants__contains=peer_slug_array,
+        )
+        sessions = sessions.filter(~Exists(banned_rooms))
+        peers = User.objects.filter(is_active=True, keeper_profile__isnull=True)
+        wrong_orientation = Q(keeper_id=OuterRef("pk"), participant_id=user.pk)
+    else:
+        attendee_membership = attendee_through.objects.filter(session_id=OuterRef("pk"), user_id=user.pk)
+        joined_membership = joined_through.objects.filter(session_id=OuterRef("pk"), user_id=user.pk)
+        sessions = Session.objects.filter(space__author_id=OuterRef("pk")).filter(
+            Exists(attendee_membership) | Exists(joined_membership)
+        )
+        banned_rooms = Room.objects.filter(
+            session_id=OuterRef("pk"),
+            banned_participants__contains=[user.slug],
+        )
+        sessions = sessions.filter(~Exists(banned_rooms))
+        peers = User.objects.filter(is_active=True, keeper_profile__isnull=False)
+        wrong_orientation = Q(keeper_id=user.pk, participant_id=OuterRef("pk"))
+
+    sessions = sessions.annotate(_session_title=Coalesce(NullIf("title", Value("")), "space__title")).order_by(
+        "-start", "pk"
+    )
+    peers = peers.filter(~Q(pk=user.pk))
+    if candidate_ids is not None:
+        if not candidate_ids:
+            return peers.none()
+        peers = peers.filter(pk__in=candidate_ids)
+    if search:
+        peers = peers.filter(name__icontains=search)
+
+    bad_history = (
+        Conversation.objects.filter(
+            Q(keeper_id=OuterRef("pk"), participant_id=user.pk) | Q(participant_id=OuterRef("pk"), keeper_id=user.pk)
+        )
+        .annotate(_has_message=Exists(Message.objects.filter(conversation_id=OuterRef("pk"))))
+        .filter(Q(latest_message_id__isnull=False) | Q(_has_message=True))
+        .filter(Q(roles_were_eligible=False) | wrong_orientation)
+    )
+    return (
+        peers.annotate(
+            _relevant_at=Subquery(sessions.values("start")[:1]),
+            _session_slug=Subquery(sessions.values("slug")[:1]),
+            _session_title=Subquery(sessions.values("_session_title")[:1]),
+            _session_cancelled=Subquery(sessions.values("cancelled")[:1]),
+        )
+        .filter(_session_slug__isnull=False)
+        .filter(~Exists(bad_history))
+    )
 
 
 def eligible_peer_ids(user: User, candidate_ids: set[int] | None = None) -> set[int]:
-    if not user.is_active or candidate_ids == set():
+    if not user.is_active:
         return set()
-    cte, params, _role = _recipient_relations_sql(user, candidate_ids=candidate_ids)
-    with connection.cursor() as cursor:
-        cursor.execute(f"{cte} SELECT DISTINCT peer_id FROM relationships", params)
-        return {row[0] for row in cursor.fetchall()}
+    from .policy import is_messaging_keeper
+
+    role: Literal["keeper", "participant"] = "participant" if is_messaging_keeper(user) else "keeper"
+    return set(_recipient_queryset(user, candidate_ids=candidate_ids, role=role).values_list("pk", flat=True))
 
 
 def recipient_page(
@@ -123,35 +116,22 @@ def recipient_page(
     after: tuple[datetime, str, int] | None,
     role: Literal["keeper", "participant"] | None = None,
 ) -> tuple[Literal["keeper", "participant"], list[RecipientRow]]:
+    if role is None:
+        from .policy import is_messaging_keeper
+
+        role = "participant" if is_messaging_keeper(user) else "keeper"
     if not user.is_active:
-        return role or "keeper", []
-    cte, params, role = _recipient_relations_sql(user, role=role, search=search)
-    cursor_filter = "TRUE"
+        return role, []
+
+    peers = _recipient_queryset(user, search=search, role=role)
     if after is not None:
         relevant_at, name, peer_id = after
-        cursor_filter = """(
-            latest.relevant_at < %s
-            OR (latest.relevant_at = %s AND peer.name > %s)
-            OR (latest.relevant_at = %s AND peer.name = %s AND latest.peer_id > %s)
-        )"""
-        params.extend([relevant_at, relevant_at, name, relevant_at, name, peer_id])
-    params.append(limit)
-    sql = f"""
-        {cte}, latest AS (
-            SELECT DISTINCT ON (peer_id) peer_id, session_slug, session_title,
-                   relevant_at, session_cancelled
-            FROM relationships
-            ORDER BY peer_id, relevant_at DESC, session_id
+        peers = peers.filter(
+            Q(**{"_relevant_at__lt": relevant_at})
+            | Q(**{"_relevant_at": relevant_at, "name__gt": name})
+            | Q(**{"_relevant_at": relevant_at, "name": name, "pk__gt": peer_id})
         )
-        SELECT latest.peer_id, peer.name, latest.relevant_at, latest.session_slug,
-               latest.session_title, latest.session_cancelled
-        FROM latest
-        JOIN {_quoted_model_table(User)} peer ON peer.{_quoted_column(User, "id")} = latest.peer_id
-        WHERE {cursor_filter}
-        ORDER BY latest.relevant_at DESC, peer.name, latest.peer_id
-        LIMIT %s
-    """
-    with connection.cursor() as cursor:
-        cursor.execute(sql, params)
-        result = cursor.fetchall()
+    result = peers.order_by(F("_relevant_at").desc(), "name", "pk").values_list(
+        "pk", "name", "_relevant_at", "_session_slug", "_session_title", "_session_cancelled"
+    )[:limit]
     return role, [RecipientRow(*row) for row in result]

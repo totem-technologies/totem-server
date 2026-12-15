@@ -130,6 +130,27 @@ class TestRecipientDiscovery:
         assert "email" not in items[0]
         assert unrelated.slug not in {item["slug"] for item in items}
 
+    def test_recipient_discovery_excludes_read_only_role_reversed_history(self):
+        keeper = KeeperProfileFactory().user
+        self_session = SessionFactory(space__author=keeper)
+        self_session.attendees.add(keeper)
+        prior_participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(prior_participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=prior_participant)
+        Message.objects.create(conversation=conversation, sender=keeper, sequence=1, body="history")
+        keeper.keeper_profile.delete()
+        KeeperProfileFactory(user=prior_participant)
+        new_session = SessionFactory(space__author=prior_participant)
+        new_session.attendees.add(keeper)
+        client = Client()
+        client.force_login(prior_participant)
+
+        response = client.get(reverse("mobile-api:messages_recipients"))
+
+        assert response.status_code == 200
+        assert keeper.slug not in {item["slug"] for item in response.json()["items"]}
+
     def test_keeper_recipient_discovery_excludes_session_bans_by_slug(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
@@ -195,6 +216,30 @@ class TestSessionParticipants:
         assert denied.status_code == 404
 
 
+def test_mark_read_skips_repeated_markers_and_counts_no_history_at_latest():
+    from totem.messaging.services import mark_read, send_message
+
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant)
+    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+    send_message(keeper, conversation.slug, "first", uuid4())
+    send_message(participant, conversation.slug, "reply", uuid4())
+
+    with CaptureQueriesContext(connection) as latest_queries:
+        latest = mark_read(participant, conversation.slug, 2)
+    with CaptureQueriesContext(connection) as repeated_queries:
+        repeated = mark_read(participant, conversation.slug, 1)
+
+    assert latest.unread_count == 0
+    assert latest.read_through_sequence == 2
+    assert repeated.unread_count == 0
+    assert repeated.read_through_sequence == 2
+    assert not any("COUNT(" in query["sql"].upper() for query in latest_queries)
+    assert not any("COUNT(" in query["sql"].upper() for query in repeated_queries)
+
+
 class TestBulkMessagingWorkflows:
     def test_bulk_session_message_fans_out_privately_and_retries_once(self):
         keeper = KeeperProfileFactory().user
@@ -203,15 +248,11 @@ class TestBulkMessagingWorkflows:
         session.attendees.add(*participants)
         client = Client()
         client.force_login(keeper)
-        participants_url = reverse("mobile-api:messages_session_participants", kwargs={"session_slug": session.slug})
-        audience_version = client.get(participants_url).json()["audience_version"]
         url = reverse("mobile-api:messages_session_send", kwargs={"session_slug": session.slug})
         payload = {
             "body": "Session details",
             "client_request_id": str(uuid4()),
-            "audience_version": audience_version,
-            "all_recipients": True,
-            "excluded_recipient_slugs": [participants[1].slug],
+            "recipient_slugs": [participants[0].slug, participants[2].slug],
         }
 
         first = client.post(url, data=payload, content_type="application/json")
@@ -240,7 +281,7 @@ class TestBulkMessagingWorkflows:
             assert len(inbox["items"]) == 1
             assert inbox["items"][0]["peer"]["slug"] == keeper.slug
 
-    def test_bulk_send_uses_validated_audience_for_existing_empty_conversation(self, monkeypatch):
+    def test_bulk_send_uses_eligible_selection_for_existing_empty_conversation(self, monkeypatch):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         session = SessionFactory(space__author=keeper)
@@ -248,8 +289,6 @@ class TestBulkMessagingWorkflows:
         Conversation.objects.create(keeper=keeper, participant=participant)
         client = Client()
         client.force_login(keeper)
-        participants_url = reverse("mobile-api:messages_session_participants", kwargs={"session_slug": session.slug})
-        version = client.get(participants_url).json()["audience_version"]
 
         def unexpected_eligibility_query(*args, **kwargs):
             pytest.fail("Bulk send repeated relationship eligibility lookup for a validated audience member")
@@ -261,7 +300,6 @@ class TestBulkMessagingWorkflows:
             {
                 "body": "Reminder",
                 "client_request_id": str(uuid4()),
-                "audience_version": version,
                 "recipient_slugs": [participant.slug],
             },
         )
@@ -269,57 +307,49 @@ class TestBulkMessagingWorkflows:
         assert response.status_code == 200
         assert response.json()["sent_count"] == 1
 
-    def test_bulk_rejects_stale_audience_and_invalid_subset_atomically(self):
+    def test_bulk_validates_only_the_explicit_current_recipient_selection(self):
         keeper = KeeperProfileFactory().user
         first = UserFactory()
         late_attendee = UserFactory()
         session = SessionFactory(space__author=keeper)
         session.attendees.add(first)
+        session.attendees.add(late_attendee)
         client = Client()
         client.force_login(keeper)
-        participants_url = reverse("mobile-api:messages_session_participants", kwargs={"session_slug": session.slug})
-        version = client.get(participants_url).json()["audience_version"]
-        session.attendees.add(late_attendee)
         url = reverse("mobile-api:messages_session_send", kwargs={"session_slug": session.slug})
-        base = {
-            "body": "Notice",
-            "client_request_id": str(uuid4()),
-            "audience_version": version,
-        }
 
-        stale = client.post(
+        selected = client.post(
             url,
-            data=base | {"all_recipients": True},
+            data={
+                "body": "Notice",
+                "client_request_id": str(uuid4()),
+                "recipient_slugs": [first.slug],
+            },
             content_type="application/json",
         )
-        assert stale.status_code == 409
-        assert Message.objects.count() == 0
-
-        current_version = client.get(participants_url).json()["audience_version"]
         invalid_subset = client.post(
             url,
-            data=base
-            | {
+            data={
+                "body": "Notice",
                 "client_request_id": str(uuid4()),
-                "audience_version": current_version,
                 "recipient_slugs": [first.slug, UserFactory().slug],
             },
             content_type="application/json",
         )
+        assert selected.status_code == 200
+        assert selected.json()["sent_count"] == 1
         assert invalid_subset.status_code == 422
-        assert Message.objects.count() == 0
-        assert stale.json()["detail"] == "audience_changed"
         assert invalid_subset.json()["detail"] == "invalid_recipient_selection"
+        assert Message.objects.count() == 1
+        assert not Conversation.objects.filter(participant=late_attendee).exists()
 
-    def test_large_session_audience_allows_small_selected_and_excluded_subsets(self):
+    def test_large_session_audience_allows_small_explicit_selections(self):
         keeper = KeeperProfileFactory().user
         participants = [UserFactory() for _ in range(101)]
         session = SessionFactory(space__author=keeper)
         session.attendees.add(*participants)
         client = Client()
         client.force_login(keeper)
-        participants_url = reverse("mobile-api:messages_session_participants", kwargs={"session_slug": session.slug})
-        version = client.get(participants_url).json()["audience_version"]
         send_url = reverse("mobile-api:messages_session_send", kwargs={"session_slug": session.slug})
 
         selected = client.post(
@@ -327,39 +357,25 @@ class TestBulkMessagingWorkflows:
             data={
                 "body": "Selected subset",
                 "client_request_id": str(uuid4()),
-                "audience_version": version,
                 "recipient_slugs": [participants[0].slug, participants[2].slug],
             },
             content_type="application/json",
         )
-        excluded = client.post(
+        second_selection = client.post(
             send_url,
             data={
-                "body": "All except exclusions",
+                "body": "Selected participants",
                 "client_request_id": str(uuid4()),
-                "audience_version": version,
-                "all_recipients": True,
-                "excluded_recipient_slugs": [participant.slug for participant in participants[2:]],
+                "recipient_slugs": [participants[1].slug, participants[2].slug],
             },
             content_type="application/json",
         )
 
         assert selected.status_code == 200
         assert selected.json()["sent_count"] == 2
-        assert excluded.status_code == 200, excluded.content
-        assert excluded.json()["sent_count"] == 2
-        over_limit = client.post(
-            send_url,
-            data={
-                "body": "Too many",
-                "client_request_id": str(uuid4()),
-                "audience_version": version,
-                "all_recipients": True,
-            },
-            content_type="application/json",
-        )
-        assert over_limit.status_code == 422
-        assert over_limit.json()["detail"] == "audience_limit_exceeded"
+        assert second_selection.status_code == 200, second_selection.content
+        assert second_selection.json()["sent_count"] == 2
+
         assert set(Conversation.objects.filter(keeper=keeper).values_list("participant_id", flat=True)) == {
             participants[0].pk,
             participants[1].pk,
@@ -375,12 +391,9 @@ class TestBulkMessagingWorkflows:
         session.attendees.add(participant)
         client = Client()
         client.force_login(keeper)
-        participants_url = reverse("mobile-api:messages_session_participants", kwargs={"session_slug": session.slug})
-        version = client.get(participants_url).json()["audience_version"]
         payload = {
             "body": "Reminder",
             "client_request_id": str(uuid4()),
-            "audience_version": version,
             "recipient_slugs": [participant.slug],
         }
 
@@ -409,18 +422,15 @@ class TestBulkMessagingWorkflows:
         def unexpected_audience_resolution(*_args, **_kwargs):
             raise AssertionError("audience must not be queried for an unauthorized request")
 
-        monkeypatch.setattr(workflows, "session_audience", unexpected_audience_resolution)
+        monkeypatch.setattr(workflows, "eligible_session_participants", unexpected_audience_resolution)
         with pytest.raises(SessionForbidden):
             send_session_message(
                 outsider,
                 session.slug,
                 body="Unauthorized",
                 client_request_id=uuid4(),
-                audience_version="unused",
                 audience="attendees",
-                recipient_slugs=None,
-                all_recipients=True,
-                excluded_recipient_slugs=[],
+                recipient_slugs=[UserFactory().slug],
             )
 
     def test_bulk_does_not_create_a_second_thread_for_role_reversed_history(self):
@@ -449,17 +459,12 @@ class TestBulkMessagingWorkflows:
         assert resolved.json()["id"] == old_conversation.slug
         assert resolved.json()["can_send"] is False
 
-        participants_url = reverse(
-            "mobile-api:messages_session_participants", kwargs={"session_slug": new_session.slug}
-        )
-        version = client.get(participants_url).json()["audience_version"]
         send = _post_session_message(
             client,
             new_session,
             {
                 "body": "New orientation",
                 "client_request_id": str(uuid4()),
-                "audience_version": version,
                 "recipient_slugs": [former_keeper.slug],
             },
         )
@@ -525,17 +530,12 @@ class TestBulkMessagingWorkflows:
 
         client = Client()
         client.force_login(current_keeper)
-        participants_url = reverse(
-            "mobile-api:messages_session_participants", kwargs={"session_slug": new_session.slug}
-        )
-        audience_version = client.get(participants_url).json()["audience_version"]
         response = _post_session_message(
             client,
             new_session,
             {
                 "body": "New orientation",
                 "client_request_id": str(uuid4()),
-                "audience_version": audience_version,
                 "recipient_slugs": [former_keeper.slug],
             },
         )
@@ -560,10 +560,6 @@ class TestBulkMessagingWorkflows:
         participant = UserFactory()
         session = SessionFactory(space__author=keeper)
         session.attendees.add(participant)
-        client = Client()
-        client.force_login(keeper)
-        participants_url = reverse("mobile-api:messages_session_participants", kwargs={"session_slug": session.slug})
-        audience_version = client.get(participants_url).json()["audience_version"]
 
         def fail_bulk_create(_manager, *_args, **_kwargs):
             raise RuntimeError("simulated persistence failure")
@@ -575,11 +571,8 @@ class TestBulkMessagingWorkflows:
                 session.slug,
                 body="Atomic send",
                 client_request_id=uuid4(),
-                audience_version=audience_version,
                 audience="attendees",
                 recipient_slugs=[participant.slug],
-                all_recipients=False,
-                excluded_recipient_slugs=[],
             )
 
         assert not BulkMessageRequest.objects.exists()

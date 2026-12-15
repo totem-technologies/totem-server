@@ -17,6 +17,7 @@ from totem.users.models import User
 logger = logging.getLogger(__name__)
 NotificationPayload: TypeAlias = SessionNotificationPayload | MessageNotificationPayload
 DeviceIdentity: TypeAlias = tuple[int, int, str, datetime]
+MAX_FCM_BATCH_SIZE = 100
 
 
 def initialize_firebase() -> bool:
@@ -108,30 +109,48 @@ def _deliver_notifications(
     if not current:
         return False
 
-    delivered: list[DeviceIdentity] = []
-    unregistered: list[DeviceIdentity] = []
+    messages = []
+    identities: list[DeviceIdentity] = []
     for device in current:
         payload = data_by_user_id.get(device.user_id) if data_by_user_id is not None else data
-        data_payload = payload.model_dump(mode="json") if payload is not None else {}
-        try:
-            firebase_message = messaging.Message(
+        messages.append(
+            messaging.Message(
                 notification=messaging.Notification(title=title, body=body),
-                data=data_payload,
+                data=payload.model_dump(mode="json") if payload is not None else {},
                 fid=device.fid,
             )
-            messaging.send(firebase_message)
-            delivered.append((device.pk, device.user_id, device.fid, device.updated_at))
-        except messaging.UnregisteredError:
-            unregistered.append((device.pk, device.user_id, device.fid, device.updated_at))
-            logger.info("FCM installation is no longer registered")
+        )
+        identities.append((device.pk, device.user_id, device.fid, device.updated_at))
+
+    delivered: list[DeviceIdentity] = []
+    unregistered: list[DeviceIdentity] = []
+    for offset in range(0, len(messages), MAX_FCM_BATCH_SIZE):
+        batch_messages = messages[offset : offset + MAX_FCM_BATCH_SIZE]
+        batch_identities = identities[offset : offset + MAX_FCM_BATCH_SIZE]
+        try:
+            response = messaging.send_each(batch_messages)
         except exceptions.InvalidArgumentError:
-            logger.warning("Firebase rejected a notification argument; installation remains active")
+            logger.warning("Firebase rejected a notification batch; installations remain active")
+            continue
         except messaging.SenderIdMismatchError:
             logger.error("FCM sender ID mismatch; check Firebase project credentials")
+            continue
         except messaging.ThirdPartyAuthError:
             logger.error("FCM third-party authentication failed (APNs/Web Push)")
+            continue
         except Exception as error:
-            logger.error("Failed to send FCM notification (%s)", type(error).__name__)
+            logger.error("Failed to send FCM notification batch (%s)", type(error).__name__)
+            continue
+
+        for identity, result in zip(batch_identities, response.responses, strict=True):
+            if result.success:
+                delivered.append(identity)
+            elif isinstance(result.exception, messaging.UnregisteredError):
+                unregistered.append(identity)
+            elif isinstance(result.exception, exceptions.InvalidArgumentError):
+                logger.warning("Firebase rejected a notification argument; installation remains active")
+            elif result.exception is not None:
+                logger.error("Failed to send FCM notification (%s)", type(result.exception).__name__)
 
     if delivered:
         _identity_filter(delivered).update(last_used=timezone.now())

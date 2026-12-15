@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import sentry_sdk
@@ -92,8 +92,10 @@ def redact_messaging_event(event: Event, _hint: Hint) -> Event:
 
     logentry = event.get("logentry")
     if logentry is not None:
-        logentry["message"] = "Messaging request log"
-        logentry.pop("params", None)
+        mutable_logentry = cast(dict[str, Any], logentry)
+        mutable_logentry["message"] = "Messaging request log"
+        mutable_logentry.pop("formatted", None)
+        mutable_logentry.pop("params", None)
 
     for breadcrumb in (event.get("breadcrumbs") or {}).get("values", []):
         breadcrumb["message"] = "Messaging request breadcrumb"
@@ -116,8 +118,10 @@ def redact_sentry_log(log: Log, _hint: Hint) -> Log:
     url = attributes.get("http.url") or attributes.get("url") or ""
     transaction = attributes.get("transaction") or ""
     if _is_messaging_event({"request": {"url": url}, "transaction": transaction}):
-        log["body"] = "Messaging application log"
-        log.pop("attributes", None)
+        mutable_log = cast(dict[str, Any], log)
+        mutable_log["body"] = "Messaging application log"
+        for key in ("attributes", "message", "formatted"):
+            mutable_log.pop(key, None)
     return log
 
 

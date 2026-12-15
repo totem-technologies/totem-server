@@ -8,7 +8,7 @@ from django.urls import reverse
 
 from totem.messaging.models import Conversation, Message
 from totem.messaging.services import send_message
-from totem.messaging.workflows import send_session_message, session_audience
+from totem.messaging.workflows import send_session_message
 from totem.notifications.services import send_message_notifications
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.tests.factories import KeeperProfileFactory, UserFactory
@@ -63,15 +63,11 @@ class TestMessageNotifications:
         participant = UserFactory()
         session = SessionFactory(space__author=keeper)
         session.attendees.add(participant)
-        _audience, version = session_audience(session, "attendees")
         request = {
             "body": "rolled back",
             "client_request_id": uuid4(),
-            "audience_version": version,
             "audience": "attendees",
-            "recipient_slugs": None,
-            "all_recipients": True,
-            "excluded_recipient_slugs": [],
+            "recipient_slugs": [participant.slug],
         }
 
         with patch("totem.utils.pool.global_pool.try_add_task", return_value=True) as submit:
@@ -114,16 +110,11 @@ class TestMessageNotifications:
         keeper, participant, session, _conversation = _create_conversation()
         second = UserFactory()
         session.attendees.add(second)
-        audience, version = session_audience(session, "attendees")
-        assert {user_id for user_id, _slug in audience} == {participant.pk, second.pk}
         kwargs = {
             "body": "private bulk body",
             "client_request_id": uuid4(),
-            "audience_version": version,
             "audience": "attendees",
-            "recipient_slugs": None,
-            "all_recipients": True,
-            "excluded_recipient_slugs": [],
+            "recipient_slugs": [participant.slug, second.slug],
         }
 
         with patch("totem.utils.pool.global_pool.try_add_task", return_value=True) as submit:

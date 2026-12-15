@@ -4,13 +4,13 @@ from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID, uuid4
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from totem.spaces.models import Session
 from totem.users.models import User
 
-from .models import BulkMessageRequest, Conversation, InboxState, Message
+from .models import BulkMessageRequest, Conversation, Message
 from .policy import (
     can_manage_session_audience,
     can_send_conversation,
@@ -19,10 +19,9 @@ from .policy import (
 )
 from .services import (
     ConversationForbidden,
-    _ensure_inbox_states,
-    _get_messaging_users,
-    _lock_inbox_states,
+    _lock_messaging_users,
     _schedule_message_notifications,
+    _update_conversation_message_state,
     reorient_empty_conversation,
 )
 from .throttling import consume_persistent_limit
@@ -65,67 +64,12 @@ class BulkSendResult:
     created: bool
 
 
-def session_audience(session: Session, audience: str) -> tuple[list[tuple[int, str]], str]:
-    members = list(eligible_session_participants(session, audience).values_list("pk", "slug"))
-    digest = hashlib.sha256(f"{session.pk}:{audience}:".encode())
-    for user_id, _slug in members:
-        digest.update(f"{user_id},".encode())
-    return members, digest.hexdigest()
-
-
-def _selected_recipient_ids(
-    audience: list[tuple[int, str]],
-    *,
-    recipient_slugs: list[str] | None,
-    all_recipients: bool,
-    excluded_recipient_slugs: list[str],
-) -> tuple[list[int], bool, int]:
-    if all_recipients:
-        if recipient_slugs is not None or len(excluded_recipient_slugs) != len(set(excluded_recipient_slugs)):
-            return [], False, 0
-        exclusions = set(excluded_recipient_slugs)
-        found_exclusions: set[str] = set()
-        selected_ids: list[int] = []
-        selected_count = 0
-        for user_id, slug in audience:
-            if slug in exclusions:
-                found_exclusions.add(slug)
-                continue
-            selected_count += 1
-            if selected_count <= MAX_SESSION_MESSAGE_AUDIENCE + 1:
-                selected_ids.append(user_id)
-        return selected_ids, found_exclusions == exclusions, selected_count
-
-    if recipient_slugs is None or excluded_recipient_slugs or len(recipient_slugs) != len(set(recipient_slugs)):
-        return [], False, 0
-    requested = set(recipient_slugs)
-    found: set[str] = set()
-    selected_ids: list[int] = []
-    for user_id, slug in audience:
-        if slug in requested:
-            selected_ids.append(user_id)
-            found.add(slug)
-    return selected_ids, found == requested, len(selected_ids)
-
-
-def _request_hash(
-    *,
-    session_slug: str,
-    body: str,
-    audience_version: str,
-    audience: str,
-    recipient_slugs: list[str] | None,
-    all_recipients: bool,
-    excluded_recipient_slugs: list[str],
-) -> str:
+def _request_hash(*, session_slug: str, body: str, audience: str, recipient_slugs: list[str]) -> str:
     payload = {
         "session_slug": session_slug,
         "body": body,
-        "audience_version": audience_version,
         "audience": audience,
-        "recipient_slugs": sorted(recipient_slugs) if recipient_slugs is not None else None,
-        "all_recipients": all_recipients,
-        "excluded_recipient_slugs": sorted(excluded_recipient_slugs),
+        "recipient_slugs": sorted(recipient_slugs),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
@@ -146,11 +90,8 @@ def send_session_message(
     *,
     body: str,
     client_request_id: UUID,
-    audience_version: str,
     audience: str,
-    recipient_slugs: list[str] | None,
-    all_recipients: bool,
-    excluded_recipient_slugs: list[str],
+    recipient_slugs: list[str],
 ) -> BulkSendResult:
     if not body.strip():
         raise InvalidAudience("Message body must not be blank.")
@@ -164,18 +105,13 @@ def send_session_message(
     request_hash = _request_hash(
         session_slug=session_slug,
         body=body,
-        audience_version=audience_version,
         audience=audience,
         recipient_slugs=recipient_slugs,
-        all_recipients=all_recipients,
-        excluded_recipient_slugs=excluded_recipient_slugs,
     )
     existing = _existing_bulk_result(keeper.pk, client_request_id, request_hash)
     if existing is not None:
-        _ensure_inbox_states({keeper.pk})
-        _lock_inbox_states({keeper.pk})
         try:
-            keeper = _get_messaging_users({keeper.pk})[keeper.pk]
+            keeper = _lock_messaging_users({keeper.pk})[keeper.pk]
         except ConversationForbidden as error:
             raise SessionForbidden from error
         try:
@@ -190,21 +126,26 @@ def send_session_message(
             raise SessionForbidden
         return _existing_bulk_result(keeper.pk, client_request_id, request_hash) or existing
 
-    initial_audience, initial_version = session_audience(initial_session, audience)
-    initial_ids, _valid, initial_count = _selected_recipient_ids(
-        initial_audience,
-        recipient_slugs=recipient_slugs,
-        all_recipients=all_recipients,
-        excluded_recipient_slugs=excluded_recipient_slugs,
+    if not recipient_slugs or len(recipient_slugs) > MAX_SESSION_MESSAGE_AUDIENCE:
+        raise AudienceLimitExceeded
+    if len(recipient_slugs) != len(set(recipient_slugs)):
+        raise InvalidRecipientSelection
+    initially_eligible_ids = list(
+        eligible_session_participants(initial_session, audience)
+        .filter(slug__in=recipient_slugs)
+        .order_by("pk")
+        .values_list("pk", flat=True)
     )
-    lock_ids = initial_ids if _valid and initial_count <= MAX_SESSION_MESSAGE_AUDIENCE else []
-    user_ids = {keeper.pk, *lock_ids}
-    _ensure_inbox_states(user_ids)
-    states = _lock_inbox_states(user_ids)
+    if len(initially_eligible_ids) != len(recipient_slugs):
+        raise InvalidRecipientSelection
+    user_ids = {keeper.pk, *initially_eligible_ids}
     try:
-        locked_users = _get_messaging_users(user_ids)
+        locked_users = _lock_messaging_users(user_ids)
     except ConversationForbidden as error:
+        if User.objects.filter(pk=keeper.pk, is_active=True).exists():
+            raise AudienceChanged from error
         raise SessionForbidden from error
+
     keeper = locked_users[keeper.pk]
     try:
         session = (
@@ -221,30 +162,34 @@ def send_session_message(
     if existing is not None:
         return existing
 
-    current_audience, current_version = session_audience(session, audience)
-    if current_version != initial_version or audience_version != current_version:
-        raise AudienceChanged
-    selected_ids, valid_selection, selected_count = _selected_recipient_ids(
-        current_audience,
-        recipient_slugs=recipient_slugs,
-        all_recipients=all_recipients,
-        excluded_recipient_slugs=excluded_recipient_slugs,
+    membership_through = Session.attendees.through if audience == "attendees" else Session.joined.through
+    locked_membership_ids = list(
+        membership_through.objects.select_for_update()
+        .filter(session_id=session.pk, user_id__in=initially_eligible_ids)
+        .order_by("user_id")
+        .values_list("user_id", flat=True)
     )
-    if not valid_selection or not selected_count:
-        raise InvalidRecipientSelection
-    if selected_count > MAX_SESSION_MESSAGE_AUDIENCE:
-        raise AudienceLimitExceeded
-    selected_id_set = set(selected_ids)
-    if not selected_id_set.issubset(locked_users):
+    if set(locked_membership_ids) != set(initially_eligible_ids):
         raise AudienceChanged
+    selected_ids = list(
+        eligible_session_participants(session, audience)
+        .filter(pk__in=initially_eligible_ids)
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
+    if set(selected_ids) != set(initially_eligible_ids):
+        raise AudienceChanged
+    selected_id_set = set(selected_ids)
+    recipients = [locked_users[user_id] for user_id in selected_ids]
 
     consume_persistent_limit(keeper.pk, "bulk_send", limit=5, window=timedelta(minutes=1))
-    recipients = [locked_users[user_id] for user_id in selected_ids]
     pair_queryset = conversation_pairs_for_user(keeper.pk, selected_ids)
     existing_conversations = list(
-        pair_queryset.select_for_update(of=("self",)).select_related(
+        pair_queryset.select_for_update(of=("self",))
+        .select_related(
             "keeper", "participant", "latest_message", "keeper__keeper_profile", "participant__keeper_profile"
         )
+        .order_by("pk")
     )
     conversations_by_recipient: dict[int, Conversation] = {}
     for conversation in existing_conversations:
@@ -267,7 +212,28 @@ def send_session_message(
         for recipient in recipients
         if recipient.pk not in conversations_by_recipient
     ]
-    Conversation.objects.bulk_create(new_conversations)
+    try:
+        with transaction.atomic():
+            Conversation.objects.bulk_create(new_conversations)
+    except IntegrityError:
+        existing_conversations = list(
+            pair_queryset.select_for_update(of=("self",))
+            .select_related(
+                "keeper", "participant", "latest_message", "keeper__keeper_profile", "participant__keeper_profile"
+            )
+            .order_by("pk")
+        )
+        found_ids = {
+            conversation.participant_id if conversation.keeper_id == keeper.pk else conversation.keeper_id
+            for conversation in existing_conversations
+        }
+        missing_conversations = [
+            conversation for conversation in new_conversations if conversation.participant_id not in found_ids
+        ]
+        if missing_conversations:
+            with transaction.atomic():
+                Conversation.objects.bulk_create(missing_conversations)
+
     locked_conversations = {
         conversation.pk: conversation
         for conversation in conversation_pairs_for_user(keeper.pk, selected_ids)
@@ -289,10 +255,8 @@ def send_session_message(
             raise BulkRequestConflict
         return BulkSendResult(request_record.sent_count, [], False)
 
-    keeper_state = states[keeper.pk]
     messages: list[Message] = []
-    keeper_revision_start = keeper_state.revision
-    for offset, recipient in enumerate(recipients, start=1):
+    for recipient in recipients:
         conversation = conversation_by_recipient[recipient.pk]
         message = Message(
             conversation=conversation,
@@ -302,23 +266,16 @@ def send_session_message(
             client_message_id=uuid4(),
         )
         messages.append(message)
-        recipient_state = states[recipient.pk]
-        recipient_state.revision += 1
-        recipient_state.total_unread_count += 1
+
         conversation.participant_unread_count += 1
-        conversation.keeper_revision = keeper_revision_start + offset
-        conversation.participant_revision = recipient_state.revision
 
     Message.objects.bulk_create(messages)
     now = timezone.now()
     for message in messages:
         conversation = message.conversation
-        conversation.latest_message = message
-        conversation.latest_message_at = message.date_created
-        conversation.latest_message_sequence = message.sequence
+        _update_conversation_message_state(conversation, message)
         conversation.date_modified = now
-    keeper_state.revision += len(messages)
-    InboxState.objects.bulk_update(list(states.values()), ["revision", "total_unread_count"])
+
     Conversation.objects.bulk_update(
         list(locked_conversations.values()),
         [
@@ -326,8 +283,6 @@ def send_session_message(
             "latest_message_at",
             "latest_message_sequence",
             "participant_unread_count",
-            "keeper_revision",
-            "participant_revision",
             "date_modified",
         ],
     )

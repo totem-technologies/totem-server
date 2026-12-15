@@ -8,6 +8,7 @@ from django.urls import reverse
 
 from config.sentry import init_sentry, redact_messaging_event, redact_sentry_log
 from totem.messaging.models import Conversation, Message, MessagingRateLimit
+from totem.messaging.services import send_message
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.tests.factories import KeeperProfileFactory, UserFactory
 from totem.utils.middleware import MessagingPrivacyMiddleware, is_messaging_request_active
@@ -63,7 +64,7 @@ class TestConversationAuthorization:
         assert response.status_code == 200
         assert response.json()["id"] == conversation.slug
 
-    def test_conversation_resolution_requires_eligibility_and_hides_empty_conversations(self):
+    def test_conversation_resolution_requires_eligibility_and_hides_empty_conversations(self, monkeypatch):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         other = UserFactory()
@@ -84,6 +85,12 @@ class TestConversationAuthorization:
         assert conversation["latest_message_preview"] is None
         assert client.get(_url("messages_conversations")).json()["items"] == []
 
+        from totem.messaging import api
+
+        def unexpected_user_lock(_user_ids):
+            pytest.fail("Unauthorized conversation requests must not lock recipient accounts")
+
+        monkeypatch.setattr(api, "_lock_messaging_users", unexpected_user_lock)
         denied = client.post(
             _url("messages_conversations"),
             data={"recipient_slug": other.slug},
@@ -107,7 +114,7 @@ class TestMessageSendingAndReadState:
         )
         conversation = conversation_response.json()
         assert conversation["latest_message_sender_slug"] is None
-        assert conversation["revision"] == "0"
+
         assert conversation["read_through_sequence"] == 0
         url = _url("messages_send", conversation_id=conversation["id"])
         message_id = str(uuid4())
@@ -161,8 +168,6 @@ class TestMessageSendingAndReadState:
         )
         assert read.status_code == 200
         assert read.json()["unread_count"] == 0
-        assert read.json()["total_unread_count"] == 0
-        assert isinstance(read.json()["revision"], str)
 
         reply = recipient_client.post(
             url,
@@ -173,7 +178,7 @@ class TestMessageSendingAndReadState:
         assert reply.json()["sequence"] == 2
         summary = recipient_client.get(_url("messages_conversation_detail", conversation_id=conversation["id"])).json()
         assert summary["latest_message_sender_slug"] == participant.slug
-        assert summary["revision"] == "3"
+
         assert client.get(_url("messages_conversations")).json()["items"][0]["unread_count"] == 1
 
         backwards = recipient_client.post(
@@ -358,6 +363,26 @@ class TestMessagingApiValidation:
         history = unrelated.get(_url("messages_history", conversation_id=conversation["id"]))
         assert history.status_code == 404
 
+    def test_inbox_filters_inaccessible_rows_before_pagination(self):
+        keeper = KeeperProfileFactory().user
+        visible_peer = UserFactory()
+        hidden_peer = UserFactory()
+        visible_session = SessionFactory(space__author=keeper)
+        hidden_session = SessionFactory(space__author=keeper)
+        visible_session.attendees.add(visible_peer)
+        hidden_session.attendees.add(hidden_peer)
+        visible = Conversation.objects.create(keeper=keeper, participant=visible_peer)
+        hidden = Conversation.objects.create(keeper=keeper, participant=hidden_peer, roles_were_eligible=False)
+        send_message(keeper, visible.slug, "visible", uuid4())
+        send_message(keeper, hidden.slug, "hidden", uuid4())
+        Conversation.objects.filter(pk=hidden.pk).update(roles_were_eligible=False)
+        client = Client()
+        client.force_login(keeper)
+
+        inbox = client.get(_url("messages_conversations"), {"limit": 1}).json()
+
+        assert [item["id"] for item in inbox["items"]] == [visible.slug]
+
     def test_conversation_endpoints_require_authentication(self):
         response = Client().get(_url("messages_conversations"))
 
@@ -392,11 +417,14 @@ class TestMessagingPrivacy:
             "tags": {"message": message_body},
         }
 
+        event["logentry"] = {"message": message_body, "formatted": message_body, "params": [message_body]}
+
         redacted = redact_messaging_event(event, {})
 
         serialized = json.dumps(redacted)
         assert message_body not in serialized
         assert "private-id" not in serialized
+        assert "formatted" not in redacted["logentry"]
         assert "authorization" not in serialized
         assert redacted["exception"]["values"][0]["stacktrace"]["frames"][0].get("vars") is None
         assert redacted["stacktrace"]["frames"][0].get("vars") is None
@@ -447,6 +475,27 @@ class TestMessagingPrivacy:
         assert response.status_code == 200
         assert all(message_body not in json.dumps(report) for report in reports)
         assert not is_messaging_request_active()
+
+    def test_messaging_requests_are_denied_during_administrator_impersonation(self):
+        from django.http import HttpResponse
+        from django.test import RequestFactory
+
+        from totem.utils.middleware import MessagingPrivacyMiddleware
+
+        called = False
+
+        def handler(_request):
+            nonlocal called
+            called = True
+            return HttpResponse()
+
+        request = RequestFactory().get("/api/mobile/protected/messages/conversations")
+        request.impersonator = KeeperProfileFactory().user
+        response = MessagingPrivacyMiddleware(handler)(request)
+
+        assert response.status_code == 404
+        assert "no-store" in response["Cache-Control"]
+        assert called is False
 
     def test_messaging_validation_response_is_redacted_and_never_cached(self):
         client = Client()

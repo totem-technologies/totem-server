@@ -4,7 +4,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from django.conf import settings
-from django.http import Http404, HttpRequest
+from django.http import Http404, HttpRequest, HttpResponseNotFound
 from django.middleware.csrf import get_token
 from django.utils import timezone
 
@@ -91,7 +91,11 @@ class MessagingPrivacyMiddleware:
         token = _messaging_request_active.set(True)
         try:
             request.sensitive_post_parameters = "__ALL__"
-            response = self.get_response(request)
+            response = (
+                HttpResponseNotFound()
+                if getattr(request, "impersonator", None) is not None
+                else self.get_response(request)
+            )
             if response.status_code == 422:
                 try:
                     payload = json.loads(response.content)

@@ -1,6 +1,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -17,6 +18,11 @@ from totem.users.tests.factories import UserFactory
 from totem.utils.pool import ThreadPool
 
 
+def _batch_response(*, successes: int, exceptions: list[Exception | None] | None = None):
+    failures = exceptions or [None] * successes
+    return SimpleNamespace(responses=[SimpleNamespace(success=error is None, exception=error) for error in failures])
+
+
 @pytest.mark.django_db
 def test_message_notifications_use_current_active_fids_and_generic_payload():
     recipient = UserFactory()
@@ -27,12 +33,15 @@ def test_message_notifications_use_current_active_fids_and_generic_payload():
 
     with (
         patch("totem.notifications.services.initialize_firebase", return_value=True),
-        patch("totem.notifications.services.messaging.send", return_value="message-id") as send,
+        patch(
+            "totem.notifications.services.messaging.send_each",
+            side_effect=lambda messages: _batch_response(successes=len(messages)),
+        ) as send_each,
     ):
         send_message_notifications([(recipient.pk, "conversation-1", "message-1")])
 
-    send.assert_called_once()
-    firebase_message = send.call_args.args[0]
+    send_each.assert_called_once()
+    firebase_message = send_each.call_args.args[0][0]
     assert firebase_message.fid == active.fid
     assert firebase_message.notification.title == "Totem"
     assert firebase_message.notification.body == "You have a new message."
@@ -53,13 +62,16 @@ def test_bulk_message_notifications_use_each_recipients_private_payload():
     FCMDevice.objects.create(user=second, fid="second-installation")
     with (
         patch("totem.notifications.services.initialize_firebase", return_value=True),
-        patch("totem.notifications.services.messaging.send") as send,
+        patch(
+            "totem.notifications.services.messaging.send_each",
+            side_effect=lambda messages: _batch_response(successes=len(messages)),
+        ) as send_each,
     ):
         send_message_notifications(
             [(first.pk, "private-conversation-a", "message-a"), (second.pk, "private-conversation-b", "message-b")]
         )
 
-    messages = {call.args[0].fid: call.args[0] for call in send.call_args_list}
+    messages = {message.fid: message for message in send_each.call_args.args[0]}
     assert messages["first-installation"].data == {
         "type": "message_received",
         "conversation_id": "private-conversation-a",
@@ -70,6 +82,25 @@ def test_bulk_message_notifications_use_each_recipients_private_payload():
         "conversation_id": "private-conversation-b",
         "message_id": "message-b",
     }
+
+
+@pytest.mark.django_db
+def test_message_notification_delivery_uses_bounded_fid_batches():
+    recipient = UserFactory()
+    FCMDevice.objects.bulk_create([FCMDevice(user=recipient, fid=f"fid-{index}") for index in range(101)])
+    batch_sizes = []
+
+    def send_each(messages):
+        batch_sizes.append(len(messages))
+        return _batch_response(successes=len(messages))
+
+    with (
+        patch("totem.notifications.services.initialize_firebase", return_value=True),
+        patch("totem.notifications.services.messaging.send_each", side_effect=send_each),
+    ):
+        send_message_notifications([(recipient.pk, "conversation", "message")])
+
+    assert batch_sizes == [100, 1]
 
 
 def test_firebase_is_not_initialized_without_credentials():
@@ -87,11 +118,11 @@ def test_missing_credentials_prevent_delivery_without_deactivating_fid():
     with (
         override_settings(FIREBASE_FCM_CREDENTIALS_SECRET_JSON_B64=""),
         patch("totem.notifications.services.firebase_admin.get_app", side_effect=ValueError),
-        patch("totem.notifications.services.messaging.send") as send,
+        patch("totem.notifications.services.messaging.send_each") as send_each,
     ):
         send_message_notifications([(recipient.pk, "conversation", "message")])
 
-    send.assert_not_called()
+    send_each.assert_not_called()
     device.refresh_from_db()
     assert device.active
 
@@ -102,12 +133,12 @@ def test_inactive_recipient_account_is_not_notified():
     FCMDevice.objects.create(user=recipient, fid="inactive-account-installation")
     with (
         patch("totem.notifications.services.initialize_firebase", return_value=True) as initialize,
-        patch("totem.notifications.services.messaging.send") as send,
+        patch("totem.notifications.services.messaging.send_each") as send_each,
     ):
         send_message_notifications([(recipient.pk, "conversation", "message")])
 
     initialize.assert_not_called()
-    send.assert_not_called()
+    send_each.assert_not_called()
 
 
 @pytest.mark.django_db
@@ -121,11 +152,11 @@ def test_account_deactivated_before_delivery_is_rechecked():
 
     with (
         patch("totem.notifications.services.initialize_firebase", side_effect=deactivate_recipient),
-        patch("totem.notifications.services.messaging.send") as send,
+        patch("totem.notifications.services.messaging.send_each") as send_each,
     ):
         send_message_notifications([(recipient.pk, "conversation", "message")])
 
-    send.assert_not_called()
+    send_each.assert_not_called()
 
 
 @pytest.mark.django_db
@@ -151,8 +182,11 @@ def test_invalid_argument_and_timeout_do_not_deactivate_installations():
     with (
         patch("totem.notifications.services.initialize_firebase", return_value=True),
         patch(
-            "totem.notifications.services.messaging.send",
-            side_effect=[exceptions.InvalidArgumentError("invalid payload"), TimeoutError("timeout")],
+            "totem.notifications.services.messaging.send_each",
+            return_value=_batch_response(
+                successes=0,
+                exceptions=[exceptions.InvalidArgumentError("invalid payload")],
+            ),
         ),
     ):
         send_message_notifications(
@@ -165,17 +199,37 @@ def test_invalid_argument_and_timeout_do_not_deactivate_installations():
 
 
 @pytest.mark.django_db
+def test_unregistered_fid_is_deactivated_when_ownership_is_unchanged():
+    recipient = UserFactory()
+    device = FCMDevice.objects.create(user=recipient, fid="unregistered")
+    with (
+        patch("totem.notifications.services.initialize_firebase", return_value=True),
+        patch(
+            "totem.notifications.services.messaging.send_each",
+            return_value=_batch_response(
+                successes=0,
+                exceptions=[messaging.UnregisteredError("installation is unregistered")],
+            ),
+        ),
+    ):
+        send_message_notifications([(recipient.pk, "conversation", "message")])
+
+    device.refresh_from_db()
+    assert not device.active
+
+
+@pytest.mark.django_db
 def test_stale_unregistered_result_does_not_deactivate_reassigned_installation():
     old_owner, new_owner = UserFactory(), UserFactory()
     device = FCMDevice.objects.create(user=old_owner, fid="reassigned")
 
-    def reassign_then_reject(_message):
+    def reassign_then_reject(messages):
         FCMDevice.objects.filter(pk=device.pk).update(user=new_owner)
-        raise messaging.UnregisteredError("stale delivery result")
+        return _batch_response(successes=0, exceptions=[messaging.UnregisteredError("stale delivery result")])
 
     with (
         patch("totem.notifications.services.initialize_firebase", return_value=True),
-        patch("totem.notifications.services.messaging.send", side_effect=reassign_then_reject),
+        patch("totem.notifications.services.messaging.send_each", side_effect=reassign_then_reject),
     ):
         send_message_notifications([(old_owner.pk, "conversation", "message")])
 
@@ -190,13 +244,13 @@ def test_stale_unregistered_result_does_not_deactivate_same_user_reregistration(
     device = FCMDevice.objects.create(user=owner, fid="reregistered")
     original_updated_at = device.updated_at
 
-    def reregister_then_reject(_message):
+    def reregister_then_reject(messages):
         FCMDevice.objects.update_or_create(fid=device.fid, defaults={"user": owner, "active": True})
-        raise messaging.UnregisteredError("stale delivery result")
+        return _batch_response(successes=0, exceptions=[messaging.UnregisteredError("stale delivery result")])
 
     with (
         patch("totem.notifications.services.initialize_firebase", return_value=True),
-        patch("totem.notifications.services.messaging.send", side_effect=reregister_then_reject),
+        patch("totem.notifications.services.messaging.send_each", side_effect=reregister_then_reject),
     ):
         send_message_notifications([(owner.pk, "conversation", "message")])
 
@@ -225,7 +279,6 @@ def test_message_notification_payload_is_registered_in_mobile_openapi():
         if isinstance(operation, dict) and "operationId" in operation
     }
     assert {
-        "messages_sync",
         "messages_conversations",
         "messages_conversation_create",
         "messages_conversation_detail",
@@ -242,12 +295,31 @@ def test_message_notification_payload_is_registered_in_mobile_openapi():
         "ConversationSummarySchema",
         "ConversationPageSchema",
         "MessagePageSchema",
-        "SyncResponseSchema",
         "BulkSessionMessageSchema",
         "BulkSessionMessageResponseSchema",
     } <= schema["components"]["schemas"].keys()
+    assert "before" in {
+        parameter["name"]
+        for parameter in schema["paths"]["/api/mobile/protected/messages/conversations/{conversation_id}/messages"][
+            "get"
+        ]["parameters"]
+    }
+    assert "after" in {
+        parameter["name"]
+        for parameter in schema["paths"]["/api/mobile/protected/messages/conversations/{conversation_id}/messages"][
+            "get"
+        ]["parameters"]
+    }
+    for path_item in schema["paths"].values():
+        for operation in path_item.values():
+            if not isinstance(operation, dict) or not operation.get("operationId", "").startswith("messages_"):
+                continue
+            if 429 in operation["responses"]:
+                assert "Retry-After" in operation["responses"][429]["headers"]
+    assert schema["components"]["schemas"]["MessagingErrorSchema"]["properties"]["detail"]
 
 
+@override_settings(TOTEM_ASYNC_WORKER_QUEUE_ENABLED=True)
 def test_worker_queue_submission_is_nonblocking_when_full():
     pool = ThreadPool(num_threads=0, max_queue_size=1, error_callback=None)
     assert pool.try_add_task(lambda: None)

@@ -11,64 +11,17 @@ from totem.api.auth import generate_jwt_token
 from totem.messaging import api as messaging_api
 from totem.messaging import services as messaging_services
 from totem.messaging import workflows as messaging_workflows
-from totem.messaging.models import Conversation, InboxState, Message
+from totem.messaging.models import Conversation, Message
 from totem.messaging.services import ConversationForbidden, mark_read, send_message
-from totem.messaging.workflows import AudienceChanged, SessionForbidden, send_session_message, session_audience
+from totem.messaging.workflows import AudienceChanged, SessionForbidden, send_session_message
+from totem.spaces.models import Session
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.models import User
 from totem.users.tests.factories import KeeperProfileFactory, UserFactory
 
 
 @pytest.mark.django_db(transaction=True)
-def test_initial_inbox_anchor_cannot_miss_a_concurrent_send():
-    keeper = KeeperProfileFactory().user
-    participant = UserFactory()
-    session = SessionFactory(space__author=keeper)
-    session.attendees.add(participant)
-    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-    token = generate_jwt_token(keeper)
-    barrier = Barrier(2)
-    inbox_url = reverse("mobile-api:messages_conversations")
-
-    def load_inbox() -> dict:
-        close_old_connections()
-        try:
-            barrier.wait(timeout=5)
-            response = Client(HTTP_AUTHORIZATION=f"Bearer {token}").get(inbox_url)
-            assert response.status_code == 200
-            return response.json()
-        finally:
-            close_old_connections()
-
-    def send() -> int:
-        close_old_connections()
-        try:
-            barrier.wait(timeout=5)
-            sender = User.objects.get(pk=keeper.pk)
-            return send_message(sender, conversation.slug, "racing send", uuid4())[0].sequence
-        finally:
-            close_old_connections()
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        inbox_future = executor.submit(load_inbox)
-        send_future = executor.submit(send)
-        inbox = inbox_future.result(timeout=10)
-        sent_sequence = send_future.result(timeout=10)
-
-    summary = next((item for item in inbox["items"] if item["id"] == conversation.slug), None)
-    if summary is None or summary["latest_message_sequence"] < sent_sequence:
-        delta = (
-            Client(HTTP_AUTHORIZATION=f"Bearer {token}")
-            .get(reverse("mobile-api:messages_sync"), {"revision": inbox["sync_revision"]})
-            .json()
-        )
-        delta_summary = next(item for item in delta["conversations"] if item["id"] == conversation.slug)
-        assert delta_summary["latest_message_sequence"] >= sent_sequence
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("endpoint", ["inbox", "sync"])
-def test_polling_reads_do_not_block_a_send_for_the_same_user(endpoint, monkeypatch):
+def test_inbox_reads_do_not_block_a_send_for_the_same_user(monkeypatch):
     keeper = KeeperProfileFactory().user
     participant = UserFactory()
     session = SessionFactory(space__author=keeper)
@@ -78,23 +31,21 @@ def test_polling_reads_do_not_block_a_send_for_the_same_user(endpoint, monkeypat
 
     read_paused = Event()
     resume_read = Event()
-    original = messaging_api._summary_schema if endpoint == "inbox" else messaging_api._sync_page
+    original = messaging_api._summary_schema
 
     def pause_after_state_read(*args, **kwargs):
         read_paused.set()
         assert resume_read.wait(timeout=5)
         return original(*args, **kwargs)
 
-    target = "_summary_schema" if endpoint == "inbox" else "_sync_page"
-    monkeypatch.setattr(messaging_api, target, pause_after_state_read)
+    monkeypatch.setattr(messaging_api, "_summary_schema", pause_after_state_read)
     token = generate_jwt_token(keeper)
-    url = reverse(f"mobile-api:messages_{'conversations' if endpoint == 'inbox' else 'sync'}")
+    url = reverse("mobile-api:messages_conversations")
 
     def poll() -> None:
         close_old_connections()
         try:
-            params = {} if endpoint == "inbox" else {"revision": "0"}
-            response = Client(HTTP_AUTHORIZATION=f"Bearer {token}").get(url, params)
+            response = Client(HTTP_AUTHORIZATION=f"Bearer {token}").get(url)
             assert response.status_code == 200
         finally:
             close_old_connections()
@@ -261,63 +212,14 @@ def test_concurrent_sends_advance_sequences_without_lost_unread_updates():
         messages = [future.result(timeout=10) for future in futures]
 
     conversation.refresh_from_db()
-    participant_state = InboxState.objects.get(user=participant)
     assert sorted(message.sequence for message in messages) == [1, 2]
     assert conversation.latest_message_sequence == 2
     assert conversation.participant_unread_count == 2
-    assert participant_state.total_unread_count == 2
 
 
+@pytest.mark.parametrize("deletion_method", ["instance", "queryset"])
 @pytest.mark.django_db(transaction=True)
-def test_sync_revisions_follow_lock_and_commit_order():
-    keeper = KeeperProfileFactory().user
-    participants = [UserFactory(), UserFactory()]
-    conversations = []
-    for participant in participants:
-        session = SessionFactory(space__author=keeper)
-        session.attendees.add(participant)
-        conversations.append(Conversation.objects.create(keeper=keeper, participant=participant))
-
-    first_write_done = Event()
-    allow_first_commit = Event()
-    second_write_started = Event()
-
-    def first_write() -> None:
-        close_old_connections()
-        try:
-            with transaction.atomic():
-                send_message(keeper, conversations[0].slug, "first", uuid4())
-                first_write_done.set()
-                assert allow_first_commit.wait(timeout=5)
-        finally:
-            close_old_connections()
-
-    def second_write() -> None:
-        close_old_connections()
-        try:
-            assert first_write_done.wait(timeout=5)
-            second_write_started.set()
-            send_message(keeper, conversations[1].slug, "second", uuid4())
-        finally:
-            close_old_connections()
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        first = executor.submit(first_write)
-        assert first_write_done.wait(timeout=5)
-        second = executor.submit(second_write)
-        assert second_write_started.wait(timeout=5)
-        allow_first_commit.set()
-        first.result(timeout=10)
-        second.result(timeout=10)
-
-    revisions = list(
-        Conversation.objects.filter(keeper=keeper).order_by("keeper_revision").values_list("keeper_revision", flat=True)
-    )
-    assert revisions == [1, 2]
-
-
-@pytest.mark.django_db(transaction=True)
-def test_account_deletion_racing_with_send_repairs_committed_unread_state():
+def test_account_deletion_racing_with_send_repairs_committed_unread_state(deletion_method: str):
     keeper = KeeperProfileFactory().user
     participant = UserFactory()
     session = SessionFactory(space__author=keeper)
@@ -342,7 +244,10 @@ def test_account_deletion_racing_with_send_repairs_committed_unread_state():
         try:
             target = User.objects.get(pk=participant.pk)
             barrier.wait(timeout=5)
-            target.delete()
+            if deletion_method == "instance":
+                target.delete()
+            else:
+                User.objects.filter(pk=target.pk).delete()
         finally:
             close_old_connections()
 
@@ -351,12 +256,8 @@ def test_account_deletion_racing_with_send_repairs_committed_unread_state():
         for future in futures:
             future.result(timeout=15)
 
-    keeper_state = InboxState.objects.filter(user=keeper).first()
     assert not User.objects.filter(pk=participant.pk).exists()
     assert not Conversation.objects.filter(pk=conversation.pk).exists()
-    if keeper_state is not None:
-        assert keeper_state.total_unread_count == 0
-        assert keeper_state.reset_revision == keeper_state.revision
 
 
 @pytest.mark.parametrize("operation", ["read", "bulk"])
@@ -368,7 +269,6 @@ def test_account_deletion_races_with_read_and_bulk_send(operation: str):
     session.attendees.add(participant)
     conversation = Conversation.objects.create(keeper=keeper, participant=participant)
     first_message, _created = send_message(keeper, conversation.slug, "initial", uuid4())
-    audience_version = session_audience(session, "attendees")[1]
     barrier = Barrier(2)
 
     def mutate() -> None:
@@ -385,11 +285,8 @@ def test_account_deletion_races_with_read_and_bulk_send(operation: str):
                         session.slug,
                         body="bulk race",
                         client_request_id=uuid4(),
-                        audience_version=audience_version,
                         audience="attendees",
-                        recipient_slugs=None,
-                        all_recipients=True,
-                        excluded_recipient_slugs=[],
+                        recipient_slugs=[participant.slug],
                     )
             except (ConversationForbidden, SessionForbidden, AudienceChanged):
                 pass
@@ -410,53 +307,39 @@ def test_account_deletion_races_with_read_and_bulk_send(operation: str):
         for future in futures:
             future.result(timeout=15)
 
-    keeper_state = InboxState.objects.get(user=keeper)
     assert not Conversation.objects.filter(pk=conversation.pk).exists()
-    assert keeper_state.total_unread_count == 0
 
 
 @pytest.mark.django_db(transaction=True)
-def test_registration_change_during_bulk_confirmation_is_rejected(monkeypatch):
+def test_new_registration_does_not_expand_an_explicit_bulk_selection(monkeypatch):
     keeper = KeeperProfileFactory().user
     first = UserFactory()
     late = UserFactory()
     session = SessionFactory(space__author=keeper)
     session.attendees.add(first)
-    audience_version = session_audience(session, "attendees")[1]
     snapshot_ready = Event()
     continue_send = Event()
-    original_snapshot = messaging_workflows.session_audience
-    snapshot_calls = 0
+    lock_users = messaging_workflows._lock_messaging_users
 
-    def pause_after_snapshot(target_session, audience):
-        nonlocal snapshot_calls
-        snapshot = original_snapshot(target_session, audience)
-        if snapshot_calls == 0:
-            snapshot_calls += 1
-            snapshot_ready.set()
-            assert continue_send.wait(timeout=5)
-        return snapshot
+    def pause_after_user_locks(user_ids):
+        users = lock_users(user_ids)
+        snapshot_ready.set()
+        assert continue_send.wait(timeout=5)
+        return users
 
-    monkeypatch.setattr(messaging_workflows, "session_audience", pause_after_snapshot)
+    monkeypatch.setattr(messaging_workflows, "_lock_messaging_users", pause_after_user_locks)
 
-    def send() -> bool:
+    def send() -> None:
         close_old_connections()
         try:
-            try:
-                send_session_message(
-                    keeper,
-                    session.slug,
-                    body="audience snapshot",
-                    client_request_id=uuid4(),
-                    audience_version=audience_version,
-                    audience="attendees",
-                    recipient_slugs=None,
-                    all_recipients=True,
-                    excluded_recipient_slugs=[],
-                )
-            except AudienceChanged:
-                return True
-            return False
+            send_session_message(
+                User.objects.get(pk=keeper.pk),
+                session.slug,
+                body="explicit audience",
+                client_request_id=uuid4(),
+                audience="attendees",
+                recipient_slugs=[first.slug],
+            )
         finally:
             close_old_connections()
 
@@ -465,9 +348,39 @@ def test_registration_change_during_bulk_confirmation_is_rejected(monkeypatch):
         assert snapshot_ready.wait(timeout=5)
         session.attendees.add(late)
         continue_send.set()
-        assert future.result(timeout=15) is True
+        future.result(timeout=15)
 
-    assert Message.objects.count() == 0
+    assert Message.objects.count() == 1
+    assert Conversation.objects.filter(keeper=keeper, participant=first).count() == 1
+    assert not Conversation.objects.filter(keeper=keeper, participant=late).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_unregistration_after_selection_is_rejected_before_persistence(monkeypatch):
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant)
+    lock_users = messaging_workflows._lock_messaging_users
+
+    def unregister_before_account_locks(user_ids):
+        session.attendees.remove(participant)
+        return lock_users(user_ids)
+
+    monkeypatch.setattr(messaging_workflows, "_lock_messaging_users", unregister_before_account_locks)
+
+    with pytest.raises(AudienceChanged):
+        send_session_message(
+            keeper,
+            session.slug,
+            body="Selected recipient left",
+            client_request_id=uuid4(),
+            audience="attendees",
+            recipient_slugs=[participant.slug],
+        )
+
+    assert not Conversation.objects.exists()
+    assert not Message.objects.exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -480,8 +393,7 @@ def test_overlapping_account_deletions_do_not_leave_conversation_or_messages():
         participant_unread_count=1,
     )
     Message.objects.create(conversation=conversation, sender=keeper, sequence=1, body="hello")
-    InboxState.objects.create(user=keeper)
-    InboxState.objects.create(user=participant, total_unread_count=1)
+
     barrier = Barrier(2)
 
     def delete_user(user_id: int) -> None:
@@ -535,10 +447,62 @@ def test_read_send_race_preserves_unread_for_the_newer_message():
             future.result(timeout=10)
 
     conversation.refresh_from_db()
-    participant_state = InboxState.objects.get(user=participant)
     assert conversation.participant_read_through_sequence == 1
     assert conversation.participant_unread_count == 1
-    assert participant_state.total_unread_count == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_bulk_lock_is_compatible_with_room_admission_foreign_key_checks(monkeypatch):
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant)
+    session_locked = Event()
+    recipient_locked = Event()
+    lock_users = messaging_workflows._lock_messaging_users
+
+    def signal_after_user_locks(user_ids):
+        users = lock_users(user_ids)
+        if participant.pk in user_ids:
+            recipient_locked.set()
+        return users
+
+    monkeypatch.setattr(messaging_workflows, "_lock_messaging_users", signal_after_user_locks)
+
+    def room_admission():
+        close_old_connections()
+        try:
+            with transaction.atomic():
+                locked_session = Session.objects.select_for_update().get(pk=session.pk)
+                session_locked.set()
+                assert recipient_locked.wait(timeout=5)
+                locked_session.joined.add(participant.pk)
+        finally:
+            close_old_connections()
+
+    def bulk_send():
+        close_old_connections()
+        try:
+            assert session_locked.wait(timeout=5)
+            actor = User.objects.get(pk=keeper.pk)
+            return send_session_message(
+                actor,
+                session.slug,
+                body="Admission race",
+                client_request_id=uuid4(),
+                audience="attendees",
+                recipient_slugs=[participant.slug],
+            )
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        admission = executor.submit(room_admission)
+        result = executor.submit(bulk_send).result(timeout=15)
+        admission.result(timeout=15)
+
+    assert result.sent_count == 1
+    assert session.joined.filter(pk=participant.pk).exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -547,7 +511,6 @@ def test_concurrent_identical_bulk_requests_persist_and_count_once():
     participant = UserFactory()
     session = SessionFactory(space__author=keeper)
     session.attendees.add(participant)
-    audience_version = session_audience(session, "attendees")[1]
     request_id = uuid4()
     barrier = Barrier(2)
 
@@ -561,11 +524,8 @@ def test_concurrent_identical_bulk_requests_persist_and_count_once():
                 session.slug,
                 body="One delivery",
                 client_request_id=request_id,
-                audience_version=audience_version,
                 audience="attendees",
                 recipient_slugs=[participant.slug],
-                all_recipients=False,
-                excluded_recipient_slugs=[],
             )
         finally:
             close_old_connections()
@@ -585,7 +545,6 @@ def test_direct_resolution_overlapping_bulk_send_uses_one_canonical_conversation
     participant = UserFactory()
     session = SessionFactory(space__author=keeper)
     session.attendees.add(participant)
-    audience_version = session_audience(session, "attendees")[1]
     token = generate_jwt_token(keeper)
     barrier = Barrier(2)
     resolve_url = reverse("mobile-api:messages_conversations")
@@ -615,11 +574,8 @@ def test_direct_resolution_overlapping_bulk_send_uses_one_canonical_conversation
                 session.slug,
                 body="Bulk delivery",
                 client_request_id=uuid4(),
-                audience_version=audience_version,
                 audience="attendees",
                 recipient_slugs=[participant.slug],
-                all_recipients=False,
-                excluded_recipient_slugs=[],
             )
         finally:
             close_old_connections()

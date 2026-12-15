@@ -1,12 +1,12 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from ninja import Field, Schema
 
 
 class MessagingErrorSchema(Schema):
-    detail: str
+    detail: str | list[dict[str, Any]]
 
 
 class PeerSummarySchema(Schema):
@@ -36,7 +36,6 @@ class ConversationSummarySchema(Schema):
     unread_count: int
     latest_message_sequence: int
     read_through_sequence: int
-    revision: str
     can_send: bool
 
 
@@ -44,7 +43,6 @@ class ConversationPageSchema(Schema):
     items: list[ConversationSummarySchema]
     next_cursor: str | None
     total_unread_count: int
-    sync_revision: str
 
 
 class ConversationCreateSchema(Schema):
@@ -95,31 +93,17 @@ class SessionParticipantsPageSchema(Schema):
     next_cursor: str | None
     total_eligible_participant_count: int
     total_matching_participant_count: int
-    audience_version: str
 
 
 class BulkSessionMessageSchema(Schema):
     body: str = Field(min_length=1, max_length=4000)
     client_request_id: UUID
-    audience_version: str = Field(min_length=1, max_length=64)
     audience: Literal["attendees", "joined"] = "attendees"
-    recipient_slugs: list[str] | None = Field(default=None, max_length=100)
-    all_recipients: bool = False
-    excluded_recipient_slugs: list[str] = Field(default_factory=list, max_length=100)
+    recipient_slugs: list[str] = Field(min_length=1, max_length=100)
 
 
 class BulkSessionMessageResponseSchema(Schema):
     sent_count: int
-
-
-class SyncResponseSchema(Schema):
-    revision: str
-    server_revision: str
-    changed: bool
-    reset: bool
-    total_unread_count: int
-    conversations: list[ConversationSummarySchema]
-    next_cursor: str | None
 
 
 class ReadMessageSchema(Schema):
@@ -129,5 +113,3 @@ class ReadMessageSchema(Schema):
 class ReadStateSchema(Schema):
     read_through_sequence: int
     unread_count: int
-    total_unread_count: int
-    revision: str

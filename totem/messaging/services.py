@@ -3,11 +3,11 @@ from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID
 
-from django.db import transaction
+from django.db import connection, transaction
 
 from totem.users.models import User
 
-from .models import Conversation, InboxState, Message
+from .models import Conversation, Message
 from .policy import can_send_conversation, can_view_conversation, has_message_history
 from .throttling import consume_persistent_limit
 
@@ -30,6 +30,16 @@ class InvalidMessageBody(Exception):
 
 class InvalidReadMarker(Exception):
     pass
+
+
+def _update_conversation_message_state(conversation: Conversation, message: Message) -> None:
+    conversation.latest_message = message
+    conversation.latest_message_at = message.date_created
+    conversation.latest_message_sequence = message.sequence
+    if message.sender_id == conversation.keeper_id:
+        conversation.participant_unread_count += 1
+    else:
+        conversation.keeper_unread_count += 1
 
 
 logger = logging.getLogger(__name__)
@@ -56,30 +66,26 @@ def _schedule_message_notifications(recipients: list[tuple[int, str, str]]) -> N
 class ReadState:
     read_through_sequence: int
     unread_count: int
-    total_unread_count: int
-    revision: int
 
 
-def _get_messaging_users(user_ids: set[int]) -> dict[int, User]:
-    users = {user.pk: user for user in User.objects.filter(pk__in=user_ids).order_by("pk")}
+def _lock_messaging_users(user_ids: set[int]) -> dict[int, User]:
+    # Prevent deletion without blocking unrelated non-key profile updates or FK checks.
+    table_name = User._meta.db_table
+    assert table_name is not None
+    table = connection.ops.quote_name(table_name)
+    user_id_column = User._meta.pk.column
+    assert user_id_column is not None
+    user_id = connection.ops.quote_name(user_id_column)
+    users = {
+        user.pk: user
+        for user in User.objects.raw(
+            f"SELECT * FROM {table} WHERE {user_id} = ANY(%s) ORDER BY {user_id} FOR KEY SHARE",
+            [sorted(user_ids)],
+        )
+    }
     if users.keys() != user_ids or any(not user.is_active for user in users.values()):
         raise ConversationForbidden
     return users
-
-
-def _ensure_inbox_states(user_ids: set[int]) -> None:
-    if user_ids:
-        InboxState.objects.bulk_create(
-            [InboxState(user_id=user_id) for user_id in sorted(user_ids)],
-            ignore_conflicts=True,
-        )
-
-
-def _lock_inbox_states(user_ids: set[int]) -> dict[int, InboxState]:
-    return {
-        state.user_id: state
-        for state in InboxState.objects.select_for_update().filter(user_id__in=user_ids).order_by("user_id")
-    }
 
 
 def reorient_empty_conversation(conversation: Conversation, keeper: User, participant: User) -> bool:
@@ -90,8 +96,6 @@ def reorient_empty_conversation(conversation: Conversation, keeper: User, partic
         or conversation.participant_read_through_sequence != 0
         or conversation.keeper_unread_count != 0
         or conversation.participant_unread_count != 0
-        or conversation.keeper_revision != 0
-        or conversation.participant_revision != 0
     ):
         return False
 
@@ -102,9 +106,7 @@ def reorient_empty_conversation(conversation: Conversation, keeper: User, partic
     return True
 
 
-def _lock_authorized_conversation(
-    user: User, conversation_id: str, *, sending: bool = False
-) -> tuple[Conversation, dict[int, InboxState]]:
+def _lock_authorized_conversation(user: User, conversation_id: str, *, sending: bool = False) -> Conversation:
     try:
         initial = Conversation.objects.select_related(
             "keeper", "participant", "latest_message", "keeper__keeper_profile", "participant__keeper_profile"
@@ -114,10 +116,7 @@ def _lock_authorized_conversation(
     if not can_view_conversation(user, initial):
         raise ConversationForbidden
 
-    user_ids = {initial.keeper_id, initial.participant_id}
-    _ensure_inbox_states(user_ids)
-    states = _lock_inbox_states(user_ids)
-    users = _get_messaging_users(user_ids)
+    users = _lock_messaging_users({initial.keeper_id, initial.participant_id})
     user = users[user.pk]
     try:
         conversation = (
@@ -132,7 +131,7 @@ def _lock_authorized_conversation(
     authorized = can_send_conversation(user, conversation) if sending else can_view_conversation(user, conversation)
     if not authorized:
         raise ConversationForbidden
-    return conversation, states
+    return conversation
 
 
 @transaction.atomic
@@ -145,7 +144,7 @@ def send_message(
     if not body.strip():
         raise InvalidMessageBody("Message body must not be blank.")
 
-    conversation, states = _lock_authorized_conversation(user, conversation_id, sending=True)
+    conversation = _lock_authorized_conversation(user, conversation_id, sending=True)
     existing = (
         Message.objects.select_related("sender", "conversation")
         .filter(sender=user, client_message_id=client_message_id)
@@ -166,25 +165,9 @@ def send_message(
     )
 
     recipient_id = conversation.participant_id if user.pk == conversation.keeper_id else conversation.keeper_id
-    sender_state = states[user.pk]
-    recipient_state = states[recipient_id]
-    sender_state.revision += 1
-    recipient_state.revision += 1
-    recipient_state.total_unread_count += 1
-    sender_state.save(update_fields=["revision"])
-    recipient_state.save(update_fields=["revision", "total_unread_count"])
 
-    conversation.latest_message = message
-    conversation.latest_message_at = message.date_created
-    conversation.latest_message_sequence = message.sequence
-    if user.pk == conversation.keeper_id:
-        conversation.participant_unread_count += 1
-        conversation.keeper_revision = sender_state.revision
-        conversation.participant_revision = recipient_state.revision
-    else:
-        conversation.keeper_unread_count += 1
-        conversation.participant_revision = sender_state.revision
-        conversation.keeper_revision = recipient_state.revision
+    _update_conversation_message_state(conversation, message)
+
     conversation.save(
         update_fields=[
             "latest_message",
@@ -192,8 +175,6 @@ def send_message(
             "latest_message_sequence",
             "keeper_unread_count",
             "participant_unread_count",
-            "keeper_revision",
-            "participant_revision",
             "date_modified",
         ]
     )
@@ -203,12 +184,7 @@ def send_message(
 
 @transaction.atomic
 def mark_read(user: User, conversation_id: str, up_to_sequence: int) -> ReadState:
-    conversation, states = _lock_authorized_conversation(user, conversation_id)
-    if up_to_sequence > conversation.latest_message_sequence:
-        raise InvalidReadMarker("Read marker is newer than the latest message.")
-    if up_to_sequence and not Message.objects.filter(conversation=conversation, sequence=up_to_sequence).exists():
-        raise InvalidReadMarker("Read marker does not belong to this conversation.")
-
+    conversation = _lock_authorized_conversation(user, conversation_id)
     is_keeper = user.pk == conversation.keeper_id
     if is_keeper:
         previous_marker = conversation.keeper_read_through_sequence
@@ -219,44 +195,47 @@ def mark_read(user: User, conversation_id: str, up_to_sequence: int) -> ReadStat
         unread_count = conversation.participant_unread_count
         peer_id = conversation.keeper_id
 
-    state = states[user.pk]
-    if up_to_sequence > previous_marker:
+    if up_to_sequence <= previous_marker:
+        return ReadState(previous_marker, unread_count)
+    if up_to_sequence > conversation.latest_message_sequence:
+        raise InvalidReadMarker("Read marker is newer than the latest message.")
+    if (
+        up_to_sequence < conversation.latest_message_sequence
+        and not Message.objects.filter(conversation=conversation, sequence=up_to_sequence).exists()
+    ):
+        raise InvalidReadMarker("Read marker does not belong to this conversation.")
+
+    if up_to_sequence == conversation.latest_message_sequence:
+        unread_count = 0
+    else:
         incoming_count = Message.objects.filter(
             conversation=conversation,
             sender_id=peer_id,
             sequence__gt=previous_marker,
             sequence__lte=up_to_sequence,
         ).count()
-        if incoming_count > unread_count or incoming_count > state.total_unread_count:
+        if incoming_count > unread_count:
             raise RuntimeError("Messaging unread counters are inconsistent with persisted messages.")
         unread_count -= incoming_count
-        state.total_unread_count -= incoming_count
-        state.revision += 1
-        state.save(update_fields=["total_unread_count", "revision"])
 
-        if is_keeper:
-            conversation.keeper_read_through_sequence = up_to_sequence
-            conversation.keeper_unread_count = unread_count
-            conversation.keeper_revision = state.revision
-        else:
-            conversation.participant_read_through_sequence = up_to_sequence
-            conversation.participant_unread_count = unread_count
-            conversation.participant_revision = state.revision
-        conversation.save(
-            update_fields=[
-                "keeper_read_through_sequence",
-                "participant_read_through_sequence",
-                "keeper_unread_count",
-                "participant_unread_count",
-                "keeper_revision",
-                "participant_revision",
-                "date_modified",
-            ]
-        )
+    if is_keeper:
+        conversation.keeper_read_through_sequence = up_to_sequence
+        conversation.keeper_unread_count = unread_count
+    else:
+        conversation.participant_read_through_sequence = up_to_sequence
+        conversation.participant_unread_count = unread_count
+
+    conversation.save(
+        update_fields=[
+            "keeper_read_through_sequence",
+            "participant_read_through_sequence",
+            "keeper_unread_count",
+            "participant_unread_count",
+            "date_modified",
+        ]
+    )
 
     return ReadState(
         read_through_sequence=max(previous_marker, up_to_sequence),
         unread_count=unread_count,
-        total_unread_count=state.total_unread_count,
-        revision=state.revision,
     )

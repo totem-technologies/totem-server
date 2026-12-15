@@ -5,11 +5,10 @@ from auditlog.registry import auditlog
 from django.contrib import admin
 from django.db import IntegrityError, transaction
 
-from totem.messaging.models import BulkMessageRequest, Conversation, InboxState, Message, MessagingRateLimit
+from totem.messaging.models import BulkMessageRequest, Conversation, Message, MessagingRateLimit
 from totem.messaging.policy import can_send_conversation, can_start_conversation, can_view_conversation
 from totem.rooms.models import Room
 from totem.spaces.tests.factories import SessionFactory, SpaceFactory
-from totem.users.models import User
 from totem.users.tests.factories import KeeperProfileFactory, UserFactory
 
 pytestmark = pytest.mark.django_db
@@ -32,6 +31,14 @@ class TestMessagingModels:
 
         with pytest.raises(IntegrityError), transaction.atomic():
             Conversation.objects.create(keeper=keeper, participant=participant)
+
+    def test_conversation_is_unique_for_unordered_user_pairs(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        Conversation.objects.create(keeper=keeper, participant=participant)
+
+        with pytest.raises(IntegrityError), transaction.atomic():
+            Conversation.objects.create(keeper=participant, participant=keeper)
 
     def test_conversation_rejects_self_messaging(self):
         user = KeeperProfileFactory().user
@@ -190,121 +197,9 @@ class TestConversationAuthorization:
         assert can_send_conversation(participant, conversation)
 
 
-class TestMessagingLifecycle:
-    def test_deactivating_an_account_invalidates_history_and_removes_its_unread_totals(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        conversation = Conversation.objects.create(
-            keeper=keeper,
-            participant=participant,
-            latest_message_sequence=2,
-            keeper_unread_count=1,
-            participant_unread_count=2,
-        )
-        keeper_state = InboxState.objects.create(user=keeper, total_unread_count=1)
-        InboxState.objects.create(user=participant, total_unread_count=2)
-        Message.objects.create(conversation=conversation, sender=keeper, sequence=1, body="one")
-        Message.objects.create(conversation=conversation, sender=keeper, sequence=2, body="two")
-
-        assert can_view_conversation(participant, conversation)
-        participant.is_active = False
-        participant.save(update_fields=["is_active"])
-
-        keeper_state.refresh_from_db()
-        conversation.refresh_from_db()
-        assert keeper_state.total_unread_count == 0
-        assert keeper_state.reset_revision == keeper_state.revision
-        assert conversation.keeper_unread_count == 0
-        assert conversation.participant_unread_count == 0
-        assert conversation.keeper_read_through_sequence == 2
-        assert conversation.participant_read_through_sequence == 2
-        assert not can_view_conversation(participant, conversation)
-
-    def test_queryset_deactivation_invalidates_messaging_state(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        conversation = Conversation.objects.create(
-            keeper=keeper,
-            participant=participant,
-            latest_message_sequence=1,
-            keeper_unread_count=1,
-        )
-        keeper_state = InboxState.objects.create(user=keeper, total_unread_count=1)
-
-        User.objects.filter(pk=participant.pk).update(is_active=False)
-
-        conversation.refresh_from_db()
-        keeper_state.refresh_from_db()
-        assert conversation.keeper_unread_count == 0
-        assert keeper_state.total_unread_count == 0
-        assert keeper_state.reset_revision == keeper_state.revision > 0
-
-    @pytest.mark.parametrize(
-        "save_path",
-        ["refresh", "update_fields"],
-        ids=["refreshed_instance", "explicit_update_fields"],
-    )
-    def test_active_status_save_uses_persisted_baseline(self, save_path):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        Conversation.objects.create(keeper=keeper, participant=participant)
-        keeper_state = InboxState.objects.create(user=keeper)
-        participant_state = InboxState.objects.create(user=participant)
-
-        User.objects.filter(pk=participant.pk).update(is_active=False)
-        if save_path == "refresh":
-            participant.refresh_from_db()
-            participant.is_active = True
-            participant.save()
-        else:
-            participant.save(update_fields=["is_active"])
-
-        keeper_state.refresh_from_db()
-        participant_state.refresh_from_db()
-        assert keeper_state.reset_revision == keeper_state.revision > 0
-        assert participant_state.reset_revision == participant_state.revision > 0
-
-    def test_role_change_advances_conversation_revisions_for_both_members(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-        Message.objects.create(conversation=conversation, sender=keeper, sequence=1, body="Hello")
-        keeper_state = InboxState.objects.create(user=keeper)
-        participant_state = InboxState.objects.create(user=participant)
-
-        profile = KeeperProfileFactory(user=participant)
-
-        keeper_state.refresh_from_db()
-        participant_state.refresh_from_db()
-        conversation.refresh_from_db()
-        assert keeper_state.revision > 0
-        assert participant_state.revision > 0
-        assert conversation.keeper_revision == keeper_state.revision
-        assert conversation.participant_revision == participant_state.revision
-        profile.delete()
-
-    def test_participant_deletion_repairs_peer_unread_state(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        conversation = Conversation.objects.create(
-            keeper=keeper,
-            participant=participant,
-            keeper_unread_count=2,
-        )
-        keeper_state = InboxState.objects.create(user=keeper, total_unread_count=2)
-        InboxState.objects.create(user=participant)
-
-        participant.delete()
-
-        keeper_state.refresh_from_db()
-        assert keeper_state.total_unread_count == 0
-        assert keeper_state.reset_revision > 0
-        assert not Conversation.objects.filter(pk=conversation.pk).exists()
-
-
 class TestMessagingModelRegistration:
     def test_high_churn_messaging_models_are_not_audited(self):
-        for model in (Conversation, InboxState, Message, MessagingRateLimit, BulkMessageRequest):
+        for model in (Conversation, Message, MessagingRateLimit, BulkMessageRequest):
             assert not auditlog.contains(model)
 
     def test_message_model_is_not_registered_in_admin(self):

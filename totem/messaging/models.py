@@ -3,6 +3,7 @@ from typing import Any
 
 from django.conf import settings
 from django.db import models
+from django.db.models.functions import Greatest, Least
 
 from totem.utils.models import SluggedModel
 
@@ -27,12 +28,14 @@ class Conversation(SluggedModel):
     participant_read_through_sequence = models.PositiveBigIntegerField(default=0)
     keeper_unread_count = models.PositiveIntegerField(default=0)
     participant_unread_count = models.PositiveIntegerField(default=0)
-    keeper_revision = models.PositiveBigIntegerField(default=0)
-    participant_revision = models.PositiveBigIntegerField(default=0)
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=["keeper", "participant"], name="messaging_unique_keeper_participant"),
+            models.UniqueConstraint(
+                Least("keeper", "participant"),
+                Greatest("keeper", "participant"),
+                name="messaging_unique_user_pair",
+            ),
             models.CheckConstraint(
                 condition=~models.Q(keeper=models.F("participant")), name="messaging_no_self_conversation"
             ),
@@ -40,8 +43,6 @@ class Conversation(SluggedModel):
         indexes = [
             models.Index(fields=["keeper", "-latest_message_at", "-id"], name="msg_conv_keeper_activity"),
             models.Index(fields=["participant", "-latest_message_at", "-id"], name="msg_conv_part_activity"),
-            models.Index(fields=["keeper", "keeper_revision", "id"], name="msg_keeper_sync_rev"),
-            models.Index(fields=["participant", "participant_revision", "id"], name="msg_part_sync_rev"),
         ]
 
     def save(self, *args: Any, **kwargs: Any) -> None:
@@ -83,15 +84,6 @@ class BulkMessageRequest(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["keeper", "client_request_id"], name="messaging_unique_bulk_request")
         ]
-
-
-class InboxState(models.Model):
-    user = models.OneToOneField(
-        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="messaging_inbox_state"
-    )
-    revision = models.PositiveBigIntegerField(default=0)
-    total_unread_count = models.PositiveBigIntegerField(default=0)
-    reset_revision = models.PositiveBigIntegerField(default=0)
 
 
 class MessagingRateLimit(models.Model):
