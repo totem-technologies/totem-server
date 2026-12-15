@@ -1,5 +1,5 @@
 from django.db import transaction
-from django.db.models import Prefetch, prefetch_related_objects
+from django.db.models import Prefetch, QuerySet, prefetch_related_objects
 from django.http import Http404, HttpRequest
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -39,8 +39,10 @@ from totem.spaces.models import (
     SessionPrompt,
     SessionTimeConflict,
     Space,
+    SpaceCategory,
 )
 from totem.spaces.rsvp import resolve_session_conflicts
+from totem.spaces.schemas import CategoryFilterSchema
 from totem.users.models import User
 
 spaces_router = Router(tags=["spaces"])
@@ -85,6 +87,11 @@ def unsubscribe_to_space(request: HttpRequest, space_slug: str):
 @spaces_router.get("/subscribe", response={200: list[SpaceSchema]}, url_name="spaces_subscriptions")
 def list_subscriptions(request: HttpRequest):
     return Space.objects.filter(subscribed=request.user)
+
+
+@spaces_router.get("/categories", response={200: list[CategoryFilterSchema]}, url_name="spaces_categories")
+def list_categories(request: HttpRequest) -> QuerySet[SpaceCategory]:
+    return SpaceCategory.objects.order_by("name", "slug")
 
 
 @spaces_router.get("/", response={200: list[MobileSpaceDetailSchema]}, url_name="mobile_spaces_list")
