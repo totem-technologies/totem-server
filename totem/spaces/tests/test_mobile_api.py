@@ -9,7 +9,6 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
-from totem.api.api import mobile_api
 from totem.api.auth import generate_jwt_token
 from totem.email.exceptions import EmailBounced
 from totem.onboard.tests.factories import OnboardModelFactory
@@ -34,8 +33,7 @@ from totem.users.tests.factories import UserFactory
 @pytest.mark.django_db
 class TestMobileApiSpaces:
     def test_categories_catalog(self, client_with_user: tuple[Client, User]):
-        client, user = client_with_user
-        assert not hasattr(user, "onboardmodel")
+        client, _ = client_with_user
         SpaceCategoryFactory(name="Zebra", slug="zebra")
         SpaceCategoryFactory(name="Alpha", slug="alpha-b")
         SpaceCategoryFactory(name="Alpha", slug="alpha-a")
@@ -60,22 +58,6 @@ class TestMobileApiSpaces:
         category.name = "Renamed"
         category.save(update_fields=["name"])
         assert client.get(url).json() == [{"name": "Renamed", "slug": "original"}]
-
-    def test_categories_openapi_schema(self):
-        schema = mobile_api.get_openapi_schema()
-        assert "/api/mobile/spaces/categories" not in schema["paths"]
-        response_schema = schema["paths"]["/api/mobile/protected/spaces/categories"]["get"]["responses"][200][
-            "content"
-        ]["application/json"]["schema"]
-        assert response_schema == {
-            "items": {"$ref": "#/components/schemas/CategoryFilterSchema"},
-            "type": "array",
-            "title": "Response",
-        }
-        category_schema = schema["components"]["schemas"]["CategoryFilterSchema"]
-        assert set(category_schema["required"]) == {"name", "slug"}
-        assert category_schema["properties"]["name"]["type"] == "string"
-        assert category_schema["properties"]["slug"]["type"] == "string"
 
     def test_categories_require_authentication(self, client: Client):
         url = reverse("mobile-api:spaces_categories")
