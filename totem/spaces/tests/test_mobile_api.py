@@ -32,6 +32,38 @@ from totem.users.tests.factories import UserFactory
 
 @pytest.mark.django_db
 class TestMobileApiSpaces:
+    def test_categories_catalog(self, client_with_user: tuple[Client, User]):
+        client, _ = client_with_user
+        SpaceCategoryFactory(name="Zebra", slug="zebra")
+        SpaceCategoryFactory(name="Alpha", slug="alpha-b")
+        SpaceCategoryFactory(name="Alpha", slug="alpha-a")
+
+        response = client.get(reverse("mobile-api:spaces_categories"))
+
+        assert response.status_code == 200
+        assert response.json() == [
+            {"name": "Alpha", "slug": "alpha-a"},
+            {"name": "Alpha", "slug": "alpha-b"},
+            {"name": "Zebra", "slug": "zebra"},
+        ]
+
+    def test_categories_reflect_database_changes(self, client_with_user: tuple[Client, User]):
+        client, _ = client_with_user
+        url = reverse("mobile-api:spaces_categories")
+        assert client.get(url).json() == []
+
+        category = SpaceCategoryFactory(name="Original", slug="original")
+        assert client.get(url).json() == [{"name": "Original", "slug": "original"}]
+
+        category.name = "Renamed"
+        category.save(update_fields=["name"])
+        assert client.get(url).json() == [{"name": "Renamed", "slug": "original"}]
+
+    def test_categories_require_authentication(self, client: Client):
+        url = reverse("mobile-api:spaces_categories")
+        assert client.get(url).status_code == 401
+        assert client.get(url, HTTP_AUTHORIZATION="Bearer invalid.token.here").status_code == 401
+
     def test_subscribe_to_space(self, client_with_user: tuple[Client, User]):
         client, user = client_with_user
         space = SpaceFactory(published=True)
