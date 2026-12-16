@@ -6,6 +6,7 @@ from ninja import Router, Status
 from ninja.security import HttpBearer, django_auth
 
 from totem.blog.mobile_api import blog_router
+from totem.messaging.api import router as messaging_router
 from totem.notifications.models import FCMDevice
 from totem.notifications.schemas import FCMFIDRegisterSchema, FCMFIDResponseSchema
 from totem.notifications.validators import validate_fid
@@ -53,6 +54,7 @@ router.add_router("/onboard", onboard_router)
 router.add_router("/spaces", spaces_router)
 router.add_router("/blog", blog_router)
 router.add_router("/rooms", rooms_router)
+router.add_router("/messages", messaging_router)
 
 
 @router.post("/fcm/register", response={201: FCMFIDResponseSchema}, url_name="register_fcm_fid")

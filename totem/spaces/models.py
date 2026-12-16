@@ -500,20 +500,22 @@ class Session(AdminURLMixin, MarkdownMixin, SluggedModel):
         return end < timezone.now()
 
     def remove_attendee(self, user):
-        if user not in self.attendees.all():
-            return
-        if self.cancelled:
-            raise SessionException("Session is cancelled")
-        if self.started():
-            raise SessionException("Session has already started")
-        self.attendees.remove(user)
-        transaction.on_commit(
-            partial(
-                notify_slack,
-                f"🛑 Session attendee left: {self._get_slack_attendee_message(user)}",
-                email_to_mention=self.space.author.email,
+        with transaction.atomic():
+            session = Session.objects.select_for_update(of=("self",)).select_related("space__author").get(pk=self.pk)
+            if not session.attendees.filter(pk=user.pk).exists():
+                return
+            if session.cancelled:
+                raise SessionException("Session is cancelled")
+            if session.started():
+                raise SessionException("Session has already started")
+            session.attendees.remove(user)
+            transaction.on_commit(
+                partial(
+                    notify_slack,
+                    f"🛑 Session attendee left: {session._get_slack_attendee_message(user)}",
+                    email_to_mention=session.space.author.email,
+                )
             )
-        )
 
     def _get_slack_attendee_message(self, user):
         start_time_in_pst = self.start.astimezone(pytz.timezone("America/Los_Angeles")).strftime("%I:%M %p %Z")

@@ -7,6 +7,7 @@ from ninja import Query, Router, Status
 from ninja.errors import AuthorizationError, HttpError
 from ninja.pagination import paginate
 
+from totem.messaging.policy import session_messaging_capabilities
 from totem.rooms.state_machine import syncing_session_prompts
 from totem.spaces.filters import (
     author_circle_count_prefetch,
@@ -60,11 +61,16 @@ def _prefetch_session_detail_relations(sessions: list[Session], user: User) -> N
     )
 
 
+def _session_detail_schemas(sessions: list[Session], user: User) -> list[SessionDetailSchema]:
+    capabilities = session_messaging_capabilities(user, sessions)
+    return [session_detail_schema(session, user, capabilities[session.pk]) for session in sessions]
+
+
 def _session_conflict_schema(conflicting_sessions: list[Session], user: User) -> SessionConflictSchema:
     _prefetch_session_detail_relations(conflicting_sessions, user)
     return SessionConflictSchema(
         message=SessionTimeConflict.message,
-        conflicting_sessions=[session_detail_schema(conflict, user) for conflict in conflicting_sessions],
+        conflicting_sessions=_session_detail_schemas(conflicting_sessions, user),
     )
 
 
@@ -219,18 +225,16 @@ def post_session_feedback(request: HttpRequest, event_slug: str, payload: Sessio
 def get_sessions_history(request: HttpRequest):
     user: User = request.user  # type: ignore
 
-    session_history = Session.objects.history_for(user)[0:10]
-    return [session_detail_schema(session, user) for session in session_history]
+    session_history = list(Session.objects.history_for(user)[0:10])
+    return _session_detail_schemas(session_history, user)
 
 
 @spaces_router.get("/sessions/recommended", response={200: list[SessionDetailSchema]}, url_name="recommended_spaces")
 def get_recommended_spaces(request: HttpRequest, limit: int = 3, categories: list[str] | None = Query(None)):
     user: User = request.user  # type: ignore
 
-    recommended_sessions = upcoming_recommended_sessions(user, categories=categories)[:limit]
-
-    sessions = [session_detail_schema(session, user) for session in recommended_sessions]
-    return sessions
+    recommended_sessions = list(upcoming_recommended_sessions(user, categories=categories)[:limit])
+    return _session_detail_schemas(recommended_sessions, user)
 
 
 @spaces_router.get(
@@ -243,7 +247,7 @@ def get_spaces_summary(request: HttpRequest):
     user: User = request.user  # type: ignore
     data = spaces_summary_data(user)
     return SummarySpacesSchema(
-        upcoming=[session_detail_schema(session, user) for session in data.upcoming],
+        upcoming=_session_detail_schemas(data.upcoming, user),
         for_you=[space_detail_schema(space, user) for space in data.for_you],
         explore=[space_detail_schema(space, user) for space in data.explore],
     )
