@@ -1645,8 +1645,8 @@ class TestMobileApiSpaces:
         assert not second.attendees.filter(pk=user.pk).exists()
         assert non_conflicting.attendees.filter(pk=user.pk).exists()
         assert event.attendees.filter(pk=user.pk).exists()
-        # One extra removal adds only the M2M select/delete and its audit select/insert.
-        assert len(two_conflict_queries) == len(single_conflict_queries) + 4
+        # One additional removal adds the membership lock and its verification queries.
+        assert len(two_conflict_queries) == len(single_conflict_queries) + 8
 
     def test_rsvp_resolve_conflicts_returns_fresh_409_for_unsubmitted_conflict(
         self, client_with_user: tuple[Client, User]

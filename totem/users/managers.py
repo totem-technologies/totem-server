@@ -1,20 +1,12 @@
 from typing import TYPE_CHECKING, Any, Mapping
 
 from django.contrib.auth.models import BaseUserManager
-from django.db import models, transaction
 
 if TYPE_CHECKING:
     from totem.users.models import User
 
 
-class TotemUserQuerySet(models.QuerySet):
-    def delete(self) -> tuple[int, dict[str, int]]:
-        with transaction.atomic(using=self.db):
-            list(self.select_for_update().order_by("pk").values_list("pk", flat=True))
-            return super().delete()
-
-
-class TotemUserManager(BaseUserManager.from_queryset(TotemUserQuerySet)):
+class TotemUserManager(BaseUserManager):
     """Custom manager for an email-only User model (no username)."""
 
     @classmethod

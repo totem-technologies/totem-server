@@ -1,48 +1,38 @@
 from datetime import datetime
-from typing import Any, Literal
 from uuid import UUID
 
 from ninja import Field, Schema
 
+from totem.users.schemas import PublicUserSchema
+
 
 class MessagingErrorSchema(Schema):
-    detail: str | list[dict[str, Any]]
-
-
-class PeerSummarySchema(Schema):
-    slug: str
-    name: str
-    avatar_type: str
-    avatar_seed: UUID
-    avatar_url: str | None
+    detail: str | list[dict[str, object]]
 
 
 class MessageSchema(Schema):
     id: str
     conversation_id: str
-    sender_slug: str
+    sender_id: str
+    text: str
+    sent_at: datetime
     client_message_id: UUID
-    sequence: int
-    body: str
-    created_at: datetime
+    read_at: datetime | None
 
 
 class ConversationSummarySchema(Schema):
     id: str
-    peer: PeerSummarySchema
-    latest_message_preview: str | None
-    latest_message_sender_slug: str | None
+    peer: PublicUserSchema
+    last_message: MessageSchema | None
     latest_activity_at: datetime | None
     unread_count: int
-    latest_message_sequence: int
-    read_through_sequence: int
     can_send: bool
 
 
 class ConversationPageSchema(Schema):
     items: list[ConversationSummarySchema]
-    next_cursor: str | None
     total_unread_count: int
+    next_offset: int | None
 
 
 class ConversationCreateSchema(Schema):
@@ -50,7 +40,7 @@ class ConversationCreateSchema(Schema):
 
 
 class SendMessageSchema(Schema):
-    body: str = Field(min_length=1, max_length=4000)
+    text: str = Field(min_length=1, max_length=4000)
     client_message_id: UUID
 
 
@@ -58,47 +48,36 @@ class MessagePageSchema(Schema):
     items: list[MessageSchema]
     has_more_older: bool
     has_more_newer: bool
-    next_after_sequence: int | None
 
 
-class RelevantSessionSchema(Schema):
-    slug: str
-    title: str
-    start: datetime
-    cancelled: bool
-
-
-class RecipientSchema(PeerSummarySchema):
-    relevant_session: RelevantSessionSchema | None
+class RecipientSchema(PublicUserSchema):
+    recent_session_title: str | None
+    recent_session_start: datetime | None
 
 
 class RecipientPageSchema(Schema):
     items: list[RecipientSchema]
-    next_cursor: str | None
+    next_offset: int | None
 
 
-class SessionParticipantSchema(PeerSummarySchema):
-    registered: bool
+class SessionParticipantSchema(PublicUserSchema):
+    email: str
+    date_joined: datetime
     attended_this_session: bool
     session_count: int
-    date_joined: datetime
-
-
-class SessionParticipantProfileSchema(SessionParticipantSchema):
-    email: str
+    review_count: int
 
 
 class SessionParticipantsPageSchema(Schema):
     items: list[SessionParticipantSchema]
-    next_cursor: str | None
+    next_offset: int | None
     total_eligible_participant_count: int
     total_matching_participant_count: int
 
 
 class BulkSessionMessageSchema(Schema):
-    body: str = Field(min_length=1, max_length=4000)
+    text: str = Field(min_length=1, max_length=4000)
     client_request_id: UUID
-    audience: Literal["attendees", "joined"] = "attendees"
     recipient_slugs: list[str] = Field(min_length=1, max_length=100)
 
 
@@ -107,9 +86,8 @@ class BulkSessionMessageResponseSchema(Schema):
 
 
 class ReadMessageSchema(Schema):
-    up_to_sequence: int = Field(ge=0)
+    message_id: str
 
 
 class ReadStateSchema(Schema):
-    read_through_sequence: int
     unread_count: int

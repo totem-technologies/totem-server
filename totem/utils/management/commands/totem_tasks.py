@@ -7,6 +7,7 @@ from django.core.management.base import BaseCommand
 from sentry_sdk.crons.decorator import monitor
 
 from totem.email.tasks import tasks as email_tasks
+from totem.messaging.tasks import tasks as messaging_tasks
 from totem.notifications.tasks import tasks as notification_tasks
 from totem.rooms.tasks import tasks as room_tasks
 from totem.spaces.tasks import tasks as space_tasks
@@ -33,7 +34,14 @@ class TasksFailed(Exception):
     pass
 
 
-ALL_TASKS: list[list[Callable]] = [space_tasks, email_tasks, notification_tasks, user_tasks, room_tasks]
+ALL_TASKS: list[list[Callable]] = [
+    space_tasks,
+    email_tasks,
+    notification_tasks,
+    user_tasks,
+    room_tasks,
+    messaging_tasks,
+]
 
 
 def run_tasks_impl(tasks: list[list[Callable]] = ALL_TASKS):

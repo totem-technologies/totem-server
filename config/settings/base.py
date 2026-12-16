@@ -424,8 +424,6 @@ AUDITLOG_EXCLUDE_TRACKING_MODELS = [
     "email.EmailLog",
     "messaging.Message",
     "messaging.Conversation",
-    "messaging.MessagingRateLimit",
-    "messaging.BulkMessageRequest",
 ]
 
 

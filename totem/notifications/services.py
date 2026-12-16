@@ -57,25 +57,18 @@ def send_notification_to_devices(
     return _deliver_notifications(list(devices.filter(active=True)), title, body, data)
 
 
-def send_message_notifications(recipients: list[tuple[int, str, str]]) -> None:
-    """Send generic message alerts to each recipient's currently-owned active FIDs."""
-    payloads = {
-        user_id: MessageNotificationPayload(
-            type="message_received", conversation_id=conversation_id, message_id=message_id
+def send_message_notifications(user_id: int) -> None:
+    """Send one generic alert to a recipient's currently-owned active FIDs."""
+    payload = MessageNotificationPayload(type="message_received")
+    devices = list(FCMDevice.objects.filter(user_id=user_id, user__is_active=True, active=True))
+    if devices:
+        _deliver_notifications(
+            devices,
+            "Totem",
+            "You have new messages.",
+            None,
+            data_by_user_id={user_id: payload},
         )
-        for user_id, conversation_id, message_id in recipients
-    }
-    if not payloads:
-        return
-
-    devices = list(FCMDevice.objects.filter(user_id__in=payloads, user__is_active=True, active=True))
-    _deliver_notifications(
-        devices,
-        "Totem",
-        "You have a new message.",
-        None,
-        data_by_user_id=payloads,
-    )
 
 
 def _identity_filter(identities: list[DeviceIdentity]) -> QuerySet[FCMDevice]:

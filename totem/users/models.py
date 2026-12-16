@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.core.exceptions import ValidationError
-from django.db import models, router, transaction
+from django.db import models
 from django.db.models import (
     BooleanField,
     CharField,
@@ -182,17 +182,10 @@ class User(AdminURLMixin, SluggedModel, AbstractUser):
     def __str__(self):
         return f"<User: {self.name}, slug: {self.slug}, email: {self.email}>"
 
-    def delete(self, using: str | None = None, keep_parents: bool = False) -> tuple[int, dict[str, int]]:
-        database = using or router.db_for_write(self.__class__, instance=self)
-        with transaction.atomic(using=database):
-            if self.pk is not None:
-                User.objects.using(database).select_for_update().filter(pk=self.pk).exists()
-            return super().delete(using=database, keep_parents=keep_parents)
-
     def save(self, *args: Any, **kwargs: Any) -> None:
+        # A bounce is a fact about one address, so a new address starts clean.
         update_fields = kwargs.get("update_fields")
         writes_email = update_fields is None or "email" in update_fields
-
         if writes_email and self.email_bounced_at is not None and self.pk is not None:
             stored_email = User.objects.filter(pk=self.pk).values_list("email", flat=True).first()
             if stored_email is not None and stored_email != self.email:

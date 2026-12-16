@@ -1,241 +1,207 @@
-import logging
-from dataclasses import dataclass
 from datetime import timedelta
+from math import ceil
 from uuid import UUID
 
-from django.db import connection, transaction
+from django.db import IntegrityError, transaction
+from django.db.models import Count, Min, Q
+from django.utils import timezone
 
+from totem.spaces.models import Session
 from totem.users.models import User
 
 from .models import Conversation, Message
-from .policy import can_send_conversation, can_view_conversation, has_message_history
-from .throttling import consume_persistent_limit
+from .policy import (
+    can_manage_session_audience,
+    can_send_conversation,
+    can_start_conversation,
+    can_view_conversation,
+    eligible_session_participants,
+)
+from .throttling import RateLimitExceeded
+
+MESSAGE_WINDOW = timedelta(minutes=1)
+SENDER_LIMIT = 30
+CONVERSATION_LIMIT = 10
+MAX_BULK_RECIPIENTS = 100
 
 
-class ConversationNotFound(Exception):
+class MessagingError(Exception):
     pass
 
 
-class ConversationForbidden(Exception):
-    pass
+def _lock_users(user_ids: set[int]) -> dict[int, User]:
+    users = list(User.objects.filter(pk__in=user_ids).order_by("pk").select_for_update(no_key=True))
+    if len(users) != len(user_ids) or any(not user.is_active for user in users):
+        raise MessagingError("account_unavailable")
+    return {user.pk: user for user in users}
 
 
-class MessageConflict(Exception):
-    pass
-
-
-class InvalidMessageBody(Exception):
-    pass
-
-
-class InvalidReadMarker(Exception):
-    pass
-
-
-def _update_conversation_message_state(conversation: Conversation, message: Message) -> None:
-    conversation.latest_message = message
-    conversation.latest_message_at = message.date_created
-    conversation.latest_message_sequence = message.sequence
-    if message.sender_id == conversation.keeper_id:
-        conversation.participant_unread_count += 1
-    else:
-        conversation.keeper_unread_count += 1
-
-
-logger = logging.getLogger(__name__)
-
-
-def _schedule_message_notifications(recipients: list[tuple[int, str, str]]) -> None:
-    if not recipients:
-        return
-
-    def dispatch() -> None:
-        try:
-            from totem.notifications.services import send_message_notifications
-            from totem.utils.pool import global_pool
-
-            if not global_pool.try_add_task(send_message_notifications, recipients):
-                logger.warning("Dropping best-effort message notification because the worker queue is full")
-        except Exception as error:
-            logger.warning("Could not schedule best-effort message notification (%s)", type(error).__name__)
-
-    transaction.on_commit(dispatch)
-
-
-@dataclass(frozen=True)
-class ReadState:
-    read_through_sequence: int
-    unread_count: int
-
-
-def _lock_messaging_users(user_ids: set[int]) -> dict[int, User]:
-    # Prevent deletion without blocking unrelated non-key profile updates or FK checks.
-    table_name = User._meta.db_table
-    assert table_name is not None
-    table = connection.ops.quote_name(table_name)
-    user_id_column = User._meta.pk.column
-    assert user_id_column is not None
-    user_id = connection.ops.quote_name(user_id_column)
-    users = {
-        user.pk: user
-        for user in User.objects.raw(
-            f"SELECT * FROM {table} WHERE {user_id} = ANY(%s) ORDER BY {user_id} FOR KEY SHARE",
-            [sorted(user_ids)],
-        )
-    }
-    if users.keys() != user_ids or any(not user.is_active for user in users.values()):
-        raise ConversationForbidden
-    return users
-
-
-def reorient_empty_conversation(conversation: Conversation, keeper: User, participant: User) -> bool:
-    if (
-        has_message_history(conversation)
-        or conversation.latest_message_sequence != 0
-        or conversation.keeper_read_through_sequence != 0
-        or conversation.participant_read_through_sequence != 0
-        or conversation.keeper_unread_count != 0
-        or conversation.participant_unread_count != 0
-    ):
-        return False
-
-    conversation.keeper = keeper
-    conversation.participant = participant
-    conversation.roles_were_eligible = True
-    conversation.save(update_fields=["keeper", "participant", "roles_were_eligible", "date_modified"])
-    return True
-
-
-def _lock_authorized_conversation(user: User, conversation_id: str, *, sending: bool = False) -> Conversation:
-    try:
-        initial = Conversation.objects.select_related(
-            "keeper", "participant", "latest_message", "keeper__keeper_profile", "participant__keeper_profile"
-        ).get(slug=conversation_id)
-    except Conversation.DoesNotExist as error:
-        raise ConversationNotFound from error
-    if not can_view_conversation(user, initial):
-        raise ConversationForbidden
-
-    users = _lock_messaging_users({initial.keeper_id, initial.participant_id})
-    user = users[user.pk]
-    try:
-        conversation = (
-            Conversation.objects.select_for_update(of=("self",))
-            .select_related(
-                "keeper", "participant", "latest_message", "keeper__keeper_profile", "participant__keeper_profile"
-            )
-            .get(slug=conversation_id)
-        )
-    except Conversation.DoesNotExist as error:
-        raise ConversationNotFound from error
-    authorized = can_send_conversation(user, conversation) if sending else can_view_conversation(user, conversation)
-    if not authorized:
-        raise ConversationForbidden
-    return conversation
+def _conversation(user: User, peer: User, *, lock: bool = False) -> Conversation | None:
+    queryset = Conversation.objects.filter(Q(keeper=user, participant=peer) | Q(keeper=peer, participant=user))
+    if lock:
+        queryset = queryset.select_for_update()
+    return queryset.select_related("keeper", "participant").first()
 
 
 @transaction.atomic
-def send_message(
-    user: User,
-    conversation_id: str,
-    body: str,
-    client_message_id: UUID,
-) -> tuple[Message, bool]:
-    if not body.strip():
-        raise InvalidMessageBody("Message body must not be blank.")
+def resolve_conversation(user: User, recipient: User) -> Conversation:
+    users = _lock_users({user.pk, recipient.pk})
+    user, recipient = users[user.pk], users[recipient.pk]
+    conversation = _conversation(user, recipient, lock=True)
+    if conversation:
+        if can_view_conversation(user, conversation):
+            return conversation
+        raise MessagingError("conversation_unavailable")
+    if not can_start_conversation(user, recipient):
+        raise MessagingError("conversation_unavailable")
+    keeper, participant = (user, recipient) if user.is_keeper() else (recipient, user)
+    try:
+        with transaction.atomic():
+            return Conversation.objects.create(keeper=keeper, participant=participant)
+    except IntegrityError:
+        conversation = _conversation(user, recipient, lock=True)
+        if conversation and can_view_conversation(user, conversation):
+            return conversation
+        raise MessagingError("conversation_unavailable") from None
 
-    conversation = _lock_authorized_conversation(user, conversation_id, sending=True)
-    existing = (
-        Message.objects.select_related("sender", "conversation")
-        .filter(sender=user, client_message_id=client_message_id)
-        .first()
-    )
-    if existing is not None:
-        if existing.conversation_id != conversation.pk or existing.body != body:
-            raise MessageConflict
+
+def _check_send_limit(
+    user: User, conversation_ids: list[int], amount: int, *, per_conversation_amount: int = 1
+) -> None:
+    now = timezone.now()
+    recent = Message.objects.filter(sender=user, date_created__gte=now - MESSAGE_WINDOW)
+    if recent.count() + amount > SENDER_LIMIT:
+        oldest = recent.order_by("date_created").values_list("date_created", flat=True).first()
+        raise RateLimitExceeded(ceil((oldest + MESSAGE_WINDOW - now).total_seconds()) if oldest else 60)
+    counts = {
+        row["conversation_id"]: row
+        for row in recent.filter(conversation_id__in=conversation_ids)
+        .values("conversation_id")
+        .annotate(count=Count("pk"), oldest=Min("date_created"))
+    }
+    for conversation_id in conversation_ids:
+        row = counts.get(conversation_id)
+        if row and row["count"] + per_conversation_amount > CONVERSATION_LIMIT:
+            raise RateLimitExceeded(ceil((row["oldest"] + MESSAGE_WINDOW - now).total_seconds()))
+
+
+@transaction.atomic
+def send_message(user: User, conversation_id: str, text: str, client_message_id: UUID) -> tuple[Message, bool]:
+    if not text.strip():
+        raise MessagingError("invalid_message")
+    conversation = Conversation.objects.select_related("keeper", "participant").filter(slug=conversation_id).first()
+    if conversation is None:
+        raise MessagingError("conversation_unavailable")
+    sender = _lock_users({conversation.keeper_id, conversation.participant_id}).get(user.pk)
+    if sender is None or not can_send_conversation(sender, conversation):
+        raise MessagingError("conversation_unavailable")
+    conversation = Conversation.objects.select_for_update().get(pk=conversation.pk)
+    existing = Message.objects.filter(
+        sender=sender, conversation=conversation, client_message_id=client_message_id
+    ).first()
+    if existing:
+        if existing.text != text:
+            raise MessagingError("idempotency_conflict")
         return existing, False
-
-    consume_persistent_limit(user.pk, "direct_send", limit=30, window=timedelta(minutes=1))
+    _check_send_limit(sender, [conversation.pk], 1)
     message = Message.objects.create(
-        conversation=conversation,
-        sender=user,
-        sequence=conversation.latest_message_sequence + 1,
-        body=body,
-        client_message_id=client_message_id,
+        conversation=conversation, sender=sender, text=text, client_message_id=client_message_id
     )
-
-    recipient_id = conversation.participant_id if user.pk == conversation.keeper_id else conversation.keeper_id
-
-    _update_conversation_message_state(conversation, message)
-
-    conversation.save(
-        update_fields=[
-            "latest_message",
-            "latest_message_at",
-            "latest_message_sequence",
-            "keeper_unread_count",
-            "participant_unread_count",
-            "date_modified",
-        ]
-    )
-    _schedule_message_notifications([(recipient_id, conversation.slug, message.slug)])
+    Conversation.objects.filter(pk=conversation.pk).update(date_modified=message.date_created)
     return message, True
 
 
 @transaction.atomic
-def mark_read(user: User, conversation_id: str, up_to_sequence: int) -> ReadState:
-    conversation = _lock_authorized_conversation(user, conversation_id)
-    is_keeper = user.pk == conversation.keeper_id
-    if is_keeper:
-        previous_marker = conversation.keeper_read_through_sequence
-        unread_count = conversation.keeper_unread_count
-        peer_id = conversation.participant_id
-    else:
-        previous_marker = conversation.participant_read_through_sequence
-        unread_count = conversation.participant_unread_count
-        peer_id = conversation.keeper_id
-
-    if up_to_sequence <= previous_marker:
-        return ReadState(previous_marker, unread_count)
-    if up_to_sequence > conversation.latest_message_sequence:
-        raise InvalidReadMarker("Read marker is newer than the latest message.")
+def send_session_message(
+    user: User,
+    session_slug: str,
+    *,
+    text: str,
+    client_request_id: UUID,
+    recipient_slugs: list[str],
+) -> int:
+    if not text.strip():
+        raise MessagingError("invalid_message")
+    session = Session.objects.select_related("space", "room").filter(slug=session_slug).first()
+    if session is None or not can_manage_session_audience(user, session):
+        raise MessagingError("session_unavailable")
     if (
-        up_to_sequence < conversation.latest_message_sequence
-        and not Message.objects.filter(conversation=conversation, sequence=up_to_sequence).exists()
+        not recipient_slugs
+        or len(recipient_slugs) > MAX_BULK_RECIPIENTS
+        or len(set(recipient_slugs)) != len(recipient_slugs)
     ):
-        raise InvalidReadMarker("Read marker does not belong to this conversation.")
+        raise MessagingError("invalid_recipient_selection")
 
-    if up_to_sequence == conversation.latest_message_sequence:
-        unread_count = 0
-    else:
-        incoming_count = Message.objects.filter(
-            conversation=conversation,
-            sender_id=peer_id,
-            sequence__gt=previous_marker,
-            sequence__lte=up_to_sequence,
-        ).count()
-        if incoming_count > unread_count:
-            raise RuntimeError("Messaging unread counters are inconsistent with persisted messages.")
-        unread_count -= incoming_count
-
-    if is_keeper:
-        conversation.keeper_read_through_sequence = up_to_sequence
-        conversation.keeper_unread_count = unread_count
-    else:
-        conversation.participant_read_through_sequence = up_to_sequence
-        conversation.participant_unread_count = unread_count
-
-    conversation.save(
-        update_fields=[
-            "keeper_read_through_sequence",
-            "participant_read_through_sequence",
-            "keeper_unread_count",
-            "participant_unread_count",
-            "date_modified",
-        ]
+    old = list(
+        Message.objects.filter(sender=user, client_message_id=client_request_id).select_related(
+            "conversation__keeper", "conversation__participant"
+        )
     )
+    if old:
+        recipients = {
+            (m.conversation.participant if m.conversation.keeper_id == user.pk else m.conversation.keeper).slug
+            for m in old
+        }
+        if any(m.text != text for m in old) or recipients != set(recipient_slugs):
+            raise MessagingError("idempotency_conflict")
+        return len(old)
 
-    return ReadState(
-        read_through_sequence=max(previous_marker, up_to_sequence),
-        unread_count=unread_count,
+    selected = list(eligible_session_participants(session).filter(slug__in=recipient_slugs).order_by("pk"))
+    if {person.slug for person in selected} != set(recipient_slugs):
+        raise MessagingError("invalid_recipient_selection")
+    users = _lock_users({user.pk, *(person.pk for person in selected)})
+    user = users[user.pk]
+    session = Session.objects.select_for_update(of=("self",)).select_related("space", "room").get(pk=session.pk)
+    if not can_manage_session_audience(user, session):
+        raise MessagingError("session_unavailable")
+    current_ids = set(
+        eligible_session_participants(session).filter(pk__in=[p.pk for p in selected]).values_list("pk", flat=True)
     )
+    if current_ids != {p.pk for p in selected}:
+        raise MessagingError("invalid_recipient_selection")
+    selected = [users[p.pk] for p in selected]
+    membership = Session.attendees.through.objects.select_for_update().filter(
+        session_id=session.pk, user_id__in=[p.pk for p in selected]
+    )
+    if set(membership.values_list("user_id", flat=True)) != {p.pk for p in selected}:
+        raise MessagingError("invalid_recipient_selection")
+
+    rows = list(Conversation.objects.filter(keeper=user, participant__in=selected).select_for_update().order_by("pk"))
+    by_participant = {row.participant_id: row for row in rows}
+    missing = [Conversation(keeper=user, participant=person) for person in selected if person.pk not in by_participant]
+    if missing:
+        try:
+            with transaction.atomic():
+                Conversation.objects.bulk_create(missing)
+        except IntegrityError:
+            rows = list(Conversation.objects.filter(keeper=user, participant__in=selected).order_by("pk"))
+            by_participant.update({row.participant_id: row for row in rows})
+        else:
+            by_participant.update({row.participant_id: row for row in missing})
+    conversations = [by_participant[p.pk] for p in selected]
+    _check_send_limit(user, [c.pk for c in conversations], len(conversations))
+    now = timezone.now()
+    Message.objects.bulk_create(
+        [Message(conversation=c, sender=user, text=text, client_message_id=client_request_id) for c in conversations]
+    )
+    Conversation.objects.filter(pk__in=[c.pk for c in conversations]).update(date_modified=now)
+    return len(conversations)
+
+
+@transaction.atomic
+def mark_read(user: User, conversation_id: str, message_id: str) -> int:
+    conversation = Conversation.objects.select_related("keeper", "participant").filter(slug=conversation_id).first()
+    if conversation is None or not can_view_conversation(user, conversation):
+        raise MessagingError("conversation_unavailable")
+    boundary = Message.objects.filter(conversation=conversation, slug=message_id).first()
+    if boundary is None:
+        raise MessagingError("invalid_read_marker")
+    incoming = Message.objects.filter(conversation=conversation, read_at__isnull=True).exclude(sender=user)
+    boundary_filter = Q(date_created__lt=boundary.date_created) | Q(
+        date_created=boundary.date_created, pk__lte=boundary.pk
+    )
+    return incoming.filter(boundary_filter).update(read_at=timezone.now())
+
+
+def unread_count(user: User, conversation: Conversation) -> int:
+    return conversation.messages.filter(read_at__isnull=True).exclude(sender=user).count()

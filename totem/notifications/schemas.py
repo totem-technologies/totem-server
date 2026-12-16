@@ -29,5 +29,3 @@ class SessionNotificationPayload(Schema):
 
 class MessageNotificationPayload(Schema):
     type: Literal["message_received"]
-    conversation_id: str
-    message_id: str
