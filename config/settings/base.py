@@ -456,7 +456,6 @@ ROOM_PREVIEW_ENABLED = env.bool("ROOM_PREVIEW_ENABLED", default=False)
 
 # Messaging rollout kill switch; promote independently by environment.
 MESSAGING_ENABLED = env.bool("MESSAGING_ENABLED", default=False)
-MESSAGING_SPACE_SHARING_ENABLED = env.bool("MESSAGING_SPACE_SHARING_ENABLED", default=False)
 
 
 # Social

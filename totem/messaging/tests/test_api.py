@@ -1,17 +1,16 @@
-import base64
-import json
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 from django.db import connection
-from django.test import Client, override_settings
+from django.test import Client
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
-from totem.messaging.models import Conversation, Message, SpaceShareConsent, UserBlock
-from totem.spaces.tests.factories import SessionFactory, SpaceFactory
+from totem.messaging.models import Conversation, Message
+from totem.rooms.models import Room
+from totem.spaces.tests.factories import SessionFactory
 from totem.users.tests.factories import KeeperProfileFactory, UserFactory
 
 
@@ -64,27 +63,7 @@ class TestMessagingAPI:
         )
         assert result.status_code == 404
 
-    def test_recipient_discovery_and_keeper_session_participants_serialize_screen_fields(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        session = SessionFactory(space__author=keeper, title="Weekly support")
-        session.attendees.add(participant)
-
-        participant_client = Client()
-        participant_client.force_login(participant)
-        recipients = participant_client.get(url("messages_recipients"))
-        assert recipients.status_code == 200
-        assert recipients.json()["items"][0]["slug"] == keeper.slug
-        assert recipients.json()["items"][0]["recent_session_title"] == "Weekly support"
-
-        keeper_client = Client()
-        keeper_client.force_login(keeper)
-        response = keeper_client.get(url("messages_session_participants", session_slug=session.slug))
-        assert response.status_code == 200
-        row = response.json()["items"][0]
-        assert row["slug"] == participant.slug
-
-    def test_recipient_metadata_uses_visible_session_and_null_cursor_is_safe(self):
+    def test_recipient_metadata_uses_visible_session(self):
         keeper = KeeperProfileFactory().user
         hidden_participant = UserFactory()
         visible_participant = UserFactory()
@@ -129,6 +108,123 @@ class TestMessagingAPI:
         assert response.status_code == 429
         assert int(response["Retry-After"]) > 0
 
+    def test_inbox_exposes_unread_conversation_state(self):
+        keeper = KeeperProfileFactory().user
+        participants = [UserFactory(), UserFactory()]
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(*participants)
+        unread_conversation = Conversation.objects.create(keeper=keeper, participant=participants[0])
+        read_conversation = Conversation.objects.create(keeper=keeper, participant=participants[1])
+        Message.objects.create(conversation=unread_conversation, sender=participants[0], text="unread")
+        Message.objects.create(conversation=read_conversation, sender=keeper, text="outgoing")
+
+        client = Client()
+        client.force_login(keeper)
+        response = client.get(url("messages_conversations"))
+
+        assert response.status_code == 200
+        assert response.json()["total_unread_count"] == 1
+        unread = next(item for item in response.json()["items"] if item["id"] == str(unread_conversation.public_id))
+        read = next(item for item in response.json()["items"] if item["id"] == str(read_conversation.public_id))
+        assert unread["is_unread"] is True
+        assert read["is_unread"] is False
+        assert "unread_count" not in unread
+
+        filtered = client.get(url("messages_conversations"), {"search": participants[1].name}).json()
+        assert filtered["count"] == 1
+        assert filtered["total_unread_count"] == 1
+        assert filtered["items"][0]["is_unread"] is False
+
+    def test_read_endpoint_marks_the_conversation_read_without_a_request_body(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        Message.objects.create(conversation=conversation, sender=participant, text="hello")
+        client = Client()
+        client.force_login(keeper)
+
+        response = client.post(url("messages_read", conversation_id=str(conversation.public_id)))
+
+        assert response.status_code == 200, response.content
+        assert response.json()["is_unread"] is False
+
+    def test_keeper_only_participant_endpoint_paginates_and_excludes_banned_users(self):
+        keeper = KeeperProfileFactory().user
+        participants = [UserFactory(), UserFactory()]
+        banned = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(*participants, banned)
+        room = Room.objects.get_or_create_for_session(session)
+        room.banned_participants = [banned.slug]
+        room.save(update_fields=["banned_participants"])
+        client = Client()
+        client.force_login(keeper)
+        endpoint = url("messages_session_participants", session_slug=session.slug)
+
+        first = client.get(endpoint, {"limit": 1, "offset": 0})
+        second = client.get(endpoint, {"limit": 1, "offset": 1})
+
+        assert first.status_code == second.status_code == 200
+        assert first.json()["count"] == second.json()["count"] == 2
+        assert len(first.json()["items"]) == len(second.json()["items"]) == 1
+        assert {first.json()["items"][0]["slug"], second.json()["items"][0]["slug"]} == {
+            participant.slug for participant in participants
+        }
+        outsider = Client()
+        outsider.force_login(participants[0])
+        assert outsider.get(endpoint).status_code == 404
+
+    def test_removed_space_sharing_and_extra_routes_are_not_exposed(self):
+        from totem.api.api import mobile_api
+
+        paths = mobile_api.get_openapi_schema().get("paths", {})
+
+        assert "/api/mobile/protected/messages/preferences/{peer_slug}" not in paths
+        assert "/api/mobile/protected/messages/sessions/{session_slug}/participants" in paths
+        assert "/api/mobile/protected/messages/sessions/{session_slug}/messages" not in paths
+
+    def test_conversation_paginator_uses_page_and_per_page(self):
+        keeper = KeeperProfileFactory().user
+        participants = [UserFactory(), UserFactory()]
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(*participants)
+        for participant in participants:
+            conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+            Message.objects.create(conversation=conversation, sender=participant, text="hello")
+        client = Client()
+        client.force_login(keeper)
+        endpoint = url("messages_conversations")
+
+        first = client.get(endpoint, {"per_page": 1, "page": 1}).json()
+        second = client.get(endpoint, {"per_page": 1, "page": 2}).json()
+
+        assert first["count"] == 2
+        assert len(first["items"]) == len(second["items"]) == 1
+        assert second["items"][0]["id"] != first["items"][0]["id"]
+
+    def test_inbox_context_authorization_query_count_is_bounded_by_page(self):
+        keeper = KeeperProfileFactory().user
+        participants = [UserFactory() for _ in range(3)]
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(*participants)
+        for participant in participants:
+            conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+            Message.objects.create(conversation=conversation, sender=keeper, session=session, text="context")
+        client = Client()
+        client.force_login(keeper)
+        endpoint = url("messages_conversations")
+
+        with CaptureQueriesContext(connection) as one_conversation:
+            one = client.get(endpoint, {"per_page": 1})
+        with CaptureQueriesContext(connection) as three_conversations:
+            three = client.get(endpoint, {"per_page": 3})
+
+        assert one.status_code == three.status_code == 200
+        assert len(three.json()["items"]) == 3
+        assert len(three_conversations) == len(one_conversation)
+
     def test_inbox_returns_latest_message_and_activity_time(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
@@ -148,7 +244,28 @@ class TestMessagingAPI:
         assert row["latest_activity_at"] == row["last_message"]["sent_at"]
         assert row["last_message"]["id"] != str(first.public_id)
 
-    def test_history_uses_public_ids_and_deterministic_older_newer_boundaries(self):
+    def test_history_context_authorization_query_count_is_bounded_by_page(self):
+        keeper = KeeperProfileFactory().user
+        participants = [UserFactory() for _ in range(3)]
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(*participants)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participants[0])
+        for _ in participants:
+            Message.objects.create(conversation=conversation, sender=keeper, session=session, text="context")
+        client = Client()
+        client.force_login(keeper)
+        endpoint = url("messages_history", conversation_id=str(conversation.public_id))
+
+        with CaptureQueriesContext(connection) as one_message:
+            one = client.get(endpoint, {"per_page": 1, "page": 1})
+        with CaptureQueriesContext(connection) as three_messages:
+            three = client.get(endpoint, {"per_page": 3, "page": 1})
+
+        assert one.status_code == three.status_code == 200
+        assert len(three.json()["items"]) == 3
+        assert len(three_messages) == len(one_message)
+
+    def test_history_uses_django_page_per_page_pagination_and_clamps_page_bounds(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         session = SessionFactory(space__author=keeper)
@@ -161,19 +278,31 @@ class TestMessagingAPI:
         client.force_login(keeper)
         endpoint = url("messages_history", conversation_id=str(conversation.public_id))
 
-        newest = client.get(endpoint, {"limit": 2}).json()
-        older = client.get(endpoint, {"limit": 2, "before_id": str(messages[3].public_id)}).json()
-        newer = client.get(endpoint, {"limit": 2, "after_id": str(messages[1].public_id)}).json()
+        first = client.get(endpoint, {"per_page": 2, "page": 1}).json()
+        second = client.get(endpoint, {"per_page": 2, "page": 2}).json()
+        out_of_range = client.get(endpoint, {"per_page": 2, "page": 99}).json()
 
-        assert [row["id"] for row in newest["items"]] == [str(messages[4].public_id), str(messages[3].public_id)]
-        assert newest["has_more_older"] is True
-        assert newest["has_more_newer"] is False
-        assert [row["id"] for row in older["items"]] == [str(messages[2].public_id), str(messages[1].public_id)]
-        assert older["has_more_older"] is True
-        assert older["has_more_newer"] is True
-        assert [row["id"] for row in newer["items"]] == [str(messages[2].public_id), str(messages[3].public_id)]
-        assert newer["has_more_older"] is True
-        assert newer["has_more_newer"] is True
+        assert first["count"] == 5
+        assert [row["id"] for row in first["items"]] == [str(messages[4].public_id), str(messages[3].public_id)]
+        assert [row["id"] for row in second["items"]] == [str(messages[2].public_id), str(messages[1].public_id)]
+        assert [row["id"] for row in out_of_range["items"]] == [str(messages[0].public_id)]
+
+    def test_empty_history_returns_empty_page_for_any_positive_page(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        client = Client()
+        client.force_login(keeper)
+
+        response = client.get(
+            url("messages_history", conversation_id=str(conversation.public_id)),
+            {"per_page": 2, "page": 99},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {"count": 0, "items": []}
 
     def test_invalid_message_ids_and_blank_text_return_unprocessable(self):
         keeper = KeeperProfileFactory().user
@@ -184,9 +313,7 @@ class TestMessagingAPI:
         client = Client()
         client.force_login(keeper)
 
-        history = client.get(
-            url("messages_history", conversation_id=str(conversation.public_id)), {"before_id": "missing"}
-        )
+        history = client.get(url("messages_history", conversation_id=str(conversation.public_id)), {"per_page": 0})
 
         send = client.post(
             url("messages_send", conversation_id=str(conversation.public_id)),
@@ -197,30 +324,6 @@ class TestMessagingAPI:
         assert history.status_code == 422
 
         assert send.status_code == 422
-
-    def test_session_help_uses_joined_membership_and_respects_blocks(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        session = SessionFactory(space__author=keeper)
-        session.joined.add(participant)
-        conversation = Conversation.objects.create(keeper=participant, participant=keeper)
-        Message.objects.create(
-            conversation=conversation,
-            sender=participant,
-            text="I need help joining",
-            session=session,
-            purpose=Message.Purpose.JOIN_HELP,
-        )
-        client = Client()
-        client.force_login(keeper)
-        endpoint = url("messages_conversations")
-
-        response = client.get(endpoint, {"session_slug": session.slug})
-        assert [row["id"] for row in response.json()["current_session_help"]] == [str(conversation.public_id)]
-
-        UserBlock.objects.create(blocker=keeper, blocked=participant)
-        blocked_response = client.get(endpoint, {"session_slug": session.slug})
-        assert blocked_response.json()["current_session_help"] == []
 
     def test_history_and_inbox_hide_context_after_session_reassignment(self):
         keeper = KeeperProfileFactory().user
@@ -246,7 +349,7 @@ class TestMessagingAPI:
         assert history.json()["items"][0]["session_slug"] is None
         assert history.json()["items"][0]["text"] == message.text
 
-    def test_recipient_pagination_is_stable_and_rejects_invalid_cursors(self):
+    def test_recipient_querysets_use_ninja_limit_offset_pagination(self):
         keeper = KeeperProfileFactory().user
         participants = [UserFactory() for _ in range(3)]
         session = SessionFactory(space__author=keeper, title="Group")
@@ -255,27 +358,14 @@ class TestMessagingAPI:
         client.force_login(keeper)
         endpoint = url("messages_recipients")
 
-        first = client.get(endpoint, {"limit": 1}).json()
-        second = client.get(endpoint, {"limit": 1, "cursor": first["next_cursor"]}).json()
-        invalid = client.get(endpoint, {"cursor": "not-a-valid-cursor"})
+        first = client.get(endpoint, {"limit": 1, "offset": 0}).json()
+        second = client.get(endpoint, {"limit": 1, "offset": 1}).json()
 
+        assert first["count"] == 3
         assert len(first["items"]) == len(second["items"]) == 1
         assert second["items"][0]["slug"] != first["items"][0]["slug"]
-        assert invalid.status_code == 422
 
-    def test_participant_cursor_rejects_non_integer_id(self):
-        keeper = KeeperProfileFactory().user
-        session = SessionFactory(space__author=keeper)
-        client = Client()
-        client.force_login(keeper)
-        cursor = base64.urlsafe_b64encode(json.dumps(["Alice", "not-an-integer"]).encode()).decode().rstrip("=")
-
-        response = client.get(url("messages_session_participants", session_slug=session.slug), {"cursor": cursor})
-
-        assert response.status_code == 422
-        assert response.json() == {"detail": "invalid_cursor"}
-
-    def test_contextual_message_send_serializes_join_help(self):
+    def test_contextual_message_send_serializes_session_context(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         session = SessionFactory(space__author=keeper, start=timezone.now() - timedelta(minutes=1))
@@ -284,7 +374,7 @@ class TestMessagingAPI:
         client.force_login(participant)
         opened = client.post(
             url("messages_conversation_create"),
-            {"recipient_slug": keeper.slug, "session_slug": session.slug},
+            {"recipient_slug": keeper.slug},
             content_type="application/json",
         )
         conversation_id = opened.json()["id"]
@@ -295,57 +385,9 @@ class TestMessagingAPI:
                 "text": "I need help joining",
                 "client_message_id": str(uuid4()),
                 "session_slug": session.slug,
-                "purpose": "join_help",
             },
             content_type="application/json",
         )
 
         assert response.status_code == 201, response.content
         assert response.json()["session_slug"] == session.slug
-        assert response.json()["purpose"] == "join_help"
-        assert response.json()["space_slug"] is None
-
-    def test_space_share_requires_consent_and_serializes_space_context(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        session = SessionFactory(space__author=keeper)
-        session.attendees.add(participant)
-        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-        space = SpaceFactory(author=keeper, published=True)
-        SpaceShareConsent.objects.create(participant=participant, keeper=keeper, allow_space_updates=True)
-        client = Client()
-        client.force_login(keeper)
-
-        with override_settings(MESSAGING_SPACE_SHARING_ENABLED=True):
-            response = client.post(
-                url("messages_send", conversation_id=str(conversation.public_id)),
-                {
-                    "text": "A space for you",
-                    "client_message_id": str(uuid4()),
-                    "purpose": "space_share",
-                    "space_slug": space.slug,
-                },
-                content_type="application/json",
-            )
-
-        assert response.status_code == 201, response.content
-        assert response.json()["purpose"] == "space_share"
-        assert response.json()["space_slug"] == space.slug
-        assert response.json()["session_slug"] is None
-
-    def test_participant_count_queries_do_not_grow_with_page_size(self):
-        keeper = KeeperProfileFactory().user
-        first, second = UserFactory(), UserFactory()
-        session = SessionFactory(space__author=keeper)
-        session.attendees.add(first, second)
-        client = Client()
-        client.force_login(keeper)
-        endpoint = url("messages_session_participants", session_slug=session.slug)
-
-        with CaptureQueriesContext(connection) as one_user:
-            one = client.get(endpoint, {"limit": 1})
-        with CaptureQueriesContext(connection) as two_users:
-            two = client.get(endpoint, {"limit": 2})
-
-        assert one.status_code == two.status_code == 200
-        assert len(two_users) == len(one_user), two_users[-1]["sql"]

@@ -74,7 +74,7 @@ def test_session_notification_reaches_firebase() -> None:
 
     with (
         patch("totem.notifications.services.initialize_firebase", return_value=True),
-        patch("totem.notifications.services.messaging.send", return_value="message-id") as send,
+        patch("totem.notifications.services.messaging.send") as send,
     ):
         session_starting_notification(session, user).send()
 

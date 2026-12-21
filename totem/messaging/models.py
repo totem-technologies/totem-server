@@ -1,11 +1,13 @@
 import uuid
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.db import models
 from django.db.models.functions import Greatest, Least
-from django.utils import timezone
+from django.db.models.signals import pre_delete
+from django.dispatch import receiver
 
-from totem.spaces.models import Session, Space
+from totem.spaces.models import Session
 from totem.utils.models import SluggedModel
 
 
@@ -15,6 +17,8 @@ class Conversation(SluggedModel):
     participant = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="participant_conversations"
     )
+    keeper_last_read_at = models.DateTimeField(null=True, blank=True)
+    participant_last_read_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [
@@ -32,24 +36,13 @@ class Conversation(SluggedModel):
 
 
 class Message(SluggedModel):
-    public_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
-
-    class Purpose(models.TextChoices):
-        DIRECT = "direct", "Direct"
-        JOIN_HELP = "join_help", "Join help"
-        SPACE_SHARE = "space_share", "Space share"
+    public_id = models.UUIDField(default=uuid.uuid4, editable=False, unique=True)
 
     conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name="messages")
     sender = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="sent_messages")
     text = models.CharField(max_length=4000)
     client_message_id = models.UUIDField(default=uuid.uuid4)
-    read_at = models.DateTimeField(null=True, blank=True)
-    notification_claimed_at = models.DateTimeField(null=True, blank=True)
     session = models.ForeignKey(Session, on_delete=models.SET_NULL, null=True, blank=True, related_name="messages")
-    purpose = models.CharField(max_length=20, choices=Purpose.choices, default=Purpose.DIRECT)
-    shared_space = models.ForeignKey(
-        Space, on_delete=models.SET_NULL, null=True, blank=True, related_name="shared_messages"
-    )
 
     class Meta:
         constraints = [
@@ -59,9 +52,23 @@ class Message(SluggedModel):
         ]
         indexes = [
             models.Index(fields=["conversation", "-date_created", "-id"], name="msg_message_thread_page"),
-            models.Index(fields=["read_at", "notification_claimed_at", "id"], name="msg_message_notify_pending"),
             models.Index(fields=["sender", "date_created"], name="msg_message_sender_created"),
         ]
+
+
+# Django collects cascades before pre_delete signals; serialize and refresh this cascade
+# so concurrent sends cannot leave a message outside the collector's original snapshot.
+@receiver(pre_delete, sender=Conversation)
+def _delete_conversation_messages(sender, instance: Conversation, using: str, **kwargs) -> None:
+    user_model = get_user_model()
+    list(
+        user_model.objects.using(using)
+        .filter(pk__in={instance.keeper_id, instance.participant_id})
+        .order_by("pk")
+        .select_for_update(no_key=True)
+    )
+    Conversation.objects.using(using).select_for_update().get(pk=instance.pk)
+    Message.objects.using(using).filter(conversation_id=instance.pk).delete()
 
 
 class UserBlock(SluggedModel):
@@ -77,29 +84,3 @@ class UserBlock(SluggedModel):
             models.UniqueConstraint(fields=["blocker", "blocked"], name="messaging_unique_block_pair"),
             models.CheckConstraint(condition=~models.Q(blocker=models.F("blocked")), name="messaging_no_self_block"),
         ]
-
-
-class SpaceShareConsent(SluggedModel):
-    participant = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="space_share_consents"
-    )
-    keeper = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="space_share_recipients"
-    )
-    allow_space_updates = models.BooleanField(default=False)
-    consented_at = models.DateTimeField(null=True, blank=True)
-
-    class Meta:
-        constraints = [
-            models.UniqueConstraint(fields=["participant", "keeper"], name="messaging_unique_space_consent_pair"),
-            models.CheckConstraint(
-                condition=~models.Q(participant=models.F("keeper")), name="messaging_no_self_space_consent"
-            ),
-        ]
-
-    def save(self, *args, **kwargs):
-        if self.allow_space_updates and self.consented_at is None:
-            self.consented_at = timezone.now()
-        elif not self.allow_space_updates:
-            self.consented_at = None
-        super().save(*args, **kwargs)

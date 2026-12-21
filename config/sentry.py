@@ -14,8 +14,7 @@ MESSAGING_API_PREFIX = "/api/mobile/protected/messages"
 def _is_messaging_event(event: Mapping[str, Any]) -> bool:
     from totem.utils.middleware import is_messaging_request_active
 
-    tags = event.get("tags") or {}
-    if is_messaging_request_active() or (isinstance(tags, dict) and tags.get("messaging_notification")):
+    if is_messaging_request_active():
         return True
     attributes = event.get("attributes") or {}
     request_url = (event.get("request") or {}).get("url") or attributes.get("http.url") or attributes.get("url", "")

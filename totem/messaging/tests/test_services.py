@@ -1,33 +1,38 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Barrier
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from django.db import close_old_connections
-from django.test import Client, override_settings
-from django.urls import reverse
 from django.utils import timezone
 
-from totem.messaging.models import Conversation, Message, SpaceShareConsent
+from totem.messaging.models import Conversation, Message
 from totem.messaging.services import (
     MessagingError,
     block_user,
     can_send_conversation,
     can_start_conversation,
     can_view_conversation,
+    conversation_inbox_queryset,
     eligible_peer_ids,
     mark_read,
     resolve_conversation,
     send_message,
     session_messaging_capabilities,
-    update_space_share_consent,
+    unread_count,
     valid_session_pair,
 )
 from totem.rooms.models import Room
-from totem.spaces.tests.factories import SessionFactory, SpaceFactory
+from totem.spaces.tests.factories import SessionFactory
 from totem.users.models import User
 from totem.users.tests.factories import KeeperProfileFactory, UserFactory
+
+
+@pytest.fixture(autouse=True)
+def messaging_enabled(settings):
+    settings.MESSAGING_ENABLED = True
 
 
 @pytest.mark.django_db
@@ -72,6 +77,16 @@ class TestSessionRelativeEligibility:
             another_session.pk: (True, False),
         }
 
+    def test_capabilities_are_false_when_messaging_is_disabled(self, settings):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        settings.MESSAGING_ENABLED = False
+
+        assert session_messaging_capabilities(participant, [session])[session.pk] == (False, False)
+        assert session_messaging_capabilities(keeper, [session])[session.pk] == (False, False)
+
     def test_capabilities_are_false_for_banned_participants(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
@@ -101,7 +116,7 @@ class TestSessionRelativeEligibility:
 
 @pytest.mark.django_db
 class TestSendMessage:
-    def test_send_trims_text_and_exact_retry_returns_original_message(self):
+    def test_send_trims_text_and_exact_retry_returns_original_message(self, django_capture_on_commit_callbacks):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         session = SessionFactory(space__author=keeper)
@@ -109,13 +124,36 @@ class TestSendMessage:
         conversation = Conversation.objects.create(keeper=keeper, participant=participant)
         client_id = uuid4()
 
-        first, created = send_message(keeper, str(conversation.public_id), "  hello  ", client_id)
-        retry, created_again = send_message(keeper, str(conversation.public_id), "hello", client_id)
+        with (
+            patch("totem.messaging.services.send_message_notifications") as notify,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            first, created = send_message(keeper, str(conversation.public_id), "  hello  ", client_id)
+            retry, created_again = send_message(keeper, str(conversation.public_id), "hello", client_id)
 
         assert first.pk == retry.pk
         assert first.text == "hello"
         assert created is True
         assert created_again is False
+        conversation.refresh_from_db()
+        assert conversation.keeper_last_read_at is None
+        notify.assert_called_once_with(participant.pk)
+
+    def test_notification_is_sent_after_commit_and_failure_does_not_fail_send(self, django_capture_on_commit_callbacks):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        SessionFactory(space__author=keeper).attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+
+        with (
+            patch("totem.messaging.services.send_message_notifications", side_effect=RuntimeError("offline")) as notify,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            message, created = send_message(keeper, str(conversation.public_id), "hello", uuid4())
+
+        assert created
+        assert message.pk is not None
+        notify.assert_called_once_with(participant.pk)
 
     def test_retry_uuid_conflicting_context_is_rejected(self):
         keeper = KeeperProfileFactory().user
@@ -127,14 +165,7 @@ class TestSendMessage:
         conversation = Conversation.objects.create(keeper=keeper, participant=participant)
         client_id = uuid4()
 
-        send_message(
-            participant,
-            str(conversation.public_id),
-            "help",
-            client_id,
-            session_slug=first_session.slug,
-            purpose="join_help",
-        )
+        send_message(participant, str(conversation.public_id), "help", client_id, session_slug=first_session.slug)
 
         with pytest.raises(MessagingError, match="idempotency_conflict"):
             send_message(
@@ -143,8 +174,22 @@ class TestSendMessage:
                 "help",
                 client_id,
                 session_slug=second_session.slug,
-                purpose="join_help",
             )
+
+    def test_attendee_can_message_keeper_with_session_context_before_joining(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper, start=timezone.now() + timedelta(days=1))
+        session.attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+
+        assert not session.joined.filter(pk=participant.pk).exists()
+        assert not session.can_join(participant)
+        message, _ = send_message(
+            participant, str(conversation.public_id), "Before the session", uuid4(), session_slug=session.slug
+        )
+
+        assert message.session_id == session.pk
 
     def test_session_context_must_be_visible_to_actor(self):
         keeper = KeeperProfileFactory().user
@@ -156,57 +201,27 @@ class TestSendMessage:
         with pytest.raises(MessagingError, match="invalid_message_context"):
             send_message(keeper, str(conversation.public_id), "hello", uuid4(), session_slug=session.slug)
 
-    def test_space_share_uses_space_author_as_keeper_not_conversation_orientation(self):
-        participant = UserFactory()
-        keeper = KeeperProfileFactory().user
-        session = SessionFactory(space__author=keeper)
-        session.attendees.add(participant)
-        conversation = Conversation.objects.create(keeper=participant, participant=keeper)
-        space = SpaceFactory(author=keeper, published=True)
-        consent = SpaceShareConsent.objects.create(participant=participant, keeper=keeper, allow_space_updates=True)
-
-        with override_settings(MESSAGING_SPACE_SHARING_ENABLED=True):
-            message, _ = send_message(
-                keeper, str(conversation.public_id), "Join my Space", uuid4(), purpose="space_share", shared_space=space
-            )
-
-        assert message.shared_space_id == space.pk
-        assert consent.allow_space_updates
-
-    def test_read_marker_must_be_an_incoming_message(self):
+    def test_mark_read_updates_member_timestamp_and_inbox_unread_state(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
-        session = SessionFactory(space__author=keeper)
-        session.attendees.add(participant)
+        SessionFactory(space__author=keeper).attendees.add(participant)
         conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-        outgoing = Message.objects.create(conversation=conversation, sender=keeper, text="outgoing")
+        Message.objects.create(conversation=conversation, sender=keeper, text="incoming to participant")
+        Message.objects.create(conversation=conversation, sender=participant, text="incoming to keeper")
 
-        from totem.messaging.services import mark_read
+        assert unread_count(participant, conversation) == 1
+        assert unread_count(keeper, conversation) == 1
+        mark_read(participant, str(conversation.public_id))
+        conversation.refresh_from_db()
+        assert conversation.participant_last_read_at is not None
+        assert unread_count(participant, conversation) == 0
+        assert unread_count(keeper, conversation) == 1
+        assert conversation_inbox_queryset(keeper).get(pk=conversation.pk)._is_unread is True
 
-        with pytest.raises(MessagingError, match="invalid_read_marker"):
-            mark_read(keeper, str(conversation.public_id), str(outgoing.public_id))
-
-    def test_space_share_is_disabled_by_default_and_requires_consent(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        session = SessionFactory(space__author=keeper)
-        session.attendees.add(participant)
-        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-        space = SpaceFactory(author=keeper, published=True)
-        consent = SpaceShareConsent.objects.create(participant=participant, keeper=keeper, allow_space_updates=True)
-
-        with pytest.raises(MessagingError, match="space_sharing_disabled"):
-            send_message(
-                keeper, str(conversation.public_id), "Join my Space", uuid4(), purpose="space_share", shared_space=space
-            )
-
-        with override_settings(MESSAGING_SPACE_SHARING_ENABLED=True):
-            message, _ = send_message(
-                keeper, str(conversation.public_id), "Join my Space", uuid4(), purpose="space_share", shared_space=space
-            )
-
-        assert message.shared_space_id == space.pk
-        assert consent.allow_space_updates
+        send_message(keeper, str(conversation.public_id), "newer", uuid4())
+        conversation.refresh_from_db()
+        assert unread_count(participant, conversation) == 1
+        assert conversation_inbox_queryset(participant).get(pk=conversation.pk)._is_unread is True
 
 
 @pytest.mark.django_db
@@ -222,27 +237,12 @@ def test_valid_session_pair_accepts_session_member_and_keeper():
 
 
 @pytest.mark.django_db
-def test_space_share_consent_update_requires_eligible_relationship():
-    keeper = KeeperProfileFactory().user
-    participant = UserFactory()
-    session = SessionFactory(space__author=keeper)
-    session.joined.add(participant)
-
-    consent = update_space_share_consent(participant, keeper, True)
-
-    assert consent is not None
-    assert consent.allow_space_updates
-    assert update_space_share_consent(UserFactory(), keeper, True) is None
-
-
-@pytest.mark.django_db
 def test_message_context_requires_session_author_to_be_keeper():
     invalid_keeper = UserFactory()
     participant = UserFactory()
     peer_keeper = KeeperProfileFactory().user
     session = SessionFactory(space__author=invalid_keeper)
     session.attendees.add(participant)
-    # This unrelated relationship grants a generic conversation, but not keeper privileges.
     SessionFactory(space__author=peer_keeper).attendees.add(invalid_keeper)
     conversation = Conversation.objects.create(keeper=invalid_keeper, participant=participant)
 
@@ -251,39 +251,15 @@ def test_message_context_requires_session_author_to_be_keeper():
 
 
 @pytest.mark.django_db
-def test_space_share_requires_sender_to_be_keeper_of_peer_relationship():
-    sender = KeeperProfileFactory().user
-    peer_keeper = KeeperProfileFactory().user
-    participant = UserFactory()
-    session = SessionFactory(space__author=peer_keeper)
-    session.attendees.add(sender)
-    SessionFactory(space__author=sender).attendees.add(participant)
-    conversation = Conversation.objects.create(keeper=peer_keeper, participant=sender)
-    space = SpaceFactory(author=sender, published=True)
-    SpaceShareConsent.objects.create(participant=peer_keeper, keeper=sender, allow_space_updates=True)
+def test_conversation_orientation_uses_session_relationship_not_global_keeper_role():
+    host = KeeperProfileFactory().user
+    participant_keeper = KeeperProfileFactory().user
+    SessionFactory(space__author=host).attendees.add(participant_keeper)
 
-    with (
-        override_settings(MESSAGING_SPACE_SHARING_ENABLED=True),
-        pytest.raises(MessagingError, match="invalid_message_context"),
-    ):
-        send_message(
-            sender,
-            str(conversation.public_id),
-            "Join my Space",
-            uuid4(),
-            purpose=Message.Purpose.SPACE_SHARE,
-            shared_space=space,
-        )
+    conversation = resolve_conversation(participant_keeper, host)
 
-
-@pytest.mark.django_db
-def test_space_share_consent_requires_keeper_of_participant_relationship():
-    sender = KeeperProfileFactory().user
-    peer_keeper = KeeperProfileFactory().user
-    SessionFactory(space__author=peer_keeper).attendees.add(sender)
-
-    assert update_space_share_consent(peer_keeper, sender, True) is None
-    assert not SpaceShareConsent.objects.exists()
+    assert conversation.keeper_id == host.pk
+    assert conversation.participant_id == participant_keeper.pk
 
 
 @pytest.mark.django_db
@@ -329,64 +305,20 @@ def test_concurrent_same_sender_client_uuid_retry_returns_one_message():
     assert Message.objects.filter(sender=keeper, client_message_id=client_id).count() == 1
 
 
-@pytest.mark.django_db(transaction=True)
-def test_read_acknowledgement_does_not_mark_newer_incoming_message_read():
+@pytest.mark.django_db
+def test_read_timestamp_does_not_hide_later_incoming_messages():
     keeper = KeeperProfileFactory().user
     participant = UserFactory()
     SessionFactory(space__author=keeper).attendees.add(participant)
     conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-    boundary, _ = send_message(keeper, str(conversation.public_id), "first", uuid4())
-    barrier = Barrier(2)
+    send_message(keeper, str(conversation.public_id), "first", uuid4())
 
-    def acknowledge():
-        close_old_connections()
-        try:
-            user = User.objects.get(pk=participant.pk)
-            barrier.wait(timeout=5)
-            return mark_read(user, str(conversation.public_id), str(boundary.public_id))
-        finally:
-            close_old_connections()
+    mark_read(participant, str(conversation.public_id))
+    send_message(keeper, str(conversation.public_id), "newer", uuid4())
 
-    def send_newer():
-        close_old_connections()
-        try:
-            sender = User.objects.get(pk=keeper.pk)
-            barrier.wait(timeout=5)
-            return send_message(sender, str(conversation.public_id), "newer", uuid4())[0].pk
-        finally:
-            close_old_connections()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        acknowledgement = pool.submit(acknowledge)
-        newer_id = pool.submit(send_newer)
-        acknowledgement.result()
-        newer_id = newer_id.result()
-
-    assert Message.objects.get(pk=boundary.pk).read_at is not None
-    assert Message.objects.get(pk=newer_id).read_at is None
-
-
-@pytest.mark.django_db(transaction=True)
-def test_incremental_message_pages_remain_stable_when_new_messages_arrive(settings):
-    settings.MESSAGING_ENABLED = True
-    keeper = KeeperProfileFactory().user
-    participant = UserFactory()
-    SessionFactory(space__author=keeper).attendees.add(participant)
-    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-    first, _ = send_message(keeper, str(conversation.public_id), "first", uuid4())
-    second, _ = send_message(keeper, str(conversation.public_id), "second", uuid4())
-    client = Client()
-    client.force_login(keeper)
-    endpoint = reverse("mobile-api:messages_history", kwargs={"conversation_id": str(conversation.public_id)})
-
-    initial = client.get(endpoint, {"after_id": str(first.public_id), "limit": 1}).json()
-    assert [item["id"] for item in initial["items"]] == [str(second.public_id)]
-    assert initial["has_more_newer"] is False
-
-    newer, _ = send_message(participant, str(conversation.public_id), "reply", uuid4())
-    incremental = client.get(endpoint, {"after_id": str(second.public_id), "limit": 1}).json()
-    assert [item["id"] for item in incremental["items"]] == [str(newer.public_id)]
-    assert incremental["has_more_newer"] is False
+    conversation.refresh_from_db()
+    assert unread_count(participant, conversation) == 1
+    assert conversation_inbox_queryset(participant).get(pk=conversation.pk)._is_unread is True
 
 
 class TestMessagingConcurrency:

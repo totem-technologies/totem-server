@@ -27,10 +27,6 @@
       "schedule": "*/10 * * * *"
     },
     {
-      "command": "./manage.py totem_tasks --messaging-only",
-      "schedule": "* * * * *"
-    },
-    {
       "command": "./manage.py clearsessions",
       "schedule": "@daily"
     }

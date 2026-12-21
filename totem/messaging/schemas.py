@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from ninja import Field, Schema
@@ -17,8 +17,39 @@ class MessageSchema(Schema):
     sent_at: datetime
     client_message_id: UUID
     session_slug: str | None = None
-    purpose: Literal["direct", "join_help", "space_share"] = "direct"
-    space_slug: str | None = None
+
+    @staticmethod
+    def resolve_id(obj: Any) -> str:
+        if hasattr(obj, "public_id"):
+            return str(obj.public_id)
+        return obj["id"] if isinstance(obj, dict) else str(obj.id)
+
+    @staticmethod
+    def resolve_conversation_id(obj: Any) -> str:
+        if hasattr(obj, "conversation"):
+            return str(obj.conversation.public_id)
+        return obj["conversation_id"] if isinstance(obj, dict) else str(obj.conversation_id)
+
+    @staticmethod
+    def resolve_sender_id(obj: Any) -> str:
+        if hasattr(obj, "sender"):
+            return obj.sender.slug
+        return obj["sender_id"] if isinstance(obj, dict) else obj.sender_id
+
+    @staticmethod
+    def resolve_sent_at(obj: Any) -> datetime:
+        return (
+            obj.date_created
+            if hasattr(obj, "date_created")
+            else obj["sent_at"]
+            if isinstance(obj, dict)
+            else obj.sent_at
+        )
+
+
+class MessagePageSchema(Schema):
+    count: int
+    items: list[MessageSchema]
 
 
 class PeerSchema(Schema):
@@ -27,42 +58,36 @@ class PeerSchema(Schema):
     profile_avatar_seed: UUID
     profile_image: str | None
 
+    @staticmethod
+    def resolve_profile_image(obj: Any) -> str | None:
+        if isinstance(obj, dict):
+            return obj.get("profile_image")
+        return obj.profile_image.url if obj.profile_image else None
+
 
 class ConversationSummarySchema(Schema):
     id: str
     peer: PeerSchema
     last_message: MessageSchema | None
     latest_activity_at: datetime | None
-    unread_count: int
+    is_unread: bool
     can_send: bool
 
 
 class ConversationPageSchema(Schema):
+    count: int
     items: list[ConversationSummarySchema]
     total_unread_count: int
-    next_cursor: str | None
-    current_session_help: list[ConversationSummarySchema] = Field(default_factory=list)
 
 
 class ConversationCreateSchema(Schema):
     recipient_slug: str
-    session_slug: str | None = None
 
 
 class SendMessageSchema(Schema):
     text: str = Field(min_length=1, max_length=4000)
     client_message_id: UUID
     session_slug: str | None = None
-    purpose: Literal["direct", "join_help", "space_share"] = "direct"
-    space_slug: str | None = None
-
-
-class MessagePageSchema(Schema):
-    items: list[MessageSchema]
-    has_more_older: bool
-    has_more_newer: bool
-    next_before_id: str | None = None
-    next_after_id: str | None = None
 
 
 class RecipientSchema(PeerSchema):
@@ -71,35 +96,26 @@ class RecipientSchema(PeerSchema):
     recent_session_slug: str | None
     allowed_actions: list[Literal["message"]]
 
+    @staticmethod
+    def resolve_recent_session_title(obj: Any) -> str | None:
+        return obj._session_title
 
-class RecipientPageSchema(Schema):
-    items: list[RecipientSchema]
-    next_cursor: str | None
+    @staticmethod
+    def resolve_recent_session_start(obj: Any) -> datetime | None:
+        return obj._session_start
+
+    @staticmethod
+    def resolve_recent_session_slug(obj: Any) -> str | None:
+        return obj._session_slug
+
+    @staticmethod
+    def resolve_allowed_actions(obj: Any) -> list[Literal["message"]]:
+        return ["message"]
 
 
 class SessionParticipantSchema(PeerSchema):
     pass
 
 
-class SessionParticipantsPageSchema(Schema):
-    items: list[SessionParticipantSchema]
-    next_cursor: str | None
-    total_eligible_participant_count: int
-    total_matching_participant_count: int
-
-
-class SpaceSharePreferenceSchema(Schema):
-    allow_space_updates: bool
-
-
-class SpaceSharePreferenceResponseSchema(Schema):
-    allow_space_updates: bool
-    consented_at: datetime | None
-
-
-class ReadMessageSchema(Schema):
-    message_id: str
-
-
 class ReadStateSchema(Schema):
-    unread_count: int
+    is_unread: bool

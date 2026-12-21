@@ -8,7 +8,7 @@ import firebase_admin
 from django.conf import settings
 from django.db.models import Q, QuerySet
 from django.utils import timezone
-from firebase_admin import credentials, messaging
+from firebase_admin import credentials, exceptions, messaging
 
 from totem.notifications.models import FCMDevice
 from totem.notifications.schemas import MessageNotificationPayload, SessionNotificationPayload
@@ -20,11 +20,16 @@ DeviceIdentity: TypeAlias = tuple[int, int, str, datetime]
 
 
 def initialize_firebase() -> bool:
-    """Initialize Firebase Admin SDK if it has not already been initialized."""
+    """
+    Initialize Firebase Admin SDK if not already initialized.
+    Uses Firebase's built-in app detection instead of a manual flag.
+    """
     try:
+        # Check if already initialized
         firebase_admin.get_app()
         return True
     except ValueError:
+        # Not initialized yet
         pass
 
     if not settings.FIREBASE_FCM_CREDENTIALS_SECRET_JSON_B64:
@@ -36,13 +41,13 @@ def initialize_firebase() -> bool:
         firebase_admin.initialize_app(cred)
         logger.info("Firebase initialized")
         return True
-    except Exception as error:
-        logger.error("Failed to initialize Firebase (%s)", type(error).__name__)
+    except Exception as e:
+        logger.error("Failed to initialize Firebase (%s)", type(e).__name__)
         return False
 
 
 def send_notification_to_user(user: User, title: str, body: str, data: NotificationPayload | None = None) -> bool:
-    """Send a notification to all active devices of a user."""
+    """Send a notification to all active devices of a user. Returns True if at least one device received it."""
     return send_notification_to_devices(FCMDevice.objects.filter(user=user), title, body, data)
 
 
@@ -60,7 +65,7 @@ def send_message_notifications(user_id: int) -> bool:
 def send_notification_to_devices(
     devices: QuerySet[FCMDevice], title: str, body: str, data: NotificationPayload | None = None
 ) -> bool:
-    """Send a notification to the active devices in the queryset."""
+    """Send a notification to the active devices in the queryset. Returns True if at least one device received it."""
     active_devices = list(devices.filter(active=True).select_related("user"))
     if not active_devices or not initialize_firebase():
         return False
@@ -85,15 +90,15 @@ def send_notification_to_devices(
         try:
             messaging.send(message)
             delivered.append(identity)
-        except messaging.UnregisteredError as error:
+        except (messaging.UnregisteredError, exceptions.InvalidArgumentError) as e:
             unregistered.append(identity)
-            logger.info("FCM device marked inactive (%s)", type(error).__name__)
+            logger.info("FCM device marked inactive (%s)", type(e).__name__)
         except messaging.SenderIdMismatchError:
             logger.error("FCM sender ID mismatch; check Firebase project credentials")
         except messaging.ThirdPartyAuthError:
             logger.error("FCM third-party authentication failed (APNs/Web Push)")
-        except Exception as error:
-            logger.error("Failed to send FCM notification (%s)", type(error).__name__)
+        except Exception as e:
+            logger.error("Failed to send FCM notification (%s)", type(e).__name__)
 
     if delivered:
         _filter_current_devices(delivered).update(last_used=timezone.now())

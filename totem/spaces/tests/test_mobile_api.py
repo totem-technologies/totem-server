@@ -211,7 +211,10 @@ class TestMobileApiSpaces:
         assert data["can_message_participants"] is False
         assert "can_view_participants" not in data
 
-    def test_session_detail_exposes_server_messaging_capabilities(self, client_with_user: tuple[Client, User]):
+    def test_session_detail_exposes_server_messaging_capabilities(
+        self, client_with_user: tuple[Client, User], settings
+    ):
+        settings.MESSAGING_ENABLED = True
         client, participant = client_with_user
         keeper = KeeperProfileFactory().user
         session = SessionFactory(space__author=keeper)
@@ -224,7 +227,8 @@ class TestMobileApiSpaces:
         assert response.json()["can_message_participants"] is False
         assert "can_view_participants" not in response.json()
 
-    def test_temporary_room_keeper_cannot_manage_session_audience(self, client: Client):
+    def test_temporary_room_keeper_cannot_manage_session_audience(self, client: Client, settings):
+        settings.MESSAGING_ENABLED = True
         keeper = KeeperProfileFactory().user
         live_keeper = KeeperProfileFactory().user
         session = SessionFactory(space__author=keeper)
@@ -240,7 +244,8 @@ class TestMobileApiSpaces:
         assert data["can_message_participants"] is False
         assert "can_view_participants" not in data
 
-    def test_keeper_can_manage_session_audience(self, client: Client):
+    def test_keeper_can_manage_session_audience(self, client: Client, settings):
+        settings.MESSAGING_ENABLED = True
         keeper = KeeperProfileFactory().user
         session = SessionFactory(space__author=keeper)
         client.force_login(keeper)
@@ -1645,8 +1650,8 @@ class TestMobileApiSpaces:
         assert not second.attendees.filter(pk=user.pk).exists()
         assert non_conflicting.attendees.filter(pk=user.pk).exists()
         assert event.attendees.filter(pk=user.pk).exists()
-        # One additional removal adds the membership lock and its verification queries.
-        assert len(two_conflict_queries) == len(single_conflict_queries) + 8
+        # One extra removal adds only the M2M select/delete and its audit select/insert.
+        assert len(two_conflict_queries) == len(single_conflict_queries) + 4
 
     def test_rsvp_resolve_conflicts_returns_fresh_409_for_unsubmitted_conflict(
         self, client_with_user: tuple[Client, User]

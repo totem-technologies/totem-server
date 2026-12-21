@@ -8,6 +8,15 @@ from totem.users.tests.factories import KeeperProfileFactory, UserFactory
 
 @pytest.mark.django_db
 class TestMessagingModels:
+    def test_conversation_tracks_each_members_last_read_timestamp(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+
+        assert conversation.keeper_last_read_at is None
+        assert conversation.participant_last_read_at is None
+
     def test_conversation_is_unique_unordered_pair_and_not_self(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
