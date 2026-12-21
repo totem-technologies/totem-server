@@ -325,6 +325,29 @@ class TestMessagingAPI:
 
         assert send.status_code == 422
 
+    def test_history_and_inbox_hide_context_after_session_cancellation(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        still_eligible = SessionFactory(space__author=keeper)
+        still_eligible.attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        message = Message.objects.create(conversation=conversation, sender=keeper, text="Context", session=session)
+        client = Client()
+        client.force_login(participant)
+        history_url = url("messages_history", conversation_id=str(conversation.public_id))
+
+        assert client.get(history_url).json()["items"][0]["session_slug"] == session.slug
+        session.cancelled = True
+        session.save(update_fields=["cancelled"])
+
+        inbox = client.get(url("messages_conversations"))
+        history = client.get(history_url)
+        assert inbox.json()["items"][0]["last_message"]["session_slug"] is None
+        assert history.json()["items"][0]["session_slug"] is None
+        assert history.json()["items"][0]["text"] == message.text
+
     def test_history_and_inbox_hide_context_after_session_reassignment(self):
         keeper = KeeperProfileFactory().user
         new_keeper = KeeperProfileFactory().user
@@ -348,6 +371,116 @@ class TestMessagingAPI:
         assert inbox.json()["items"][0]["last_message"]["session_slug"] is None
         assert history.json()["items"][0]["session_slug"] is None
         assert history.json()["items"][0]["text"] == message.text
+
+    def test_message_edit_and_delete_are_limited_to_original_sender_and_conversation_members(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        outsider = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        message = Message.objects.create(conversation=conversation, sender=participant, text="original")
+        keeper_client = Client()
+        keeper_client.force_login(keeper)
+        participant_client = Client()
+        participant_client.force_login(participant)
+        outsider_client = Client()
+        outsider_client.force_login(outsider)
+        edit_url = url("messages_edit", conversation_id=str(conversation.public_id), message_id=str(message.public_id))
+        delete_url = url(
+            "messages_delete", conversation_id=str(conversation.public_id), message_id=str(message.public_id)
+        )
+
+        assert keeper_client.patch(edit_url, {"text": "changed"}, content_type="application/json").status_code == 404
+        assert keeper_client.delete(delete_url).status_code == 404
+        assert outsider_client.patch(edit_url, {"text": "changed"}, content_type="application/json").status_code == 404
+        assert outsider_client.delete(delete_url).status_code == 404
+        edited = participant_client.patch(edit_url, {"text": "changed"}, content_type="application/json")
+        assert edited.status_code == 200
+        assert edited.json()["text"] == "changed"
+        assert edited.json()["edited_at"] is not None
+        assert participant_client.delete(delete_url).status_code == 200
+
+    def test_deleted_messages_are_redacted_in_history_and_inbox(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        message = Message.objects.create(conversation=conversation, sender=participant, text="secret")
+        sender_client = Client()
+        sender_client.force_login(participant)
+        reader_client = Client()
+        reader_client.force_login(keeper)
+        delete_url = url(
+            "messages_delete", conversation_id=str(conversation.public_id), message_id=str(message.public_id)
+        )
+
+        deleted = sender_client.delete(delete_url)
+        retry = sender_client.post(
+            url("messages_send", conversation_id=str(conversation.public_id)),
+            {"text": "secret", "client_message_id": str(message.client_message_id)},
+            content_type="application/json",
+        )
+        history = reader_client.get(url("messages_history", conversation_id=str(conversation.public_id)))
+        inbox = reader_client.get(url("messages_conversations"))
+
+        assert deleted.status_code == 200
+        assert retry.status_code == 200
+        assert retry.json()["text"] is None
+        assert history.json()["items"][0]["text"] is None
+        assert inbox.json()["items"][0]["last_message"]["text"] is None
+        assert history.json()["items"][0]["session_slug"] is None
+
+    def test_relationship_revocation_hides_existing_conversation_and_history(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        Message.objects.create(conversation=conversation, sender=participant, text="history")
+        session.attendees.remove(participant)
+        client = Client()
+        client.force_login(participant)
+
+        inbox = client.get(url("messages_conversations"))
+        history = client.get(url("messages_history", conversation_id=str(conversation.public_id)))
+
+        assert inbox.status_code == 200
+        assert inbox.json()["items"] == []
+        assert history.status_code == 404
+
+    def test_deleted_peer_and_sender_are_serialized_as_unknown_or_null(self):
+        participant = UserFactory()
+        conversation = Conversation.objects.create(keeper=None, participant=participant)
+        Message.objects.create(conversation=conversation, sender=None, text="retained")
+        client = Client()
+        client.force_login(participant)
+
+        inbox = client.get(url("messages_conversations"))
+        history = client.get(url("messages_history", conversation_id=str(conversation.public_id)))
+
+        assert inbox.status_code == history.status_code == 200
+        assert inbox.json()["items"][0]["peer"]["name"] == "Unknown User"
+        assert inbox.json()["items"][0]["peer"]["slug"] is None
+        assert inbox.json()["items"][0]["can_send"] is False
+        assert history.json()["items"][0]["sender_id"] is None
+        assert history.json()["items"][0]["text"] == "retained"
+
+    def test_message_edit_requires_nonblank_text(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        message = Message.objects.create(conversation=conversation, sender=participant, text="original")
+        client = Client()
+        client.force_login(participant)
+        endpoint = url("messages_edit", conversation_id=str(conversation.public_id), message_id=str(message.public_id))
+
+        response = client.patch(endpoint, {"text": "   "}, content_type="application/json")
+
+        assert response.status_code == 422
 
     def test_recipient_querysets_use_ninja_limit_offset_pagination(self):
         keeper = KeeperProfileFactory().user

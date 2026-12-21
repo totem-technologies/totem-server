@@ -17,6 +17,7 @@ from .schemas import (
     ConversationCreateSchema,
     ConversationPageSchema,
     ConversationSummarySchema,
+    EditMessageSchema,
     MessagePageSchema,
     MessageSchema,
     MessagingErrorSchema,
@@ -31,8 +32,10 @@ from .services import (
     authorized_message_session_contexts,
     can_manage_session_audience,
     can_send_conversation,
-    can_view_conversation,
     conversation_inbox_queryset,
+    delete_message,
+    edit_message,
+    eligible_peer_ids,
     eligible_session_participants,
     mark_read,
     send_message,
@@ -64,30 +67,32 @@ def _user(request: HttpRequest) -> User:
     return user
 
 
-def _conversation_by_id(conversation_id: str) -> Conversation:
+def _authorized_conversation(user: User, conversation_id: str) -> Conversation:
     try:
         public_id = UUID(conversation_id)
     except (TypeError, ValueError):
         raise Http404 from None
-    return get_object_or_404(
-        Conversation.objects.select_related("keeper", "participant"),
-        public_id=public_id,
-    )
+    return get_object_or_404(conversation_inbox_queryset(user), public_id=public_id)
 
 
 def _message(message: Message, *, session_context_valid: bool = False) -> dict[str, object]:
+    deleted = message.deleted_at is not None
     return {
         "id": str(message.public_id),
         "conversation_id": str(message.conversation.public_id),
-        "sender_id": message.sender.slug,
-        "text": message.text,
+        "sender_id": message.sender.slug if message.sender else None,
+        "text": None if deleted else message.text,
         "sent_at": message.date_created,
+        "edited_at": getattr(message, "edited_at", None),
+        "deleted_at": message.deleted_at,
         "client_message_id": message.client_message_id,
-        "session_slug": message.session.slug if message.session_id and session_context_valid else None,
+        "session_slug": message.session.slug if not deleted and message.session_id and session_context_valid else None,
     }
 
 
-def _public_user(user: User):
+def _public_user(user: User | None):
+    if user is None:
+        return {"name": "Unknown User", "slug": None, "profile_avatar_seed": None, "profile_image": None}
     return {
         "name": user.name,
         "slug": user.slug,
@@ -113,12 +118,9 @@ def _summary(
         latest_activity_at=latest.date_created if latest else None,
         is_unread=getattr(conversation, "_is_unread", False),
         can_send=(
-            eligibility_authorized
-            or can_send_conversation(
-                user,
-                conversation,
-                relationship_is_eligible=True,
-            )
+            conversation.keeper_id is not None
+            and conversation.participant_id is not None
+            and (eligibility_authorized or can_send_conversation(user, conversation))
         ),
     )
 
@@ -152,11 +154,12 @@ def list_conversations(
         )
     }
     messages = [message for message in latest.values()]
-    authorized_contexts = authorized_message_session_contexts(messages)
+    authorized_contexts = authorized_message_session_contexts(messages, user)
     for row in rows:
         row._latest = latest.get(row._latest_id)
         row._has_messages = True
         row._session_context_valid = row._latest_id in authorized_contexts
+    eligible_peers = eligible_peer_ids(user)
     return ConversationPageSchema(
         count=paginator.count,
         total_unread_count=total_unread_count,
@@ -164,7 +167,8 @@ def list_conversations(
             _summary(
                 row,
                 user,
-                eligibility_authorized=True,
+                eligibility_authorized=(row.participant_id if row.keeper_id == user.pk else row.keeper_id)
+                in eligible_peers,
             )
             for row in rows
         ],
@@ -193,7 +197,9 @@ def create_conversation(request: HttpRequest, payload: ConversationCreateSchema)
     )
     conversation._latest = latest
     conversation._has_messages = latest is not None
-    conversation._session_context_valid = bool(latest and latest.pk in authorized_message_session_contexts([latest]))
+    conversation._session_context_valid = bool(
+        latest and latest.pk in authorized_message_session_contexts([latest], user)
+    )
     return _summary(conversation, user)
 
 
@@ -205,17 +211,16 @@ def create_conversation(request: HttpRequest, payload: ConversationCreateSchema)
 )
 def get_conversation(request: HttpRequest, conversation_id: str):
     user = _user(request)
-    conversation = _conversation_by_id(conversation_id)
-    if not can_view_conversation(user, conversation):
-        raise Http404
-    conversation = conversation_inbox_queryset(user).get(pk=conversation.pk)
+    conversation = _authorized_conversation(user, conversation_id)
     latest = (
         conversation.messages.select_related("sender", "conversation__keeper", "conversation__participant", "session")
         .order_by("-date_created", "-pk")
         .first()
     )
     conversation._latest = latest
-    conversation._session_context_valid = bool(latest and latest.pk in authorized_message_session_contexts([latest]))
+    conversation._session_context_valid = bool(
+        latest and latest.pk in authorized_message_session_contexts([latest], user)
+    )
     return _summary(conversation, user)
 
 
@@ -232,16 +237,14 @@ def get_messages(
     per_page: int = Query(20, ge=1, le=50),
 ):
     user = _user(request)
-    conversation = _conversation_by_id(conversation_id)
-    if not can_view_conversation(user, conversation):
-        raise Http404
+    conversation = _authorized_conversation(user, conversation_id)
     messages = conversation.messages.select_related(
         "sender", "conversation__keeper", "conversation__participant", "session"
     ).order_by("-date_created", "-pk")
     paginator = Paginator(messages, per_page)
     page_messages = list(paginator.get_page(page).object_list)
     count = paginator.count
-    authorized_contexts = authorized_message_session_contexts(page_messages)
+    authorized_contexts = authorized_message_session_contexts(page_messages, user)
     return MessagePageSchema(
         count=count,
         items=[_message(message, session_context_valid=message.pk in authorized_contexts) for message in page_messages],
@@ -255,9 +258,10 @@ def get_messages(
     operation_id="messages_send",
 )
 def post_message(request: HttpRequest, conversation_id: str, payload: SendMessageSchema):
+    user = _user(request)
     try:
         message, created = send_message(
-            _user(request),
+            user,
             conversation_id,
             payload.text,
             payload.client_message_id,
@@ -272,8 +276,43 @@ def post_message(request: HttpRequest, conversation_id: str, payload: SendMessag
     message = Message.objects.select_related(
         "conversation__keeper", "conversation__participant", "sender", "session"
     ).get(pk=message.pk)
-    authorized = message.pk in authorized_message_session_contexts([message])
+    authorized = message.pk in authorized_message_session_contexts([message], user)
     return Status(201 if created else 200, _message(message, session_context_valid=authorized))
+
+
+@router.patch(
+    "/conversations/{conversation_id}/messages/{message_id}",
+    response={**ERROR, 200: MessageSchema},
+    url_name="messages_edit",
+    operation_id="messages_edit",
+)
+def patch_message(request: HttpRequest, conversation_id: str, message_id: str, payload: EditMessageSchema):
+    user = _user(request)
+    try:
+        message, _ = edit_message(user, conversation_id, message_id, payload.text)
+    except MessagingError as error:
+        if str(error) in {"invalid_message", "invalid_message_text"}:
+            raise HttpError(422, str(error)) from error
+        raise Http404 from error
+    message = Message.objects.select_related("conversation", "sender", "session").get(pk=message.pk)
+    authorized = message.pk in authorized_message_session_contexts([message], user)
+    return _message(message, session_context_valid=authorized)
+
+
+@router.delete(
+    "/conversations/{conversation_id}/messages/{message_id}",
+    response={**ERROR, 200: MessageSchema},
+    url_name="messages_delete",
+    operation_id="messages_delete",
+)
+def remove_message(request: HttpRequest, conversation_id: str, message_id: str):
+    user = _user(request)
+    try:
+        message, _ = delete_message(user, conversation_id, message_id)
+    except MessagingError as error:
+        raise Http404 from error
+    message = Message.objects.select_related("conversation", "sender", "session").get(pk=message.pk)
+    return _message(message)
 
 
 @router.post(
@@ -284,9 +323,6 @@ def post_message(request: HttpRequest, conversation_id: str, payload: SendMessag
 )
 def post_read(request: HttpRequest, conversation_id: str):
     user = _user(request)
-    conversation = _conversation_by_id(conversation_id)
-    if not can_view_conversation(user, conversation):
-        raise Http404
     try:
         mark_read(user, conversation_id)
     except MessagingError:

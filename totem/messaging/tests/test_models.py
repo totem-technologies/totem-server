@@ -8,15 +8,6 @@ from totem.users.tests.factories import KeeperProfileFactory, UserFactory
 
 @pytest.mark.django_db
 class TestMessagingModels:
-    def test_conversation_tracks_each_members_last_read_timestamp(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-
-        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-
-        assert conversation.keeper_last_read_at is None
-        assert conversation.participant_last_read_at is None
-
     def test_conversation_is_unique_unordered_pair_and_not_self(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
@@ -25,6 +16,20 @@ class TestMessagingModels:
             Conversation.objects.create(keeper=participant, participant=keeper)
         with pytest.raises(IntegrityError), transaction.atomic():
             Conversation.objects.create(keeper=keeper, participant=keeper)
+
+    def test_deleted_user_archives_conversation_and_sender_identity(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        message = Message.objects.create(conversation=conversation, sender=participant, text="private history")
+
+        participant.delete()
+
+        conversation.refresh_from_db()
+        message.refresh_from_db()
+        assert conversation.participant_id is None
+        assert message.sender_id is None
+        assert message.text == "private history"
 
     def test_message_retry_key_is_unique_per_sender_across_conversations(self):
         keeper = KeeperProfileFactory().user

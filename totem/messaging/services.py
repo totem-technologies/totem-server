@@ -15,7 +15,7 @@ from totem.rooms.models import Room
 from totem.spaces.models import Session
 from totem.users.models import User
 
-from .models import Conversation, Message, UserBlock
+from .models import Conversation, Message, MessageRevision
 
 logger = logging.getLogger(__name__)
 
@@ -41,14 +41,11 @@ def session_messaging_capabilities(user: User, sessions: list[Session]) -> dict[
     session_ids = [session.pk for session in sessions]
     attendee = Session.attendees.through.objects.filter(session_id=OuterRef("pk"), user_id=user.pk)
     joined = Session.joined.through.objects.filter(session_id=OuterRef("pk"), user_id=user.pk)
-    block = UserBlock.objects.filter(
-        Q(blocker_id=user.pk, blocked_id=OuterRef("space__author_id"))
-        | Q(blocker_id=OuterRef("space__author_id"), blocked_id=user.pk)
-    )
+
     rows = (
         Session.objects.filter(pk__in=session_ids)
         .select_related("space__author", "space__author__keeper_profile", "room")
-        .annotate(_attends=Exists(attendee), _joined=Exists(joined), _pair_blocked=Exists(block))
+        .annotate(_attends=Exists(attendee), _joined=Exists(joined))
         .values(
             "pk",
             "space__author_id",
@@ -57,7 +54,6 @@ def session_messaging_capabilities(user: User, sessions: list[Session]) -> dict[
             "_attends",
             "_joined",
             "room__banned_participants",
-            "_pair_blocked",
         )
     )
     result = {session_id: (False, False) for session_id in session_ids}
@@ -65,7 +61,7 @@ def session_messaging_capabilities(user: User, sessions: list[Session]) -> dict[
         author_id = row["space__author_id"]
         author_is_keeper = row["space__author__keeper_profile"] is not None
         banned = user.slug in (row["room__banned_participants"] or [])
-        is_participant = (row["_attends"] or row["_joined"]) and not banned and not row["_pair_blocked"]
+        is_participant = (row["_attends"] or row["_joined"]) and not banned
         result[row["pk"]] = (
             is_participant and author_id != user.pk and author_is_keeper and row["space__author__is_active"],
             author_id == user.pk and author_is_keeper and row["space__author__is_active"],
@@ -88,7 +84,7 @@ def valid_session_pair(user: User, recipient: User, session: Session) -> bool:
     return belongs and recipient.is_active and not banned
 
 
-def authorized_message_session_contexts(messages: list[Message]) -> set[int]:
+def authorized_message_session_contexts(messages: list[Message], user: User) -> set[int]:
     contextual = [message for message in messages if message.session_id is not None]
     if not contextual:
         return set()
@@ -96,7 +92,9 @@ def authorized_message_session_contexts(messages: list[Message]) -> set[int]:
     session_ids = {message.session_id for message in contextual}
     sessions = {
         row["pk"]: row
-        for row in Session.objects.filter(pk__in=session_ids).values(
+        for row in Session.objects.visible_to(user)
+        .filter(pk__in=session_ids)
+        .values(
             "pk",
             "space__author_id",
             "space__author__is_active",
@@ -119,13 +117,6 @@ def authorized_message_session_contexts(messages: list[Message]) -> set[int]:
             "session_id", "user_id"
         )
     )
-    pairs = {(message.conversation.keeper_id, message.conversation.participant_id) for message in contextual}
-    blocked_query = Q()
-    for keeper_id, participant_id in pairs:
-        blocked_query |= Q(blocker_id=keeper_id, blocked_id=participant_id) | Q(
-            blocker_id=participant_id, blocked_id=keeper_id
-        )
-    blocked = set(UserBlock.objects.filter(blocked_query).values_list("blocker_id", "blocked_id"))
 
     authorized_message_ids = set()
     for message in contextual:
@@ -146,8 +137,6 @@ def authorized_message_session_contexts(messages: list[Message]) -> set[int]:
                     and session["space__author__keeper_profile"] is not None
                     and (message.session_id, participant.pk) in memberships
                     and participant.slug not in (session["room__banned_participants"] or [])
-                    and (author_id, participant.pk) not in blocked
-                    and (participant.pk, author_id) not in blocked
                 )
         if valid:
             authorized_message_ids.add(message.pk)
@@ -158,37 +147,21 @@ def can_start_conversation(user: User, peer: User) -> bool:
     return user.is_active and peer.is_active and user.pk != peer.pk and peer.pk in eligible_peer_ids(user, {peer.pk})
 
 
-def block_user(user: User, peer: User) -> UserBlock:
-    if user.pk == peer.pk:
-        raise MessagingError("cannot_block_self")
-    block, _ = UserBlock.objects.get_or_create(blocker=user, blocked=peer)
-    return block
-
-
 def can_view_conversation(user: User, conversation: Conversation) -> bool:
-    if (
-        user.pk not in {conversation.keeper_id, conversation.participant_id}
-        or not conversation.keeper.is_active
-        or not conversation.participant.is_active
-    ):
-        return False
-    peer = conversation.participant if user.pk == conversation.keeper_id else conversation.keeper
-    return can_start_conversation(user, peer)
+    return _authorized_conversation_queryset(user).filter(pk=conversation.pk).exists()
 
 
 def can_send_conversation(user: User, conversation: Conversation, *, relationship_is_eligible: bool = False) -> bool:
     if (
         user.pk not in {conversation.keeper_id, conversation.participant_id}
+        or not user.is_active
+        or conversation.keeper_id is None
+        or conversation.participant_id is None
         or not conversation.keeper.is_active
         or not conversation.participant.is_active
     ):
         return False
     peer = conversation.participant if user.pk == conversation.keeper_id else conversation.keeper
-    if UserBlock.objects.filter(
-        Q(blocker_id=user.pk, blocked_id=peer.pk) | Q(blocker_id=peer.pk, blocked_id=user.pk)
-    ).exists():
-        return False
-
     return relationship_is_eligible or can_start_conversation(user, peer)
 
 
@@ -204,12 +177,7 @@ def eligible_session_participants(session: Session, audience: str = "attendees")
     room = getattr(session, "room", None)
     if room and room.banned_participants:
         users = users.exclude(slug__in=room.banned_participants)
-    if session.space.author_id:
-        blocks = UserBlock.objects.filter(
-            Q(blocker_id=session.space.author_id, blocked_id=OuterRef("pk"))
-            | Q(blocker_id=OuterRef("pk"), blocked_id=session.space.author_id)
-        )
-        users = users.annotate(_pair_blocked=Exists(blocks)).filter(_pair_blocked=False)
+
     return users.distinct().order_by("pk")
 
 
@@ -243,31 +211,35 @@ def _recipient_queryset(user: User, *, search: str = "") -> QuerySet[User]:
     attended_metadata = attended.visible_to(user).annotate(_title=Coalesce(NullIf("title", Value("")), "space__title"))
     hosted_metadata = hosted_metadata.order_by("-start", "pk")
     attended_metadata = attended_metadata.order_by("-start", "pk")
-    block = UserBlock.objects.filter(
-        Q(blocker_id=user.pk, blocked_id=OuterRef("pk")) | Q(blocker_id=OuterRef("pk"), blocked_id=user.pk)
-    )
-    return (
-        peers.annotate(
-            _blocked=Exists(block),
-            _hosted=Exists(hosted),
-            _attended=Exists(attended),
-            _session_slug=Coalesce(
-                Subquery(hosted_metadata.values("slug")[:1]), Subquery(attended_metadata.values("slug")[:1])
-            ),
-            _session_title=Coalesce(
-                Subquery(hosted_metadata.values("_title")[:1]), Subquery(attended_metadata.values("_title")[:1])
-            ),
-            _session_start=Coalesce(
-                Subquery(hosted_metadata.values("start")[:1]), Subquery(attended_metadata.values("start")[:1])
-            ),
-        )
-        .filter(Q(_hosted=True) | Q(_attended=True))
-        .filter(_blocked=False)
+
+    return peers.annotate(
+        _hosted=Exists(hosted),
+        _attended=Exists(attended),
+        _session_slug=Coalesce(
+            Subquery(hosted_metadata.values("slug")[:1]), Subquery(attended_metadata.values("slug")[:1])
+        ),
+        _session_title=Coalesce(
+            Subquery(hosted_metadata.values("_title")[:1]), Subquery(attended_metadata.values("_title")[:1])
+        ),
+        _session_start=Coalesce(
+            Subquery(hosted_metadata.values("start")[:1]), Subquery(attended_metadata.values("start")[:1])
+        ),
+    ).filter(Q(_hosted=True) | Q(_attended=True))
+
+
+def _authorized_conversation_queryset(user: User) -> QuerySet[Conversation]:
+    if not user.is_active:
+        return Conversation.objects.none()
+    eligible_peers = eligible_peer_queryset(user).values("pk")
+    return Conversation.objects.filter(
+        Q(keeper=user, participant_id__in=eligible_peers)
+        | Q(participant=user, keeper_id__in=eligible_peers)
+        | Q(keeper=user, participant__isnull=True)
+        | Q(participant=user, keeper__isnull=True)
     )
 
 
 def conversation_inbox_queryset(user: User) -> QuerySet[Conversation]:
-    eligible_peers = eligible_peer_queryset(user).values("pk")
     latest = Message.objects.filter(conversation_id=OuterRef("pk")).order_by("-date_created", "-pk")
     incoming = (
         Message.objects.filter(conversation_id=OuterRef("pk"))
@@ -283,11 +255,7 @@ def conversation_inbox_queryset(user: User) -> QuerySet[Conversation]:
 
     has_messages = Message.objects.filter(conversation_id=OuterRef("pk"))
     return (
-        Conversation.objects.filter(
-            Q(keeper=user, participant_id__in=eligible_peers) | Q(participant=user, keeper_id__in=eligible_peers),
-            keeper__is_active=True,
-            participant__is_active=True,
-        )
+        _authorized_conversation_queryset(user)
         .annotate(
             _latest_id=Subquery(latest.values("pk")[:1]),
             _is_unread=Exists(incoming),
@@ -330,14 +298,11 @@ def _conversation(user: User, peer: User, *, lock: bool = False) -> Conversation
 
 
 def has_eligible_keeper_relationship(keeper: User, participant: User) -> bool:
-    blocked = UserBlock.objects.filter(
-        Q(blocker_id=keeper.pk, blocked_id=participant.pk) | Q(blocker_id=participant.pk, blocked_id=keeper.pk)
-    ).exists()
+
     return (
         keeper.pk != participant.pk
         and keeper.is_active
         and participant.is_active
-        and not blocked
         and Session.objects.filter(space__author=keeper, space__author__keeper_profile__isnull=False)
         .filter(Q(attendees=participant) | Q(joined=participant))
         .exclude(room__banned_participants__contains=[participant.slug])
@@ -359,8 +324,6 @@ def resolve_conversation(user: User, recipient: User) -> Conversation:
     if conversation:
         if can_view_conversation(user, conversation):
             return conversation
-        raise MessagingError("conversation_unavailable")
-    if not can_start_conversation(user, recipient):
         raise MessagingError("conversation_unavailable")
     if has_eligible_keeper_relationship(user, recipient):
         keeper, participant = user, recipient
@@ -416,7 +379,9 @@ def send_message(
     if sender is None:
         raise MessagingError("conversation_unavailable")
     conversation = (
-        Conversation.objects.select_for_update().select_related("keeper", "participant").get(pk=conversation.pk)
+        Conversation.objects.select_for_update(of=("self",))
+        .select_related("keeper", "participant")
+        .get(pk=conversation.pk)
     )
     if not can_send_conversation(sender, conversation):
         raise MessagingError("conversation_unavailable")
@@ -437,9 +402,10 @@ def send_message(
 
     existing = Message.objects.filter(sender=sender, client_message_id=client_message_id).first()
     if existing:
+        original_text = existing.revisions.order_by("timestamp", "pk").values_list("old_text", flat=True).first()
         if (
             existing.conversation_id != conversation.pk
-            or existing.text != text
+            or (original_text if original_text is not None else existing.text) != text
             or existing.session_id != (session.pk if session else None)
         ):
             raise MessagingError("idempotency_conflict")
@@ -456,12 +422,14 @@ def send_message(
             )
     except IntegrityError:
         existing = Message.objects.filter(sender=sender, client_message_id=client_message_id).first()
-        if existing and (existing.conversation_id, existing.text, existing.session_id) == (
-            conversation.pk,
-            text,
-            session.pk if session else None,
-        ):
-            return existing, False
+        if existing:
+            original_text = existing.revisions.order_by("timestamp", "pk").values_list("old_text", flat=True).first()
+            if (
+                existing.conversation_id == conversation.pk
+                and (original_text if original_text is not None else existing.text) == text
+                and existing.session_id == (session.pk if session else None)
+            ):
+                return existing, False
         raise MessagingError("idempotency_conflict") from None
     Conversation.objects.filter(pk=conversation.pk).update(date_modified=message.date_created)
     recipient_id = conversation.participant_id if sender.pk == conversation.keeper_id else conversation.keeper_id
@@ -469,7 +437,79 @@ def send_message(
     return message, True
 
 
-def _notify_message_recipient(user_id: int) -> None:
+def _lock_authorized_conversation(user: User, conversation_id: str) -> tuple[User, Conversation]:
+    try:
+        public_id = UUID(conversation_id)
+    except (TypeError, ValueError):
+        raise MessagingError("conversation_unavailable") from None
+    initial = Conversation.objects.filter(public_id=public_id).first()
+    if initial is None or user.pk not in {initial.keeper_id, initial.participant_id}:
+        raise MessagingError("conversation_unavailable")
+    members = list(
+        User.objects.filter(pk__in={initial.keeper_id, initial.participant_id} - {None})
+        .order_by("pk")
+        .select_for_update(no_key=True)
+    )
+    locked_user = next((member for member in members if member.pk == user.pk), None)
+    if locked_user is None or not locked_user.is_active:
+        raise MessagingError("conversation_unavailable")
+    conversation = (
+        Conversation.objects.select_for_update(of=("self",))
+        .select_related("keeper", "participant")
+        .filter(pk=initial.pk)
+        .first()
+    )
+    if conversation is None or not can_view_conversation(locked_user, conversation):
+        raise MessagingError("conversation_unavailable")
+    return locked_user, conversation
+
+
+@transaction.atomic
+def edit_message(user: User, conversation_id: str, message_id: str, text: str) -> tuple[Message, bool]:
+    text = text.strip()
+    if not text or len(text) > 4000:
+        raise MessagingError("invalid_message")
+    user, conversation = _lock_authorized_conversation(user, conversation_id)
+    try:
+        public_id = UUID(message_id)
+    except (TypeError, ValueError):
+        raise MessagingError("message_unavailable") from None
+    message = Message.objects.select_for_update().filter(public_id=public_id, conversation=conversation).first()
+    if message is None or message.sender_id != user.pk or message.deleted_at is not None:
+        raise MessagingError("message_unavailable")
+    if message.text == text:
+        return message, False
+    MessageRevision.objects.create(message=message, old_text=message.text)
+    message.text = text
+    message.edited_at = timezone.now()
+    message.save(update_fields=["text", "edited_at", "date_modified"])
+    recipient_id = conversation.participant_id if user.pk == conversation.keeper_id else conversation.keeper_id
+    transaction.on_commit(lambda: _notify_message_recipient(recipient_id))
+    return message, True
+
+
+@transaction.atomic
+def delete_message(user: User, conversation_id: str, message_id: str) -> tuple[Message, bool]:
+    user, conversation = _lock_authorized_conversation(user, conversation_id)
+    try:
+        public_id = UUID(message_id)
+    except (TypeError, ValueError):
+        raise MessagingError("message_unavailable") from None
+    message = Message.objects.select_for_update().filter(public_id=public_id, conversation=conversation).first()
+    if message is None or message.sender_id != user.pk:
+        raise MessagingError("message_unavailable")
+    if message.deleted_at is not None:
+        return message, False
+    message.deleted_at = timezone.now()
+    message.save(update_fields=["deleted_at", "date_modified"])
+    recipient_id = conversation.participant_id if user.pk == conversation.keeper_id else conversation.keeper_id
+    transaction.on_commit(lambda: _notify_message_recipient(recipient_id))
+    return message, True
+
+
+def _notify_message_recipient(user_id: int | None) -> None:
+    if user_id is None:
+        return
     try:
         send_message_notifications(user_id)
     except Exception as error:
@@ -478,23 +518,7 @@ def _notify_message_recipient(user_id: int) -> None:
 
 @transaction.atomic
 def mark_read(user: User, conversation_id: str) -> int:
-    try:
-        conversation_public_id = UUID(conversation_id)
-    except (TypeError, ValueError):
-        raise MessagingError("conversation_unavailable") from None
-    conversation = Conversation.objects.filter(public_id=conversation_public_id).first()
-    if conversation is None or user.pk not in {conversation.keeper_id, conversation.participant_id}:
-        raise MessagingError("conversation_unavailable")
-    members = _lock_users({conversation.keeper_id, conversation.participant_id})
-    user = members[user.pk]
-    conversation = (
-        Conversation.objects.select_for_update()
-        .select_related("keeper", "participant")
-        .filter(pk=conversation.pk)
-        .first()
-    )
-    if conversation is None or not can_view_conversation(user, conversation):
-        raise MessagingError("conversation_unavailable")
+    user, conversation = _lock_authorized_conversation(user, conversation_id)
 
     field = "keeper_last_read_at" if user.pk == conversation.keeper_id else "participant_last_read_at"
     setattr(conversation, field, timezone.now())

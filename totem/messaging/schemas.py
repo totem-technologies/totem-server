@@ -12,39 +12,13 @@ class MessagingErrorSchema(Schema):
 class MessageSchema(Schema):
     id: str
     conversation_id: str
-    sender_id: str
-    text: str
+    sender_id: str | None
+    text: str | None
     sent_at: datetime
+    edited_at: datetime | None = None
+    deleted_at: datetime | None = None
     client_message_id: UUID
     session_slug: str | None = None
-
-    @staticmethod
-    def resolve_id(obj: Any) -> str:
-        if hasattr(obj, "public_id"):
-            return str(obj.public_id)
-        return obj["id"] if isinstance(obj, dict) else str(obj.id)
-
-    @staticmethod
-    def resolve_conversation_id(obj: Any) -> str:
-        if hasattr(obj, "conversation"):
-            return str(obj.conversation.public_id)
-        return obj["conversation_id"] if isinstance(obj, dict) else str(obj.conversation_id)
-
-    @staticmethod
-    def resolve_sender_id(obj: Any) -> str:
-        if hasattr(obj, "sender"):
-            return obj.sender.slug
-        return obj["sender_id"] if isinstance(obj, dict) else obj.sender_id
-
-    @staticmethod
-    def resolve_sent_at(obj: Any) -> datetime:
-        return (
-            obj.date_created
-            if hasattr(obj, "date_created")
-            else obj["sent_at"]
-            if isinstance(obj, dict)
-            else obj.sent_at
-        )
 
 
 class MessagePageSchema(Schema):
@@ -54,8 +28,8 @@ class MessagePageSchema(Schema):
 
 class PeerSchema(Schema):
     name: str
-    slug: str
-    profile_avatar_seed: UUID
+    slug: str | None
+    profile_avatar_seed: UUID | None
     profile_image: str | None
 
     @staticmethod
@@ -82,6 +56,10 @@ class ConversationPageSchema(Schema):
 
 class ConversationCreateSchema(Schema):
     recipient_slug: str
+
+
+class EditMessageSchema(Schema):
+    text: str = Field(min_length=1, max_length=4000)
 
 
 class SendMessageSchema(Schema):

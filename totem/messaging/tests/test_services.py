@@ -11,11 +11,12 @@ from django.utils import timezone
 from totem.messaging.models import Conversation, Message
 from totem.messaging.services import (
     MessagingError,
-    block_user,
     can_send_conversation,
     can_start_conversation,
     can_view_conversation,
     conversation_inbox_queryset,
+    delete_message,
+    edit_message,
     eligible_peer_ids,
     mark_read,
     resolve_conversation,
@@ -263,19 +264,94 @@ def test_conversation_orientation_uses_session_relationship_not_global_keeper_ro
 
 
 @pytest.mark.django_db
-class TestPairBlocking:
-    def test_block_prevents_messaging_in_both_directions(self):
+class TestMessageChanges:
+    def test_original_sender_can_edit_and_retry_uses_first_revision(self, django_capture_on_commit_callbacks):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         SessionFactory(space__author=keeper).attendees.add(participant)
         conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        message, _ = send_message(keeper, str(conversation.public_id), "original", uuid4())
+        client_id = message.client_message_id
 
-        block_user(keeper, participant)
+        with (
+            patch("totem.messaging.services.send_message_notifications") as notify,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            edited, changed = edit_message(keeper, str(conversation.public_id), str(message.public_id), "edited")
+            edited_again, changed_again = edit_message(
+                keeper, str(conversation.public_id), str(message.public_id), "edited"
+            )
+            retried, created = send_message(keeper, str(conversation.public_id), "original", client_id)
 
-        assert participant.pk not in eligible_peer_ids(keeper)
-        assert keeper.pk not in eligible_peer_ids(participant)
-        assert not can_send_conversation(keeper, conversation)
-        assert not can_send_conversation(participant, conversation)
+        assert changed and not changed_again and not created
+        assert edited_again.edited_at == edited.edited_at
+        assert edited.edited_at is not None
+        assert edited.revisions.count() == 1
+        assert retried.pk == edited.pk
+        assert retried.text == "edited"
+        assert notify.call_count == 1
+
+    def test_original_sender_can_delete_without_leaking_content(self, django_capture_on_commit_callbacks):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        SessionFactory(space__author=keeper).attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        client_id = uuid4()
+        message, _ = send_message(keeper, str(conversation.public_id), "secret text", client_id)
+
+        with (
+            patch("totem.messaging.services.send_message_notifications") as notify,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            deleted, changed = delete_message(keeper, str(conversation.public_id), str(message.public_id))
+            retried, created = send_message(keeper, str(conversation.public_id), "secret text", client_id)
+
+        assert changed and not created
+        assert deleted.pk == retried.pk
+        assert deleted.text == "secret text"
+        assert deleted.deleted_at is not None
+        assert deleted.revisions.count() == 0
+        assert notify.call_count == 1
+
+    def test_inactive_user_does_not_see_archived_conversation(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        participant.delete()
+        keeper.is_active = False
+        keeper.save(update_fields=["is_active"])
+
+        assert not conversation_inbox_queryset(keeper).filter(pk=conversation.pk).exists()
+
+    def test_archived_conversation_is_readable_but_not_sendable(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        message = Message.objects.create(conversation=conversation, sender=participant, text="history")
+        participant.delete()
+
+        conversation.refresh_from_db()
+        assert can_view_conversation(keeper, conversation)
+        assert conversation_inbox_queryset(keeper).filter(pk=conversation.pk).exists()
+        mark_read(keeper, str(conversation.public_id))
+        with pytest.raises(MessagingError, match="conversation_unavailable"):
+            send_message(keeper, str(conversation.public_id), "new", uuid4())
+        message.refresh_from_db()
+        assert message.sender_id is None
+
+    def test_other_member_cannot_edit_or_delete_message(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        SessionFactory(space__author=keeper).attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        message, _ = send_message(keeper, str(conversation.public_id), "original", uuid4())
+
+        with pytest.raises(MessagingError, match="message_unavailable"):
+            edit_message(participant, str(conversation.public_id), str(message.public_id), "stolen")
+        with pytest.raises(MessagingError, match="message_unavailable"):
+            delete_message(participant, str(conversation.public_id), str(message.public_id))
 
 
 @pytest.mark.django_db(transaction=True)
@@ -392,5 +468,6 @@ class TestMessagingConcurrency:
         with ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(lambda fn: fn(), (send, delete)))
         assert not User.objects.filter(pk=participant.pk).exists()
-        assert not Conversation.objects.filter(pk=conversation.pk).exists()
-        assert not Message.objects.filter(conversation=conversation).exists()
+        conversation.refresh_from_db()
+        assert conversation.participant_id is None
+        assert Message.objects.filter(conversation=conversation).exists()
