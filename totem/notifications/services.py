@@ -8,7 +8,7 @@ import firebase_admin
 from django.conf import settings
 from django.db.models import Q, QuerySet
 from django.utils import timezone
-from firebase_admin import credentials, exceptions, messaging
+from firebase_admin import credentials, messaging
 
 from totem.notifications.models import FCMDevice
 from totem.notifications.schemas import MessageNotificationPayload, SessionNotificationPayload
@@ -17,14 +17,10 @@ from totem.users.models import User
 logger = logging.getLogger(__name__)
 NotificationPayload: TypeAlias = SessionNotificationPayload | MessageNotificationPayload
 DeviceIdentity: TypeAlias = tuple[int, int, str, datetime]
-MAX_FCM_BATCH_SIZE = 100
 
 
 def initialize_firebase() -> bool:
-    """
-    Initialize Firebase Admin SDK if not already initialized.
-    Uses Firebase's built-in app detection instead of a manual flag.
-    """
+    """Initialize Firebase Admin SDK if it has not already been initialized."""
     try:
         firebase_admin.get_app()
         return True
@@ -50,104 +46,64 @@ def send_notification_to_user(user: User, title: str, body: str, data: Notificat
     return send_notification_to_devices(FCMDevice.objects.filter(user=user), title, body, data)
 
 
+def send_message_notifications(user_id: int) -> bool:
+    """Send the generic message alert to the recipient's active devices."""
+    devices = FCMDevice.objects.filter(user_id=user_id, user__is_active=True)
+    return send_notification_to_devices(
+        devices,
+        "Totem",
+        "You have new messages.",
+        MessageNotificationPayload(type="message_received"),
+    )
+
+
 def send_notification_to_devices(
     devices: QuerySet[FCMDevice], title: str, body: str, data: NotificationPayload | None = None
 ) -> bool:
-    """Send a notification to active devices in the queryset."""
-    return _deliver_notifications(list(devices.filter(active=True)), title, body, data)
+    """Send a notification to the active devices in the queryset."""
+    active_devices = list(devices.filter(active=True).select_related("user"))
+    if not active_devices or not initialize_firebase():
+        return False
 
+    expected = {(device.pk, device.user.pk, device.fid, device.updated_at) for device in active_devices}
+    current = [
+        device
+        for device in FCMDevice.objects.filter(
+            pk__in=[identity[0] for identity in expected], active=True
+        ).select_related("user")
+        if (device.pk, device.user.pk, device.fid, device.updated_at) in expected
+    ]
+    data_payload = data.model_dump(mode="json") if data is not None else {}
+    delivered: list[DeviceIdentity] = []
+    unregistered: list[DeviceIdentity] = []
 
-def send_message_notifications(user_id: int) -> None:
-    """Send one generic alert to a recipient's currently-owned active FIDs."""
-    payload = MessageNotificationPayload(type="message_received")
-    devices = list(FCMDevice.objects.filter(user_id=user_id, user__is_active=True, active=True))
-    if devices:
-        _deliver_notifications(
-            devices,
-            "Totem",
-            "You have new messages.",
-            None,
-            data_by_user_id={user_id: payload},
+    for device in current:
+        identity = (device.pk, device.user.pk, device.fid, device.updated_at)
+        message = messaging.Message(
+            notification=messaging.Notification(title=title, body=body), data=data_payload, fid=device.fid
         )
+        try:
+            messaging.send(message)
+            delivered.append(identity)
+        except messaging.UnregisteredError as error:
+            unregistered.append(identity)
+            logger.info("FCM device marked inactive (%s)", type(error).__name__)
+        except messaging.SenderIdMismatchError:
+            logger.error("FCM sender ID mismatch; check Firebase project credentials")
+        except messaging.ThirdPartyAuthError:
+            logger.error("FCM third-party authentication failed (APNs/Web Push)")
+        except Exception as error:
+            logger.error("Failed to send FCM notification (%s)", type(error).__name__)
+
+    if delivered:
+        _filter_current_devices(delivered).update(last_used=timezone.now())
+    if unregistered:
+        _filter_current_devices(unregistered).update(active=False)
+    return bool(delivered)
 
 
-def _identity_filter(identities: list[DeviceIdentity]) -> QuerySet[FCMDevice]:
+def _filter_current_devices(identities: list[DeviceIdentity]) -> QuerySet[FCMDevice]:
     condition = Q(pk__in=[])
     for device_id, user_id, fid, updated_at in identities:
         condition |= Q(pk=device_id, user_id=user_id, fid=fid, updated_at=updated_at, active=True)
     return FCMDevice.objects.filter(condition)
-
-
-def _deliver_notifications(
-    devices: list[FCMDevice],
-    title: str,
-    body: str,
-    data: NotificationPayload | None,
-    *,
-    data_by_user_id: dict[int, MessageNotificationPayload] | None = None,
-) -> bool:
-    if not devices:
-        return False
-
-    expected = {(device.pk, device.user_id, device.fid, device.updated_at) for device in devices}
-    if not initialize_firebase():
-        return False
-
-    current_devices = FCMDevice.objects.filter(pk__in=[identity[0] for identity in expected], active=True)
-    if data_by_user_id is not None:
-        current_devices = current_devices.filter(user__is_active=True)
-    current = [
-        device for device in current_devices if (device.pk, device.user_id, device.fid, device.updated_at) in expected
-    ]
-    if not current:
-        return False
-
-    messages = []
-    identities: list[DeviceIdentity] = []
-    for device in current:
-        payload = data_by_user_id.get(device.user_id) if data_by_user_id is not None else data
-        messages.append(
-            messaging.Message(
-                notification=messaging.Notification(title=title, body=body),
-                data=payload.model_dump(mode="json") if payload is not None else {},
-                fid=device.fid,
-            )
-        )
-        identities.append((device.pk, device.user_id, device.fid, device.updated_at))
-
-    delivered: list[DeviceIdentity] = []
-    unregistered: list[DeviceIdentity] = []
-    for offset in range(0, len(messages), MAX_FCM_BATCH_SIZE):
-        batch_messages = messages[offset : offset + MAX_FCM_BATCH_SIZE]
-        batch_identities = identities[offset : offset + MAX_FCM_BATCH_SIZE]
-        try:
-            response = messaging.send_each(batch_messages)
-        except exceptions.InvalidArgumentError:
-            logger.warning("Firebase rejected a notification batch; installations remain active")
-            continue
-        except messaging.SenderIdMismatchError:
-            logger.error("FCM sender ID mismatch; check Firebase project credentials")
-            continue
-        except messaging.ThirdPartyAuthError:
-            logger.error("FCM third-party authentication failed (APNs/Web Push)")
-            continue
-        except Exception as error:
-            logger.error("Failed to send FCM notification batch (%s)", type(error).__name__)
-            continue
-
-        for identity, result in zip(batch_identities, response.responses, strict=True):
-            if result.success:
-                delivered.append(identity)
-            elif isinstance(result.exception, messaging.UnregisteredError):
-                unregistered.append(identity)
-            elif isinstance(result.exception, exceptions.InvalidArgumentError):
-                logger.warning("Firebase rejected a notification argument; installation remains active")
-            elif result.exception is not None:
-                logger.error("Failed to send FCM notification (%s)", type(result.exception).__name__)
-
-    if delivered:
-        _identity_filter(delivered).update(last_used=timezone.now())
-    if unregistered:
-        _identity_filter(unregistered).update(active=False)
-
-    return bool(delivered)

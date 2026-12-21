@@ -17,16 +17,25 @@ from totem.users.tasks import tasks as user_tasks
 class Command(BaseCommand):
     help = "Run tasks for Totem."
 
+    def add_arguments(self, parser):
+        parser.add_argument("--messaging-only", action="store_true")
+
     def handle(self, *args, **options):
-        if settings.DEBUG:
-            self._doit()
+        messaging_only = options["messaging_only"]
+        if settings.DEBUG or messaging_only:
+            self._doit(messaging_only)
         else:
             with monitor(monitor_slug="totem_tasks"):
-                self._doit()
+                self._doit(messaging_only)
 
-    def _doit(self):
+    def _doit(self, messaging_only: bool = False):
         print("Running tasks...")
-        run_tasks_impl()
+        if messaging_only:
+            with sentry_sdk.new_scope() as scope:
+                scope.set_tag("messaging_notification", "true")
+                run_tasks_impl([messaging_tasks])
+        else:
+            run_tasks_impl(ALL_TASKS)
         print("Done.")
 
 
@@ -40,7 +49,6 @@ ALL_TASKS: list[list[Callable]] = [
     notification_tasks,
     user_tasks,
     room_tasks,
-    messaging_tasks,
 ]
 
 

@@ -2,7 +2,7 @@ from django.db.models import Count, F, Prefetch, Q
 from django.urls import reverse
 from django.utils import timezone
 
-from totem.messaging.policy import session_messaging_capabilities
+from totem.messaging.services import session_messaging_capabilities
 from totem.spaces.filters import author_circle_count_prefetch, upcoming_sessions_queryset
 from totem.spaces.mobile_api.mobile_schemas import (
     MobileSpaceDetailSchema,

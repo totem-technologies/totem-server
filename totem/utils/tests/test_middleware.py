@@ -4,14 +4,33 @@ from unittest.mock import Mock
 
 import pytest
 from django.contrib.auth import get_user_model
-from django.http import HttpRequest
+from django.http import HttpRequest, HttpResponseNotFound
+from django.test import RequestFactory
 from django.urls import reverse
 from django.utils import timezone
 
 from totem.users.tests.factories import UserFactory
-from totem.utils.middleware import TimezoneMiddleware
+from totem.utils.middleware import MessagingPrivacyMiddleware, TimezoneMiddleware
 
 User = get_user_model()
+
+
+def test_messaging_api_error_response_is_not_cached():
+    middleware = MessagingPrivacyMiddleware(lambda request: HttpResponseNotFound())
+
+    response = middleware(RequestFactory().get("/api/mobile/protected/messages/not-a-route"))
+
+    assert response.status_code == 404
+    assert response["Cache-Control"] == "private, no-store, no-cache, max-age=0, must-revalidate"
+
+
+def test_non_messaging_error_response_cache_headers_are_unchanged():
+    middleware = MessagingPrivacyMiddleware(lambda request: HttpResponseNotFound())
+
+    response = middleware(RequestFactory().get("/not-a-messaging-endpoint"))
+
+    assert response.status_code == 404
+    assert "Cache-Control" not in response
 
 
 @pytest.mark.django_db

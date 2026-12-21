@@ -7,7 +7,7 @@ from ninja import Query, Router, Status
 from ninja.errors import AuthorizationError, HttpError
 from ninja.pagination import paginate
 
-from totem.messaging.policy import session_messaging_capabilities
+from totem.messaging.services import session_messaging_capabilities
 from totem.rooms.state_machine import syncing_session_prompts
 from totem.spaces.filters import (
     author_circle_count_prefetch,

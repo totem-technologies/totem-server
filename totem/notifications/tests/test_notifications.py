@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -75,15 +74,12 @@ def test_session_notification_reaches_firebase() -> None:
 
     with (
         patch("totem.notifications.services.initialize_firebase", return_value=True),
-        patch(
-            "totem.notifications.services.messaging.send_each",
-            return_value=SimpleNamespace(responses=[SimpleNamespace(success=True, exception=None)]),
-        ) as send_each,
+        patch("totem.notifications.services.messaging.send", return_value="message-id") as send,
     ):
         session_starting_notification(session, user).send()
 
-    send_each.assert_called_once()
-    message = send_each.call_args.args[0][0]
+    send.assert_called_once()
+    message = send.call_args.args[0]
     assert message.fid == "installation-id"
     assert message.data == {"type": "session_starting", "space_slug": "space-slug", "session_slug": "session-slug"}
     assert message.notification.title == "🚨 Your Space is starting soon!"

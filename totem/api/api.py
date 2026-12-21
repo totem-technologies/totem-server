@@ -5,7 +5,7 @@ from django.middleware.csrf import get_token
 from ninja import File, NinjaAPI, Router, Schema, Status
 from ninja.files import UploadedFile
 
-from totem.messaging.throttling import RateLimitExceeded
+from totem.messaging.services import RateLimitExceeded
 from totem.notifications.schemas import MessageNotificationPayload, SessionNotificationPayload
 from totem.spaces.api import router as spaces_router
 from totem.users.models import User

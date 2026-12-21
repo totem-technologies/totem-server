@@ -454,6 +454,10 @@ ROOM_APP_PROXY_BROWSER_HOST = env(
 # Enable only on staging; selections are stored in each visitor's session.
 ROOM_PREVIEW_ENABLED = env.bool("ROOM_PREVIEW_ENABLED", default=False)
 
+# Messaging rollout kill switch; promote independently by environment.
+MESSAGING_ENABLED = env.bool("MESSAGING_ENABLED", default=False)
+MESSAGING_SPACE_SHARING_ENABLED = env.bool("MESSAGING_SPACE_SHARING_ENABLED", default=False)
+
 
 # Social
 # ------------------------------------------------------------------------------
