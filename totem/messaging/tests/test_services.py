@@ -5,24 +5,22 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
 from django.utils import timezone
 
 from totem.messaging.models import Conversation, Message
 from totem.messaging.services import (
     MessagingError,
-    can_send_conversation,
     can_start_conversation,
     can_view_conversation,
     conversation_inbox_queryset,
     delete_message,
     edit_message,
-    eligible_peer_ids,
+    eligible_peer_queryset,
     mark_read,
     resolve_conversation,
     send_message,
     session_messaging_capabilities,
-    unread_count,
     valid_session_pair,
 )
 from totem.rooms.models import Room
@@ -49,8 +47,9 @@ class TestSessionRelativeEligibility:
 
         assert not can_start_conversation(participant, keeper)
         assert not can_view_conversation(participant, conversation)
-        assert not can_send_conversation(participant, conversation)
-        with pytest.raises(Exception, match="conversation_unavailable"):
+        with pytest.raises(MessagingError, match="conversation_unavailable"):
+            send_message(participant, str(conversation.public_id), "new message", uuid4())
+        with pytest.raises(MessagingError, match="conversation_unavailable"):
             resolve_conversation(participant, keeper)
 
     def test_keeper_can_be_a_participant_with_another_keeper(self):
@@ -58,8 +57,8 @@ class TestSessionRelativeEligibility:
         other_keeper = KeeperProfileFactory().user
         SessionFactory(space__author=other_keeper).attendees.add(host)
 
-        assert other_keeper.pk in eligible_peer_ids(host)
-        assert host.pk in eligible_peer_ids(other_keeper)
+        assert eligible_peer_queryset(host).filter(pk=other_keeper.pk).exists()
+        assert eligible_peer_queryset(other_keeper).filter(pk=host.pk).exists()
 
     def test_capabilities_are_session_relative_and_support_joined_membership(self):
         participant = KeeperProfileFactory().user
@@ -78,27 +77,26 @@ class TestSessionRelativeEligibility:
             another_session.pk: (True, False),
         }
 
-    def test_capabilities_are_false_when_messaging_is_disabled(self, settings):
+    @pytest.mark.parametrize(
+        ("disabled", "banned", "keeper_capabilities"),
+        [(True, False, (False, False)), (False, True, (False, True))],
+        ids=["messaging-disabled", "participant-banned"],
+    )
+    def test_capabilities_are_false_for_disabled_or_banned_participant(
+        self, settings, disabled, banned, keeper_capabilities
+    ):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         session = SessionFactory(space__author=keeper)
         session.attendees.add(participant)
-        settings.MESSAGING_ENABLED = False
+        settings.MESSAGING_ENABLED = not disabled
+        if banned:
+            room = Room.objects.get_or_create_for_session(session)
+            room.banned_participants = [participant.slug]
+            room.save(update_fields=["banned_participants"])
 
         assert session_messaging_capabilities(participant, [session])[session.pk] == (False, False)
-        assert session_messaging_capabilities(keeper, [session])[session.pk] == (False, False)
-
-    def test_capabilities_are_false_for_banned_participants(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        session = SessionFactory(space__author=keeper)
-        session.attendees.add(participant)
-        room = Room.objects.get_or_create_for_session(session)
-        room.banned_participants = [participant.slug]
-        room.save(update_fields=["banned_participants"])
-
-        assert session_messaging_capabilities(participant, [session])[session.pk] == (False, False)
-        assert session_messaging_capabilities(keeper, [session])[session.pk] == (False, True)
+        assert session_messaging_capabilities(keeper, [session])[session.pk] == keeper_capabilities
 
     def test_ban_excludes_only_the_relationship_in_that_session(self):
         keeper = KeeperProfileFactory().user
@@ -109,10 +107,10 @@ class TestSessionRelativeEligibility:
         room.banned_participants = [participant.slug]
         room.save(update_fields=["banned_participants"])
 
-        assert participant.pk not in eligible_peer_ids(keeper)
+        assert not eligible_peer_queryset(keeper).filter(pk=participant.pk).exists()
 
         SessionFactory(space__author=keeper).attendees.add(participant)
-        assert participant.pk in eligible_peer_ids(keeper)
+        assert eligible_peer_queryset(keeper).filter(pk=participant.pk).exists()
 
 
 @pytest.mark.django_db
@@ -140,7 +138,7 @@ class TestSendMessage:
         assert conversation.keeper_last_read_at is None
         notify.assert_called_once_with(participant.pk)
 
-    def test_notification_is_sent_after_commit_and_failure_does_not_fail_send(self, django_capture_on_commit_callbacks):
+    def test_notification_failure_does_not_fail_send(self, django_capture_on_commit_callbacks):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         SessionFactory(space__author=keeper).attendees.add(participant)
@@ -155,6 +153,23 @@ class TestSendMessage:
         assert created
         assert message.pk is not None
         notify.assert_called_once_with(participant.pk)
+
+    def test_notification_is_not_sent_when_message_transaction_rolls_back(self, django_capture_on_commit_callbacks):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        SessionFactory(space__author=keeper).attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+
+        with patch("totem.messaging.services.send_message_notifications") as notify:
+            with django_capture_on_commit_callbacks(execute=True):
+                try:
+                    with transaction.atomic():
+                        send_message(keeper, str(conversation.public_id), "hello", uuid4())
+                        raise RuntimeError("rollback")
+                except RuntimeError:
+                    pass
+
+        notify.assert_not_called()
 
     def test_retry_uuid_conflicting_context_is_rejected(self):
         keeper = KeeperProfileFactory().user
@@ -210,18 +225,16 @@ class TestSendMessage:
         Message.objects.create(conversation=conversation, sender=keeper, text="incoming to participant")
         Message.objects.create(conversation=conversation, sender=participant, text="incoming to keeper")
 
-        assert unread_count(participant, conversation) == 1
-        assert unread_count(keeper, conversation) == 1
+        assert conversation_inbox_queryset(participant).get(pk=conversation.pk)._is_unread is True
+        assert conversation_inbox_queryset(keeper).get(pk=conversation.pk)._is_unread is True
         mark_read(participant, str(conversation.public_id))
         conversation.refresh_from_db()
         assert conversation.participant_last_read_at is not None
-        assert unread_count(participant, conversation) == 0
-        assert unread_count(keeper, conversation) == 1
+        assert conversation_inbox_queryset(participant).get(pk=conversation.pk)._is_unread is False
         assert conversation_inbox_queryset(keeper).get(pk=conversation.pk)._is_unread is True
 
         send_message(keeper, str(conversation.public_id), "newer", uuid4())
         conversation.refresh_from_db()
-        assert unread_count(participant, conversation) == 1
         assert conversation_inbox_queryset(participant).get(pk=conversation.pk)._is_unread is True
 
 
@@ -265,7 +278,7 @@ def test_conversation_orientation_uses_session_relationship_not_global_keeper_ro
 
 @pytest.mark.django_db
 class TestMessageChanges:
-    def test_original_sender_can_edit_and_retry_uses_first_revision(self, django_capture_on_commit_callbacks):
+    def test_original_sender_can_edit_and_retry_preserves_revisions(self, django_capture_on_commit_callbacks):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         SessionFactory(space__author=keeper).attendees.add(participant)
@@ -279,17 +292,17 @@ class TestMessageChanges:
         ):
             edited, changed = edit_message(keeper, str(conversation.public_id), str(message.public_id), "edited")
             edited_again, changed_again = edit_message(
-                keeper, str(conversation.public_id), str(message.public_id), "edited"
+                keeper, str(conversation.public_id), str(message.public_id), "second edit"
             )
             retried, created = send_message(keeper, str(conversation.public_id), "original", client_id)
 
-        assert changed and not changed_again and not created
-        assert edited_again.edited_at == edited.edited_at
+        assert changed and changed_again and not created
         assert edited.edited_at is not None
-        assert edited.revisions.count() == 1
+        assert edited_again.edited_at >= edited.edited_at
+        assert list(edited.revisions.values_list("old_text", flat=True)) == ["original", "edited"]
         assert retried.pk == edited.pk
-        assert retried.text == "edited"
-        assert notify.call_count == 1
+        assert retried.text == "second edit"
+        assert notify.call_count == 2
 
     def test_original_sender_can_delete_without_leaking_content(self, django_capture_on_commit_callbacks):
         keeper = KeeperProfileFactory().user
@@ -341,83 +354,44 @@ class TestMessageChanges:
         message.refresh_from_db()
         assert message.sender_id is None
 
-    def test_other_member_cannot_edit_or_delete_message(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        SessionFactory(space__author=keeper).attendees.add(participant)
-        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-        message, _ = send_message(keeper, str(conversation.public_id), "original", uuid4())
-
-        with pytest.raises(MessagingError, match="message_unavailable"):
-            edit_message(participant, str(conversation.public_id), str(message.public_id), "stolen")
-        with pytest.raises(MessagingError, match="message_unavailable"):
-            delete_message(participant, str(conversation.public_id), str(message.public_id))
-
 
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_same_sender_client_uuid_retry_returns_one_message():
+@pytest.mark.parametrize("same_client_id", [True, False], ids=["identical-uuid", "distinct-uuids"])
+def test_concurrent_same_sender_client_uuid_retry_returns_one_message(same_client_id):
     keeper = KeeperProfileFactory().user
     participant = UserFactory()
     SessionFactory(space__author=keeper).attendees.add(participant)
     conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-    client_id = uuid4()
+    client_ids = [uuid4(), uuid4()]
+    if same_client_id:
+        client_ids[1] = client_ids[0]
     barrier = Barrier(2)
 
-    def send():
+    def send(index):
         close_old_connections()
         try:
             sender = User.objects.get(pk=keeper.pk)
             barrier.wait(timeout=5)
+            client_id = client_ids[index]
             message, created = send_message(sender, str(conversation.public_id), "same message", client_id)
             return message.pk, created
         finally:
             close_old_connections()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: send(), range(2)))
+        results = list(pool.map(send, range(2)))
 
-    assert len({message_id for message_id, _ in results}) == 1
-    assert sorted(created for _, created in results) == [False, True]
-    assert Message.objects.filter(sender=keeper, client_message_id=client_id).count() == 1
-
-
-@pytest.mark.django_db
-def test_read_timestamp_does_not_hide_later_incoming_messages():
-    keeper = KeeperProfileFactory().user
-    participant = UserFactory()
-    SessionFactory(space__author=keeper).attendees.add(participant)
-    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-    send_message(keeper, str(conversation.public_id), "first", uuid4())
-
-    mark_read(participant, str(conversation.public_id))
-    send_message(keeper, str(conversation.public_id), "newer", uuid4())
-
-    conversation.refresh_from_db()
-    assert unread_count(participant, conversation) == 1
-    assert conversation_inbox_queryset(participant).get(pk=conversation.pk)._is_unread is True
+    if same_client_id:
+        assert len({message_id for message_id, _ in results}) == 1
+        assert sorted(created for _, created in results) == [False, True]
+        assert Message.objects.filter(sender=keeper, client_message_id=client_ids[0]).count() == 1
+    else:
+        assert len({message_id for message_id, _ in results}) == 2
+        assert all(created for _, created in results)
+        assert Message.objects.filter(sender=keeper, client_message_id__in=client_ids).count() == 2
 
 
 class TestMessagingConcurrency:
-    @pytest.mark.django_db(transaction=True)
-    def test_concurrent_sends_persist_both_messages(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        SessionFactory(space__author=keeper).attendees.add(participant)
-        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-        barrier = Barrier(2)
-
-        def send():
-            close_old_connections()
-            try:
-                barrier.wait(timeout=5)
-                return send_message(User.objects.get(pk=keeper.pk), str(conversation.public_id), "hello", uuid4())[0].pk
-            finally:
-                close_old_connections()
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            ids = list(pool.map(lambda _: send(), range(2)))
-        assert Message.objects.filter(pk__in=ids).count() == 2
-
     @pytest.mark.django_db(transaction=True)
     def test_concurrent_conversation_creation_returns_one_pair(self):
         keeper = KeeperProfileFactory().user
@@ -439,11 +413,12 @@ class TestMessagingConcurrency:
         assert Conversation.objects.filter(keeper=keeper, participant=participant).count() == 1
 
     @pytest.mark.django_db(transaction=True)
-    def test_account_deletion_racing_with_send_does_not_leave_broken_conversation(self):
+    def test_account_deletion_racing_with_send_preserves_history_and_valid_state(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         SessionFactory(space__author=keeper).attendees.add(participant)
         conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        historical = Message.objects.create(conversation=conversation, sender=keeper, text="history")
         barrier = Barrier(2)
 
         def send():
@@ -470,4 +445,6 @@ class TestMessagingConcurrency:
         assert not User.objects.filter(pk=participant.pk).exists()
         conversation.refresh_from_db()
         assert conversation.participant_id is None
-        assert Message.objects.filter(conversation=conversation).exists()
+        historical.refresh_from_db()
+        assert historical.text == "history"
+        assert Message.objects.filter(conversation=conversation).count() in (1, 2)

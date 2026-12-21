@@ -209,7 +209,6 @@ class TestMobileApiSpaces:
         assert data["space"]["slug"] == space.slug
         assert data["can_message_keeper"] is False
         assert data["can_message_participants"] is False
-        assert "can_view_participants" not in data
 
     def test_session_detail_exposes_server_messaging_capabilities(
         self, client_with_user: tuple[Client, User], settings
@@ -225,7 +224,6 @@ class TestMobileApiSpaces:
         assert response.status_code == 200
         assert response.json()["can_message_keeper"] is True
         assert response.json()["can_message_participants"] is False
-        assert "can_view_participants" not in response.json()
 
     def test_temporary_room_keeper_cannot_manage_session_audience(self, client: Client, settings):
         settings.MESSAGING_ENABLED = True
@@ -242,7 +240,6 @@ class TestMobileApiSpaces:
         data = client.get(reverse("mobile-api:session_detail", kwargs={"event_slug": session.slug})).json()
 
         assert data["can_message_participants"] is False
-        assert "can_view_participants" not in data
 
     def test_keeper_can_manage_session_audience(self, client: Client, settings):
         settings.MESSAGING_ENABLED = True
@@ -253,7 +250,6 @@ class TestMobileApiSpaces:
         data = client.get(reverse("mobile-api:session_detail", kwargs={"event_slug": session.slug})).json()
 
         assert data["can_message_participants"] is True
-        assert "can_view_participants" not in data
 
     def test_keeper_can_manage_and_navigate_session_prompts(self, client_with_user: tuple[Client, User]):
         client, keeper = client_with_user

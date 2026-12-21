@@ -14,14 +14,16 @@ from totem.spaces.tests.factories import SessionFactory
 from totem.users.tests.factories import KeeperProfileFactory, UserFactory
 
 
+@pytest.mark.parametrize("deleted_member_sent_message", [True, False], ids=["sender", "recipient"])
 @pytest.mark.django_db
-def test_account_deletion_preserves_conversation_messages_and_revisions():
+def test_account_deletion_archives_message_and_revision(deleted_member_sent_message):
     keeper = KeeperProfileFactory().user
     participant = UserFactory()
     SessionFactory(space__author=keeper).attendees.add(participant)
     conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-    message, _ = send_message(keeper, str(conversation.public_id), "Original", uuid4())
-    edited, _ = edit_message(keeper, str(conversation.public_id), str(message.public_id), "Edited")
+    sender = participant if deleted_member_sent_message else keeper
+    message, _ = send_message(sender, str(conversation.public_id), "Original", uuid4())
+    edited, _ = edit_message(sender, str(conversation.public_id), str(message.public_id), "Edited")
 
     participant.delete()
 
@@ -29,6 +31,7 @@ def test_account_deletion_preserves_conversation_messages_and_revisions():
     edited.refresh_from_db()
     assert conversation.messages.filter(pk=message.pk).exists()
     assert edited.text == "Edited"
+    assert edited.sender_id == (None if deleted_member_sent_message else keeper.pk)
     assert list(edited.revisions.values_list("old_text", flat=True)) == ["Original"]
 
 
@@ -135,22 +138,6 @@ def test_reassigned_keeper_cannot_access_conversation_as_new_session_author(sett
 
 
 @pytest.mark.django_db
-def test_deleting_message_sender_account_preserves_message_and_revisions():
-    keeper = KeeperProfileFactory().user
-    participant = UserFactory()
-    SessionFactory(space__author=keeper).attendees.add(participant)
-    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-    message, _ = send_message(participant, str(conversation.public_id), "Before", uuid4())
-    edited, _ = edit_message(participant, str(conversation.public_id), str(message.public_id), "After")
-
-    participant.delete()
-
-    edited.refresh_from_db()
-    assert Message.objects.filter(pk=edited.pk, text="After", sender__isnull=True).exists()
-    assert list(edited.revisions.values_list("old_text", flat=True)) == ["Before"]
-
-
-@pytest.mark.django_db
 def test_message_mutation_cannot_cross_conversation_or_member_boundaries():
     keeper = KeeperProfileFactory().user
     participant = UserFactory()
@@ -173,35 +160,6 @@ def test_message_mutation_cannot_cross_conversation_or_member_boundaries():
     assert Message.objects.filter(pk=message.pk).exists()
 
 
-@pytest.mark.django_db
-def test_deleted_message_is_redacted_from_detail_history_and_inbox(settings):
-    settings.MESSAGING_ENABLED = True
-    keeper = KeeperProfileFactory().user
-    participant = UserFactory()
-    SessionFactory(space__author=keeper).attendees.add(participant)
-    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-    message = Message.objects.create(conversation=conversation, sender=keeper, text="private body")
-    client = Client()
-    client.force_login(participant)
-
-    deleted, changed = delete_message(keeper, str(conversation.public_id), str(message.public_id))
-
-    assert changed
-    assert deleted.deleted_at is not None
-    detail = client.get(
-        reverse("mobile-api:messages_conversation_detail", kwargs={"conversation_id": str(conversation.public_id)})
-    ).json()
-    history = client.get(
-        reverse("mobile-api:messages_history", kwargs={"conversation_id": str(conversation.public_id)})
-    ).json()
-    inbox = client.get(reverse("mobile-api:messages_conversations")).json()
-
-    assert detail["last_message"]["text"] is None
-    assert history["items"][0]["text"] is None
-    assert inbox["items"][0]["last_message"]["text"] is None
-    assert all(row.get("deleted_at") for row in [detail["last_message"], history["items"][0]])
-
-
 @pytest.mark.django_db(transaction=True)
 def test_message_mutation_rollback_does_not_notify():
     keeper = KeeperProfileFactory().user
@@ -219,49 +177,6 @@ def test_message_mutation_rollback_does_not_notify():
     message.refresh_from_db()
     assert message.text == "before"
     notify.assert_not_called()
-
-
-@pytest.mark.django_db
-def test_attendee_cannot_access_another_attendees_conversation(settings):
-    settings.MESSAGING_ENABLED = True
-    keeper = KeeperProfileFactory().user
-    first, second = UserFactory(), UserFactory()
-    session = SessionFactory(space__author=keeper)
-    session.attendees.add(first, second)
-    conversation = Conversation.objects.create(keeper=keeper, participant=first)
-    client = Client()
-    client.force_login(second)
-    conversation_id = str(conversation.public_id)
-
-    assert (
-        client.post(
-            reverse("mobile-api:messages_conversation_create"),
-            {"recipient_slug": first.slug},
-            content_type="application/json",
-        ).status_code
-        == 404
-    )
-    assert (
-        client.get(
-            reverse("mobile-api:messages_conversation_detail", kwargs={"conversation_id": conversation_id})
-        ).status_code
-        == 404
-    )
-    assert (
-        client.get(reverse("mobile-api:messages_history", kwargs={"conversation_id": conversation_id})).status_code
-        == 404
-    )
-    assert (
-        client.post(reverse("mobile-api:messages_read", kwargs={"conversation_id": conversation_id})).status_code == 404
-    )
-    assert (
-        client.post(
-            reverse("mobile-api:messages_send", kwargs={"conversation_id": conversation_id}),
-            {"text": "private", "client_message_id": str(uuid4())},
-            content_type="application/json",
-        ).status_code
-        == 404
-    )
 
 
 @pytest.mark.django_db
