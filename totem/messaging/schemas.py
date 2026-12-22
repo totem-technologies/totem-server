@@ -4,6 +4,28 @@ from uuid import UUID
 
 from ninja import Field, Schema
 
+from totem.rooms.schemas import MAX_PROMPT_LENGTH
+
+
+class EveryoneMessageRequest(Schema):
+    action: Literal["send", "unsend"]
+    message_id: str = Field(min_length=1, max_length=100)
+    message: str | None = Field(None, max_length=MAX_PROMPT_LENGTH)
+
+
+class EveryoneMessageSentPayload(Schema):
+    action: Literal["send"]
+    message_id: str
+    message: str
+
+
+class EveryoneMessageUnsentPayload(Schema):
+    action: Literal["unsend"]
+    message_id: str
+
+
+EveryoneMessagePayload = EveryoneMessageSentPayload | EveryoneMessageUnsentPayload
+
 
 class MessagingChangedPayload(Schema):
     type: Literal["messaging_changed"] = "messaging_changed"

@@ -1,6 +1,6 @@
+import logging
 from uuid import UUID
 
-from django.conf import settings
 from django.core.paginator import Paginator
 from django.db.models import F, Q
 from django.http import Http404, HttpRequest, JsonResponse
@@ -10,11 +10,13 @@ from ninja.errors import HttpError
 from ninja.pagination import paginate
 
 from totem.notifications.schemas import MessageNotificationPayload
+from totem.rooms.livekit import LiveKitConfigurationError
+from totem.rooms.models import Room
+from totem.rooms.schemas import ErrorCode, RoomErrorResponse, RoomStatus
 from totem.spaces.models import Session
 from totem.users.models import User
 
-from .everyone import EveryoneMessageSentPayload, EveryoneMessageUnsentPayload
-from .everyone import router as everyone_router
+from .livekit import publish_everyone_message
 from .models import Conversation, Message
 from .schemas import (
     BulkMessageResponseSchema,
@@ -23,6 +25,10 @@ from .schemas import (
     ConversationPageSchema,
     ConversationSummarySchema,
     EditMessageSchema,
+    EveryoneMessagePayload,
+    EveryoneMessageRequest,
+    EveryoneMessageSentPayload,
+    EveryoneMessageUnsentPayload,
     MessagePageSchema,
     MessageSchema,
     MessagingChangedPayload,
@@ -38,6 +44,7 @@ from .services import (
     _recipient_queryset,
     authorized_conversation_queryset,
     authorized_message_session_contexts,
+    can_manage_room,
     can_manage_session_audience,
     conversation_inbox_queryset,
     delete_message,
@@ -51,12 +58,12 @@ from .services import (
     resolve_conversation as get_or_create_conversation,
 )
 
+logger = logging.getLogger(__name__)
 router = Router(tags=["messages"])
 router.webhook(MessageNotificationPayload)
 router.webhook(MessagingChangedPayload)
 router.webhook(EveryoneMessageSentPayload)
 router.webhook(EveryoneMessageUnsentPayload)
-router.add_router("", everyone_router)
 
 
 ERROR = {
@@ -76,11 +83,7 @@ def _rate_limit_response(error: RateLimitExceeded) -> JsonResponse:
 
 def _user(request: HttpRequest) -> User:
     user: User = request.user  # type: ignore
-    if (
-        not settings.MESSAGING_ENABLED
-        or getattr(request, "impersonator", None) is not None
-        or getattr(user, "is_impersonate", False)
-    ):
+    if getattr(request, "impersonator", None) is not None or getattr(user, "is_impersonate", False):
         raise Http404
     return user
 
@@ -400,3 +403,51 @@ def list_session_participants(request: HttpRequest, session_slug: str, search: s
             raise HttpError(422, "invalid_request")
         participants = participants.filter(name__icontains=search.strip())
     return participants.select_related("keeper_profile").order_by("name", "pk")
+
+
+@router.post(
+    "/sessions/{session_slug}/everyone",
+    response={
+        200: None,
+        400: RoomErrorResponse,
+        403: RoomErrorResponse,
+        404: RoomErrorResponse,
+        500: RoomErrorResponse,
+    },
+    summary="Send or unsend an Everyone message",
+    description="Keeper-only, ephemeral Everyone message event delivered via LiveKit.",
+    url_name="messages_everyone",
+    operation_id="messages_everyone",
+)
+def everyone_message(request: HttpRequest, session_slug: str, body: EveryoneMessageRequest):
+    user = _user(request)
+    room = Room.objects.for_session(session_slug).first()
+    if room is None:
+        return RoomErrorResponse(code=ErrorCode.NOT_FOUND, message="Room not found").as_http_response()
+    if not can_manage_room(user, room):
+        return RoomErrorResponse(
+            code=ErrorCode.NOT_KEEPER, message="Only the keeper can perform this action"
+        ).as_http_response()
+    if room.status != RoomStatus.ACTIVE:
+        return RoomErrorResponse(code=ErrorCode.ROOM_NOT_ACTIVE, message="Room is not active").as_http_response()
+    if user.slug in room.banned_participants:
+        return RoomErrorResponse(code=ErrorCode.BANNED, message="You are banned from this room").as_http_response()
+    if body.action == "send" and (body.message is None or not body.message.strip()):
+        return RoomErrorResponse(
+            code=ErrorCode.INVALID_TRANSITION, message="A message is required to send"
+        ).as_http_response()
+
+    payload: EveryoneMessagePayload
+    if body.action == "send":
+        payload = EveryoneMessageSentPayload(action="send", message_id=body.message_id, message=body.message or "")
+    else:
+        payload = EveryoneMessageUnsentPayload(action="unsend", message_id=body.message_id)
+    try:
+        publish_everyone_message(session_slug, payload)
+    except LiveKitConfigurationError as error:
+        logger.warning("Failed to publish Everyone message (%s)", type(error).__name__)
+        return RoomErrorResponse(code=ErrorCode.LIVEKIT_ERROR, message="LiveKit is not configured").as_http_response()
+    except Exception as error:
+        logger.warning("Failed to publish Everyone message (%s)", type(error).__name__)
+        return RoomErrorResponse(code=ErrorCode.LIVEKIT_ERROR, message="Could not publish message").as_http_response()
+    return Status(200, None)

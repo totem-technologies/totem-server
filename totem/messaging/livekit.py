@@ -16,7 +16,7 @@ from totem.users.models import User
 from .schemas import MessagingChangedPayload
 
 if TYPE_CHECKING:
-    from .everyone import EveryoneMessagePayload
+    from .schemas import EveryoneMessagePayload
 
 logger = logging.getLogger(__name__)
 TOPIC = "totem.messaging.changed"
@@ -33,6 +33,9 @@ def _resolve_targets(member_ids: set[int], only_user_id: int | None) -> tuple[se
 
     room_slugs = set(
         Room.objects.filter(
+            status__in=("waiting_room", "active"),
+        )
+        .filter(
             models.Q(session__space__author_id__in=member_ids)
             | models.Q(keeper__in=member_slugs)
             | models.Q(
@@ -41,7 +44,8 @@ def _resolve_targets(member_ids: set[int], only_user_id: int | None) -> tuple[se
             | models.Q(
                 session_id__in=Session.joined.through.objects.filter(user_id__in=member_ids).values("session_id")
             )
-        ).values_list("session__slug", flat=True)
+        )
+        .values_list("session__slug", flat=True)
     )
     return member_slugs, room_slugs
 

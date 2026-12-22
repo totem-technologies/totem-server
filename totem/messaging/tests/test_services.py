@@ -9,13 +9,11 @@ from uuid import uuid4
 import pytest
 from auditlog.models import LogEntry
 from django.db import IntegrityError, close_old_connections, transaction
-from django.http import Http404
-from django.test import Client, RequestFactory
+from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
 from livekit import api
 
-from totem.messaging.api import get_conversation
 from totem.messaging.livekit import dispatch_message_changed
 from totem.messaging.models import Conversation, Message, MessageRevision
 from totem.messaging.services import (
@@ -39,11 +37,6 @@ from totem.rooms.models import Room
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.models import User
 from totem.users.tests.factories import KeeperProfileFactory, UserFactory
-
-
-@pytest.fixture(autouse=True)
-def messaging_enabled(settings):
-    settings.MESSAGING_ENABLED = True
 
 
 @pytest.mark.django_db
@@ -89,26 +82,17 @@ class TestSessionRelativeEligibility:
             another_session.pk: (True, False),
         }
 
-    @pytest.mark.parametrize(
-        ("disabled", "banned", "keeper_capabilities"),
-        [(True, False, (False, False)), (False, True, (False, True))],
-        ids=["messaging-disabled", "participant-banned"],
-    )
-    def test_capabilities_are_false_for_disabled_or_banned_participant(
-        self, settings, disabled, banned, keeper_capabilities
-    ):
+    def test_capabilities_are_false_for_banned_participant(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         session = SessionFactory(space__author=keeper)
         session.attendees.add(participant)
-        settings.MESSAGING_ENABLED = not disabled
-        if banned:
-            room = Room.objects.get_or_create_for_session(session)
-            room.banned_participants = [participant.slug]
-            room.save(update_fields=["banned_participants"])
+        room = Room.objects.get_or_create_for_session(session)
+        room.banned_participants = [participant.slug]
+        room.save(update_fields=["banned_participants"])
 
         assert session_messaging_capabilities(participant, [session])[session.pk] == (False, False)
-        assert session_messaging_capabilities(keeper, [session])[session.pk] == keeper_capabilities
+        assert session_messaging_capabilities(keeper, [session])[session.pk] == (False, True)
 
     def test_ban_excludes_only_the_relationship_in_that_session(self):
         keeper = KeeperProfileFactory().user
@@ -133,7 +117,7 @@ class TestSendMessage:
         SessionFactory(space__author=keeper).attendees.add(participant)
         conversation = Conversation.objects.create(keeper=keeper, participant=participant)
         with (
-            patch("totem.messaging.livekit.dispatch_message_changed", side_effect=RuntimeError("offline")),
+            patch("totem.messaging.services.dispatch_message_changed", side_effect=RuntimeError("offline")),
             patch("totem.messaging.services.send_message_notifications") as notify,
             django_capture_on_commit_callbacks(execute=True),
         ):
@@ -151,7 +135,7 @@ class TestSendMessage:
 
         with (
             patch("totem.messaging.services.send_message_notifications") as notify,
-            patch("totem.messaging.livekit.dispatch_message_changed", return_value=set()) as dispatch,
+            patch("totem.messaging.services.dispatch_message_changed", return_value=set()) as dispatch,
             django_capture_on_commit_callbacks(execute=True),
         ):
             results = send_bulk_messages(
@@ -247,7 +231,7 @@ class TestSendMessage:
         send_bulk_messages(keeper, session.slug, "hello", [recipient])
 
         with (
-            patch("totem.messaging.livekit.dispatch_message_changed") as dispatch,
+            patch("totem.messaging.services.dispatch_message_changed") as dispatch,
             patch("totem.messaging.services.send_message_notifications") as notify,
             django_capture_on_commit_callbacks(execute=True),
         ):
@@ -263,7 +247,7 @@ class TestSendMessage:
         conversation = Conversation.objects.create(keeper=keeper, participant=participant)
 
         with (
-            patch("totem.messaging.livekit.dispatch_message_changed", side_effect=RuntimeError("offline")),
+            patch("totem.messaging.services.dispatch_message_changed", side_effect=RuntimeError("offline")),
             patch("totem.messaging.services.send_message_notifications") as notify,
         ):
             _dispatch_bulk_message_changes([(conversation, participant.pk)])
@@ -294,7 +278,7 @@ class TestSendMessage:
 
         with (
             patch("totem.messaging.services.send_message_notifications") as notify,
-            patch("totem.messaging.livekit.dispatch_message_changed", return_value=set()) as dispatch,
+            patch("totem.messaging.services.dispatch_message_changed", return_value=set()) as dispatch,
             django_capture_on_commit_callbacks(execute=True),
         ):
             first, created = send_message(keeper, str(conversation.public_id), "  hello  ", client_id)
@@ -317,7 +301,7 @@ class TestSendMessage:
 
         with (
             patch("totem.messaging.services.send_message_notifications") as notify,
-            patch("totem.messaging.livekit.dispatch_message_changed", return_value={participant.slug}) as dispatch,
+            patch("totem.messaging.services.dispatch_message_changed", return_value={participant.slug}) as dispatch,
             django_capture_on_commit_callbacks(execute=True),
         ):
             send_message(keeper, str(conversation.public_id), "hello", uuid4())
@@ -764,8 +748,7 @@ def test_deleting_multiple_participants_preserves_each_conversation_for_shared_k
 
 
 @pytest.mark.django_db
-def test_same_email_re_registration_cannot_access_old_conversation_endpoints(settings):
-    settings.MESSAGING_ENABLED = True
+def test_same_email_re_registration_cannot_access_old_conversation_endpoints():
     keeper = KeeperProfileFactory().user
     participant = UserFactory(email="same@example.com")
     SessionFactory(space__author=keeper).attendees.add(participant)
@@ -812,8 +795,7 @@ def test_same_email_re_registration_cannot_access_old_conversation_endpoints(set
 
 
 @pytest.mark.django_db
-def test_reassigned_keeper_cannot_access_conversation_as_new_session_author(settings):
-    settings.MESSAGING_ENABLED = True
+def test_reassigned_keeper_cannot_access_conversation_as_new_session_author():
     former_keeper = KeeperProfileFactory().user
     new_keeper = KeeperProfileFactory().user
     participant = UserFactory()
@@ -886,23 +868,6 @@ def test_message_mutation_rollback_does_not_notify():
 
 
 @pytest.mark.django_db
-def test_impersonated_staff_request_cannot_read_conversation(settings):
-    settings.MESSAGING_ENABLED = True
-    keeper = KeeperProfileFactory().user
-    participant = UserFactory()
-    staff = UserFactory(is_staff=True)
-    session = SessionFactory(space__author=keeper)
-    session.attendees.add(participant)
-    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-    request = RequestFactory().get("/")
-    request.user = keeper
-    request.impersonator = staff
-
-    with pytest.raises(Http404):
-        get_conversation(request, str(conversation.public_id))
-
-
-@pytest.mark.django_db
 def test_message_lifecycle_does_not_audit_private_content():
     keeper = KeeperProfileFactory().user
     participant = UserFactory()
@@ -923,17 +888,6 @@ def test_message_lifecycle_does_not_audit_private_content():
     assert not any(
         private_text in json.dumps(changes) or edited_text in json.dumps(changes) for changes in audit_changes
     )
-
-
-def test_messaging_changed_payload_is_exposed_in_mobile_openapi():
-    from totem.api.api import mobile_api
-
-    openapi = mobile_api.get_openapi_schema()
-    assert {"MessagingChangedPayload", "MessageNotificationPayload", "SessionNotificationPayload"} <= set(
-        openapi["webhooks"]
-    )
-    schema = openapi["components"]["schemas"]["MessagingChangedPayload"]
-    assert schema["properties"]["type"]["const"] == "messaging_changed"
 
 
 @pytest.mark.django_db

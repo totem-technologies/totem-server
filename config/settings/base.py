@@ -164,7 +164,6 @@ MIDDLEWARE = [
     "totem.utils.middleware.CDNGuard",
     "auditlog.middleware.AuditlogMiddleware",
     "totem.rooms.preview.RoomPreviewMiddleware",
-    "totem.utils.middleware.MessagingPrivacyMiddleware",
 ]
 
 # STATIC
@@ -454,9 +453,6 @@ ROOM_APP_PROXY_BROWSER_HOST = env(
 )
 # Enable only on staging; selections are stored in each visitor's session.
 ROOM_PREVIEW_ENABLED = env.bool("ROOM_PREVIEW_ENABLED", default=False)
-
-# Messaging rollout kill switch; promote independently by environment.
-MESSAGING_ENABLED = env.bool("MESSAGING_ENABLED", default=False)
 
 
 # Social

@@ -3,7 +3,6 @@ from datetime import timedelta
 from math import ceil
 from uuid import UUID
 
-from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.db import IntegrityError, models, transaction
 from django.db.models import Case, Exists, F, Func, OuterRef, Q, QuerySet, Subquery, Value, When
@@ -15,6 +14,7 @@ from totem.rooms.models import Room
 from totem.spaces.models import Session
 from totem.users.models import User
 
+from .livekit import dispatch_message_changed
 from .models import Conversation, Message, MessageRevision
 
 logger = logging.getLogger(__name__)
@@ -35,7 +35,7 @@ def is_messaging_keeper(user: User) -> bool:
 
 def session_messaging_capabilities(user: User, sessions: list[Session]) -> dict[int, tuple[bool, bool]]:
     """Return (can_message_keeper, can_message_participants) for supplied sessions."""
-    if not settings.MESSAGING_ENABLED or not user.is_authenticated or not user.is_active or not sessions:
+    if not user.is_authenticated or not user.is_active or not sessions:
         return {session.pk: (False, False) for session in sessions}
 
     session_ids = [session.pk for session in sessions]
@@ -158,6 +158,10 @@ def can_view_conversation(user: User, conversation: Conversation) -> bool:
 
 def can_manage_session_audience(user: User, session: Session) -> bool:
     return is_messaging_keeper(user) and session.space.author_id == user.pk
+
+
+def can_manage_room(user: User, room: Room) -> bool:
+    return room.keeper == user.slug
 
 
 def eligible_session_participants(session: Session, audience: str = "attendees"):
@@ -488,14 +492,14 @@ def _dispatch_bulk_message_changes(changed: list[tuple[Conversation, int]]) -> N
         if member_id is not None
     }
     try:
-        from .livekit import dispatch_message_changed
-
         delivered = dispatch_message_changed(member_ids)
     except Exception as error:
         logger.warning("Could not dispatch bulk messaging change (%s)", type(error).__name__)
         delivered = set()
-    for _, recipient_id in changed:
-        if User.objects.filter(pk=recipient_id).exclude(slug__in=delivered).exists():
+    recipient_ids = {recipient_id for _, recipient_id in changed}
+    active_recipients = dict(User.objects.filter(pk__in=recipient_ids).values_list("pk", "slug"))
+    for recipient_id, slug in active_recipients.items():
+        if slug not in delivered:
             try:
                 send_message_notifications(recipient_id)
             except Exception as error:
@@ -581,8 +585,6 @@ def _dispatch_message_change(
 ) -> None:
     member_ids = {pk for pk in (conversation.keeper_id, conversation.participant_id) if pk is not None}
     try:
-        from .livekit import dispatch_message_changed
-
         delivered = dispatch_message_changed(member_ids, only_user_id)
     except Exception as error:
         logger.warning("Could not dispatch messaging change (%s)", type(error).__name__)

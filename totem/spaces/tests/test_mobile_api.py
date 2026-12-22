@@ -210,10 +210,7 @@ class TestMobileApiSpaces:
         assert data["can_message_keeper"] is False
         assert data["can_message_participants"] is False
 
-    def test_session_detail_exposes_server_messaging_capabilities(
-        self, client_with_user: tuple[Client, User], settings
-    ):
-        settings.MESSAGING_ENABLED = True
+    def test_session_detail_exposes_server_messaging_capabilities(self, client_with_user: tuple[Client, User]):
         client, participant = client_with_user
         keeper = KeeperProfileFactory().user
         session = SessionFactory(space__author=keeper)
@@ -225,8 +222,7 @@ class TestMobileApiSpaces:
         assert response.json()["can_message_keeper"] is True
         assert response.json()["can_message_participants"] is False
 
-    def test_temporary_room_keeper_cannot_manage_session_audience(self, client: Client, settings):
-        settings.MESSAGING_ENABLED = True
+    def test_temporary_room_keeper_cannot_manage_session_audience(self, client: Client):
         keeper = KeeperProfileFactory().user
         live_keeper = KeeperProfileFactory().user
         session = SessionFactory(space__author=keeper)
@@ -241,8 +237,7 @@ class TestMobileApiSpaces:
 
         assert data["can_message_participants"] is False
 
-    def test_keeper_can_manage_session_audience(self, client: Client, settings):
-        settings.MESSAGING_ENABLED = True
+    def test_keeper_can_manage_session_audience(self, client: Client):
         keeper = KeeperProfileFactory().user
         session = SessionFactory(space__author=keeper)
         client.force_login(keeper)

@@ -9,8 +9,9 @@ from django.test import RequestFactory
 from django.urls import reverse
 from django.utils import timezone
 
+from totem.messaging.middleware import MessagingPrivacyMiddleware
 from totem.users.tests.factories import UserFactory
-from totem.utils.middleware import MessagingPrivacyMiddleware, TimezoneMiddleware
+from totem.utils.middleware import TimezoneMiddleware
 
 User = get_user_model()
 
@@ -31,6 +32,17 @@ def test_non_messaging_error_response_cache_headers_are_unchanged():
 
     assert response.status_code == 404
     assert "Cache-Control" not in response
+
+
+def test_impersonated_messaging_request_is_hidden():
+    middleware = MessagingPrivacyMiddleware(lambda request: pytest.fail("view must not run"))
+    request = RequestFactory().get("/api/mobile/protected/messages/conversations")
+    request.impersonator = object()
+
+    response = middleware(request)
+
+    assert response.status_code == 404
+    assert response["Cache-Control"] == "private, no-store, no-cache, max-age=0, must-revalidate"
 
 
 @pytest.mark.django_db
