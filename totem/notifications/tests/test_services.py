@@ -94,10 +94,10 @@ class TestNotificationServices:
 
 @pytest.mark.django_db
 class TestMessageNotifications:
-    def test_sends_generic_payload_to_recipient_active_devices(self):
+    def test_sends_to_all_active_recipient_installations(self):
         recipient = UserFactory()
         active = FCMDevice.objects.create(user=recipient, fid="active-installation")
-        second = FCMDevice.objects.create(user=recipient, fid="second-active-installation")
+        second = FCMDevice.objects.create(user=recipient, fid="second-installation")
         FCMDevice.objects.create(user=recipient, fid="inactive-installation", active=False)
         FCMDevice.objects.create(user=UserFactory(), fid="other-installation")
 

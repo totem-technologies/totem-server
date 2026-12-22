@@ -7,6 +7,7 @@ All LiveKit API calls live here — nowhere else in the app talks to LiveKit.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 from asgiref.sync import async_to_sync
@@ -77,6 +78,7 @@ async def publish_state(room_name: str, state: RoomState) -> None:
 
 ROOM_EMPTY_TIMEOUT_SECONDS = 60 * 60  # 1 hour
 MAX_PARTICIPANTS = 10
+EVERYONE_MESSAGE_TOPIC = "totem-everyone-message"
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +209,31 @@ async def _remove_participant(room_name: str, identity: str, reason: RemoveReaso
                 "Failed to send remove data message to %s in room %s, falling back to hard remove", identity, room_name
             )
             await lkapi.room.remove_participant(api.RoomParticipantIdentity(room=room_name, identity=identity))
+
+
+async def _publish_everyone_message(room_name: str, payload: dict[str, str]) -> None:
+    async with _get_api() as lkapi:
+        await lkapi.room.send_data(
+            api.SendDataRequest(
+                room=room_name,
+                topic=EVERYONE_MESSAGE_TOPIC,
+                data=json.dumps(payload, separators=(",", ":")).encode(),
+                kind=api.DataPacket.Kind.RELIABLE,
+            )
+        )
+
+
+@async_to_sync
+async def publish_everyone_message(room_name: str, payload: dict[str, str]) -> None:
+    """Publish reliable Everyone events through LiveKit's server RoomService.
+
+    The SDK sends an authenticated room-admin RPC, but its Python API contract
+    does not specify receiver-visible sender metadata. Client rollout is blocked
+    until each receiver verifies the metadata exposed by its LiveKit SDK can
+    distinguish server-originated packets from participant packets. The topic and
+    payload do not authenticate senders.
+    """
+    await _publish_everyone_message(room_name, payload)
 
 
 @async_to_sync

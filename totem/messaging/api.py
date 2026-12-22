@@ -9,6 +9,7 @@ from ninja import Query, Router, Status
 from ninja.errors import HttpError
 from ninja.pagination import paginate
 
+from totem.notifications.schemas import MessageNotificationPayload
 from totem.spaces.models import Session
 from totem.users.models import User
 
@@ -20,6 +21,7 @@ from .schemas import (
     EditMessageSchema,
     MessagePageSchema,
     MessageSchema,
+    MessagingChangedPayload,
     MessagingErrorSchema,
     ReadStateSchema,
     RecipientSchema,
@@ -44,6 +46,8 @@ from .services import (
 )
 
 router = Router(tags=["messages"])
+router.webhook(MessageNotificationPayload)
+router.webhook(MessagingChangedPayload)
 
 
 ERROR = {

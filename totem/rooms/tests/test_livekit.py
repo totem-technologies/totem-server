@@ -11,6 +11,7 @@ from totem.rooms.livekit import (
     get_connected_participants,
     mute_all_participants,
     mute_participant,
+    publish_everyone_message,
     remove_participant,
 )
 from totem.users.tests.factories import UserFactory
@@ -149,6 +150,26 @@ class TestGetConnectedParticipants:
             identities = get_connected_participants("room-1")
 
         assert identities is None
+
+
+# ---------------------------------------------------------------------------
+# publish_everyone_message
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.enable_socket
+class TestPublishEveryoneMessage:
+    @override_settings(**LK_SETTINGS)
+    def test_publishes_reliable_payload_on_dedicated_topic(self):
+        mock_lkapi = _make_mock_lkapi()
+        mock_lkapi.room.send_data = AsyncMock()
+        with patch("totem.rooms.livekit.api.LiveKitAPI", return_value=mock_lkapi):
+            publish_everyone_message("room-1", {"action": "unsend", "message_id": "m-1"})
+        request = mock_lkapi.room.send_data.call_args.args[0]
+        assert request.room == "room-1"
+        assert request.topic == "totem-everyone-message"
+        assert request.kind == api.DataPacket.Kind.RELIABLE
+        assert request.data == b'{"action":"unsend","message_id":"m-1"}'
 
 
 # ---------------------------------------------------------------------------

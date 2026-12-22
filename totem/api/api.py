@@ -6,7 +6,6 @@ from ninja import File, NinjaAPI, Router, Schema, Status
 from ninja.files import UploadedFile
 
 from totem.messaging.services import RateLimitExceeded
-from totem.notifications.schemas import MessageNotificationPayload, SessionNotificationPayload
 from totem.spaces.api import router as spaces_router
 from totem.users.models import User
 from totem.users.schemas import ProfileAvatarTypeEnum, PublicUserSchema
@@ -21,8 +20,6 @@ api.add_router("/spaces/", spaces_router)
 
 
 mobile_api = NinjaAPI(title="Totem Mobile API", version="1", urls_namespace="mobile-api")
-mobile_api.webhook(SessionNotificationPayload)
-mobile_api.webhook(MessageNotificationPayload)
 mobile_api.add_router("/protected/", mobile_router)
 mobile_api.add_router("/auth/", auth_router)
 

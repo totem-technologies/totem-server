@@ -125,6 +125,7 @@ class TestSendMessage:
 
         with (
             patch("totem.messaging.services.send_message_notifications") as notify,
+            patch("totem.messaging.livekit.dispatch_message_changed", return_value=set()) as dispatch,
             django_capture_on_commit_callbacks(execute=True),
         ):
             first, created = send_message(keeper, str(conversation.public_id), "  hello  ", client_id)
@@ -137,6 +138,23 @@ class TestSendMessage:
         conversation.refresh_from_db()
         assert conversation.keeper_last_read_at is None
         notify.assert_called_once_with(participant.pk)
+        dispatch.assert_called_once()
+
+    def test_livekit_delivery_suppresses_duplicate_push(self, django_capture_on_commit_callbacks):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        SessionFactory(space__author=keeper).attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+
+        with (
+            patch("totem.messaging.services.send_message_notifications") as notify,
+            patch("totem.messaging.livekit.dispatch_message_changed", return_value={participant.slug}) as dispatch,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            send_message(keeper, str(conversation.public_id), "hello", uuid4())
+
+        dispatch.assert_called_once()
+        notify.assert_not_called()
 
     def test_notification_failure_does_not_fail_send(self, django_capture_on_commit_callbacks):
         keeper = KeeperProfileFactory().user
@@ -153,6 +171,27 @@ class TestSendMessage:
         assert created
         assert message.pk is not None
         notify.assert_called_once_with(participant.pk)
+
+    def test_message_dispatch_runs_after_commit_and_failure_does_not_fail_send(
+        self, django_capture_on_commit_callbacks
+    ):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        SessionFactory(space__author=keeper).attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+
+        with (
+            patch(
+                "totem.messaging.services._dispatch_message_change", side_effect=RuntimeError("dispatch failed")
+            ) as dispatch,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            with transaction.atomic():
+                message, created = send_message(keeper, str(conversation.public_id), "hello", uuid4())
+                assert message.pk is not None and created
+                dispatch.assert_not_called()
+
+        dispatch.assert_called_once()
 
     def test_notification_is_not_sent_when_message_transaction_rolls_back(self, django_capture_on_commit_callbacks):
         keeper = KeeperProfileFactory().user
@@ -217,6 +256,24 @@ class TestSendMessage:
         with pytest.raises(MessagingError, match="invalid_message_context"):
             send_message(keeper, str(conversation.public_id), "hello", uuid4(), session_slug=session.slug)
 
+    def test_mark_read_dispatches_only_for_reader_and_only_when_unread(self, django_capture_on_commit_callbacks):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        SessionFactory(space__author=keeper).attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        Message.objects.create(conversation=conversation, sender=keeper, text="incoming")
+
+        with (
+            patch("totem.messaging.services._dispatch_message_change") as dispatch,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            mark_read(participant, str(conversation.public_id))
+            mark_read(participant, str(conversation.public_id))
+
+        dispatch.assert_called_once()
+        assert dispatch.call_args.args == (conversation, participant.pk)
+        assert dispatch.call_args.kwargs == {"only_user_id": participant.pk}
+
     def test_mark_read_updates_member_timestamp_and_inbox_unread_state(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
@@ -227,6 +284,8 @@ class TestSendMessage:
 
         assert conversation_inbox_queryset(participant).get(pk=conversation.pk)._is_unread is True
         assert conversation_inbox_queryset(keeper).get(pk=conversation.pk)._is_unread is True
+        Message.objects.filter(conversation=conversation, sender=keeper).update(deleted_at=timezone.now())
+        assert conversation_inbox_queryset(participant).get(pk=conversation.pk)._is_unread is False
         mark_read(participant, str(conversation.public_id))
         conversation.refresh_from_db()
         assert conversation.participant_last_read_at is not None
@@ -302,7 +361,7 @@ class TestMessageChanges:
         assert list(edited.revisions.values_list("old_text", flat=True)) == ["original", "edited"]
         assert retried.pk == edited.pk
         assert retried.text == "second edit"
-        assert notify.call_count == 2
+        notify.assert_not_called()
 
     def test_original_sender_can_delete_without_leaking_content(self, django_capture_on_commit_callbacks):
         keeper = KeeperProfileFactory().user
@@ -324,7 +383,7 @@ class TestMessageChanges:
         assert deleted.text == "secret text"
         assert deleted.deleted_at is not None
         assert deleted.revisions.count() == 0
-        assert notify.call_count == 1
+        notify.assert_not_called()
 
     def test_inactive_user_does_not_see_archived_conversation(self):
         keeper = KeeperProfileFactory().user

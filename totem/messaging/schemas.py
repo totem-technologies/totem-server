@@ -5,6 +5,10 @@ from uuid import UUID
 from ninja import Field, Schema
 
 
+class MessagingChangedPayload(Schema):
+    type: Literal["messaging_changed"] = "messaging_changed"
+
+
 class MessagingErrorSchema(Schema):
     detail: str | list[dict[str, object]]
 

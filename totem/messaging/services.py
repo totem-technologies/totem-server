@@ -237,7 +237,7 @@ def authorized_conversation_queryset(user: User) -> QuerySet[Conversation]:
 def conversation_inbox_queryset(user: User) -> QuerySet[Conversation]:
     latest = Message.objects.filter(conversation_id=OuterRef("pk")).order_by("-date_created", "-pk")
     incoming = (
-        Message.objects.filter(conversation_id=OuterRef("pk"))
+        Message.objects.filter(conversation_id=OuterRef("pk"), deleted_at__isnull=True)
         .exclude(sender_id=user.pk)
         .annotate(
             _last_read_at=Case(
@@ -403,7 +403,9 @@ def send_message(
         raise MessagingError("idempotency_conflict") from None
     Conversation.objects.filter(pk=conversation.pk).update(date_modified=message.date_created)
     recipient_id = conversation.participant_id if sender.pk == conversation.keeper_id else conversation.keeper_id
-    transaction.on_commit(lambda: _notify_message_recipient(recipient_id))
+    transaction.on_commit(
+        lambda: _dispatch_message_change(conversation, recipient_id, notify_recipient=True), robust=True
+    )
     return message, True
 
 
@@ -454,7 +456,7 @@ def edit_message(user: User, conversation_id: str, message_id: str, text: str) -
     message.edited_at = timezone.now()
     message.save(update_fields=["text", "edited_at", "date_modified"])
     recipient_id = conversation.participant_id if user.pk == conversation.keeper_id else conversation.keeper_id
-    transaction.on_commit(lambda: _notify_message_recipient(recipient_id))
+    transaction.on_commit(lambda: _dispatch_message_change(conversation, recipient_id), robust=True)
     return message, True
 
 
@@ -473,17 +475,28 @@ def delete_message(user: User, conversation_id: str, message_id: str) -> tuple[M
     message.deleted_at = timezone.now()
     message.save(update_fields=["deleted_at", "date_modified"])
     recipient_id = conversation.participant_id if user.pk == conversation.keeper_id else conversation.keeper_id
-    transaction.on_commit(lambda: _notify_message_recipient(recipient_id))
+    transaction.on_commit(lambda: _dispatch_message_change(conversation, recipient_id), robust=True)
     return message, True
 
 
-def _notify_message_recipient(user_id: int | None) -> None:
-    if user_id is None:
-        return
-    try:
-        send_message_notifications(user_id)
-    except Exception as error:
-        logger.warning("Could not deliver messaging notification (%s)", type(error).__name__)
+def _dispatch_message_change(
+    conversation: Conversation,
+    recipient_id: int | None,
+    *,
+    notify_recipient: bool = False,
+    only_user_id: int | None = None,
+) -> None:
+    from .livekit import dispatch_message_changed
+
+    member_ids = {pk for pk in (conversation.keeper_id, conversation.participant_id) if pk is not None}
+    delivered = dispatch_message_changed(member_ids, only_user_id)
+    if notify_recipient and recipient_id is not None:
+        recipient_slug = User.objects.filter(pk=recipient_id).values_list("slug", flat=True).first()
+        if recipient_slug not in delivered:
+            try:
+                send_message_notifications(recipient_id)
+            except Exception as error:
+                logger.warning("Could not deliver messaging notification (%s)", type(error).__name__)
 
 
 @transaction.atomic
@@ -491,5 +504,12 @@ def mark_read(user: User, conversation_id: str) -> None:
     user, conversation = _lock_authorized_conversation(user, conversation_id)
 
     field = "keeper_last_read_at" if user.pk == conversation.keeper_id else "participant_last_read_at"
+    previous_read_at = getattr(conversation, field)
+    incoming = Message.objects.filter(conversation=conversation, deleted_at__isnull=True).exclude(sender_id=user.pk)
+    changed = incoming.filter(Q(date_created__gt=previous_read_at) if previous_read_at else Q()).exists()
     setattr(conversation, field, timezone.now())
     conversation.save(update_fields=[field])
+    if changed:
+        transaction.on_commit(
+            lambda: _dispatch_message_change(conversation, user.pk, only_user_id=user.pk), robust=True
+        )
