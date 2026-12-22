@@ -25,7 +25,6 @@ from .livekit import (
     get_connected_participants,
     mute_all_participants,
     mute_participant,
-    publish_everyone_message,
     publish_state,
     remove_participant,
 )
@@ -37,7 +36,6 @@ from .schemas import (
     EndRoomEvent,
     ErrorCode,
     EventRequest,
-    EveryoneMessageRequest,
     ForcePassStickEvent,
     JoinResponse,
     RemoveParticipantPayload,
@@ -119,52 +117,6 @@ def post_event(
             remove_participant(session_slug, slug, reason=RemoveReason.BAN)
 
     return Status(200, state)
-
-
-@router.post(
-    "/{session_slug}/everyone-message",
-    response={200: None, **ERROR_RESPONSES},
-    summary="Send or unsend an Everyone message",
-    description="Keeper-only, ephemeral Everyone message event delivered via LiveKit.",
-)
-def everyone_message(request: HttpRequest, session_slug: str, body: EveryoneMessageRequest):
-    user: User = request.user  # type: ignore
-    if getattr(request, "impersonator", None) is not None or getattr(user, "is_impersonate", False):
-        return RoomErrorResponse(
-            code=ErrorCode.NOT_KEEPER, message="Impersonated requests cannot send Everyone messages"
-        ).as_http_response()
-    room = Room.objects.for_session(session_slug).first()
-    if room is None:
-        return RoomErrorResponse(code=ErrorCode.NOT_FOUND, message="Room not found").as_http_response()
-    if room.status != RoomStatus.ACTIVE:
-        return RoomErrorResponse(code=ErrorCode.ROOM_NOT_ACTIVE, message="Room is not active").as_http_response()
-    if user.slug in room.banned_participants:
-        return RoomErrorResponse(code=ErrorCode.BANNED, message="You are banned from this room").as_http_response()
-    if user.slug != room.keeper and not room.session.attendees.filter(slug=user.slug).exists():
-        return RoomErrorResponse(
-            code=ErrorCode.NOT_IN_ROOM, message="You are not an active room attendee"
-        ).as_http_response()
-    if user.slug != room.keeper:
-        return RoomErrorResponse(
-            code=ErrorCode.NOT_KEEPER, message="Only the keeper can send Everyone messages"
-        ).as_http_response()
-    if body.action == "send" and (body.message is None or not body.message.strip()):
-        return RoomErrorResponse(
-            code=ErrorCode.INVALID_TRANSITION, message="A message is required to send"
-        ).as_http_response()
-
-    payload: dict[str, str] = {"action": body.action, "message_id": body.message_id}
-    if body.action == "send":
-        payload["message"] = body.message or ""
-    try:
-        publish_everyone_message(session_slug, payload)
-    except LiveKitConfigurationError as error:
-        logger.warning("Failed to publish Everyone message (%s)", type(error).__name__)
-        return RoomErrorResponse(code=ErrorCode.LIVEKIT_ERROR, message="LiveKit is not configured").as_http_response()
-    except Exception as error:
-        logger.warning("Failed to publish Everyone message (%s)", type(error).__name__)
-        return RoomErrorResponse(code=ErrorCode.LIVEKIT_ERROR, message="Could not publish message").as_http_response()
-    return Status(200, None)
 
 
 @router.get(

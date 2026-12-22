@@ -1,16 +1,27 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Barrier
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
-from django.db import close_old_connections, transaction
+from auditlog.models import LogEntry
+from django.db import IntegrityError, close_old_connections, transaction
+from django.http import Http404
+from django.test import Client, RequestFactory
+from django.urls import reverse
 from django.utils import timezone
+from livekit import api
 
-from totem.messaging.models import Conversation, Message
+from totem.messaging.api import get_conversation
+from totem.messaging.livekit import dispatch_message_changed
+from totem.messaging.models import Conversation, Message, MessageRevision
 from totem.messaging.services import (
     MessagingError,
+    RateLimitExceeded,
+    _dispatch_bulk_message_changes,
     can_start_conversation,
     can_view_conversation,
     conversation_inbox_queryset,
@@ -19,6 +30,7 @@ from totem.messaging.services import (
     eligible_peer_queryset,
     mark_read,
     resolve_conversation,
+    send_bulk_messages,
     send_message,
     session_messaging_capabilities,
     valid_session_pair,
@@ -115,6 +127,163 @@ class TestSessionRelativeEligibility:
 
 @pytest.mark.django_db
 class TestSendMessage:
+    def test_livekit_failure_still_sends_firebase(self, django_capture_on_commit_callbacks):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        SessionFactory(space__author=keeper).attendees.add(participant)
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        with (
+            patch("totem.messaging.livekit.dispatch_message_changed", side_effect=RuntimeError("offline")),
+            patch("totem.messaging.services.send_message_notifications") as notify,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            send_message(keeper, str(conversation.public_id), "hello", uuid4())
+        notify.assert_called_once_with(participant.pk)
+
+    def test_bulk_send_creates_messages_atomically_and_dispatches_once_per_batch(
+        self, django_capture_on_commit_callbacks
+    ):
+        keeper = KeeperProfileFactory().user
+        participants = [UserFactory() for _ in range(2)]
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(*participants)
+        client_ids = [uuid4(), uuid4()]
+
+        with (
+            patch("totem.messaging.services.send_message_notifications") as notify,
+            patch("totem.messaging.livekit.dispatch_message_changed", return_value=set()) as dispatch,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            results = send_bulk_messages(
+                keeper,
+                session.slug,
+                "  hello group  ",
+                [(participant.slug, client_id) for participant, client_id in zip(participants, client_ids)],
+            )
+
+        assert len(results) == 2
+        assert all(created and message.text == "hello group" for message, created in results)
+        assert {message.sender_id for message, _ in results} == {keeper.pk}
+        assert notify.call_count == 2
+        dispatch.assert_called_once()
+
+    def test_bulk_send_rejects_banned_recipient_without_partial_writes(self):
+        keeper = KeeperProfileFactory().user
+        participants = [UserFactory() for _ in range(2)]
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(*participants)
+        room = Room.objects.get_or_create_for_session(session)
+        room.banned_participants = [participants[1].slug]
+        room.save(update_fields=["banned_participants"])
+
+        with pytest.raises(MessagingError):
+            send_bulk_messages(
+                keeper,
+                session.slug,
+                "hello",
+                [(participant.slug, uuid4()) for participant in participants],
+            )
+
+        assert Message.objects.filter(sender=keeper).count() == 0
+
+    def test_bulk_send_rejects_inconsistent_uuids_for_duplicate_recipients(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        first_id, later_id = uuid4(), uuid4()
+
+        with pytest.raises(MessagingError, match="invalid_recipients"):
+            send_bulk_messages(
+                keeper,
+                session.slug,
+                "hello",
+                [(participant.slug, first_id), (participant.slug, later_id)],
+            )
+        assert not Message.objects.exists()
+
+    def test_bulk_send_rolls_back_when_later_recipient_has_idempotency_conflict(self):
+        keeper = KeeperProfileFactory().user
+        participants = [UserFactory() for _ in range(2)]
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(*participants)
+        later_id = uuid4()
+        later_conversation = Conversation.objects.create(keeper=keeper, participant=participants[1])
+        existing, _ = send_message(keeper, str(later_conversation.public_id), "different", later_id)
+
+        with pytest.raises(MessagingError, match="idempotency_conflict"):
+            send_bulk_messages(
+                keeper,
+                session.slug,
+                "hello",
+                [(participants[0].slug, uuid4()), (participants[1].slug, later_id)],
+            )
+
+        assert Message.objects.filter(sender=keeper).count() == 1
+        assert Message.objects.get(pk=existing.pk).text == "different"
+        assert not Conversation.objects.filter(keeper=keeper, participant=participants[0]).exists()
+
+    def test_bulk_send_obeys_global_sender_rate_limit(self):
+        keeper = KeeperProfileFactory().user
+        participants = [UserFactory() for _ in range(10)]
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(*participants)
+        for participant in participants:
+            conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+            for _ in range(10):
+                Message.objects.create(conversation=conversation, sender=keeper, text="old")
+
+        with pytest.raises(RateLimitExceeded):
+            send_bulk_messages(keeper, session.slug, "hello", [(participants[0].slug, uuid4())])
+
+        assert Message.objects.filter(sender=keeper).count() == 100
+
+    def test_bulk_send_all_retries_do_not_dispatch(self, django_capture_on_commit_callbacks):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        recipient = (participant.slug, uuid4())
+        send_bulk_messages(keeper, session.slug, "hello", [recipient])
+
+        with (
+            patch("totem.messaging.livekit.dispatch_message_changed") as dispatch,
+            patch("totem.messaging.services.send_message_notifications") as notify,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            retry = send_bulk_messages(keeper, session.slug, "hello", [recipient])
+
+        assert retry[0][1] is False
+        dispatch.assert_not_called()
+        notify.assert_not_called()
+
+    def test_bulk_dispatch_still_notifies_when_livekit_dispatch_fails(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+
+        with (
+            patch("totem.messaging.livekit.dispatch_message_changed", side_effect=RuntimeError("offline")),
+            patch("totem.messaging.services.send_message_notifications") as notify,
+        ):
+            _dispatch_bulk_message_changes([(conversation, participant.pk)])
+
+        notify.assert_called_once_with(participant.pk)
+
+    def test_bulk_send_retries_by_recipient_client_uuid(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        recipient = (participant.slug, uuid4())
+
+        first = send_bulk_messages(keeper, session.slug, "hello", [recipient])
+        retry = send_bulk_messages(keeper, session.slug, "hello", [recipient])
+
+        assert first[0][0].pk == retry[0][0].pk
+        assert first[0][1] is True
+        assert retry[0][1] is False
+
     def test_send_trims_text_and_exact_retry_returns_original_message(self, django_capture_on_commit_callbacks):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
@@ -507,3 +676,372 @@ class TestMessagingConcurrency:
         historical.refresh_from_db()
         assert historical.text == "history"
         assert Message.objects.filter(conversation=conversation).count() in (1, 2)
+
+
+@pytest.mark.django_db
+class TestMessagingModels:
+    def test_conversation_is_unique_unordered_pair_and_not_self(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        Conversation.objects.create(keeper=keeper, participant=participant)
+        with pytest.raises(IntegrityError), transaction.atomic():
+            Conversation.objects.create(keeper=participant, participant=keeper)
+        with pytest.raises(IntegrityError), transaction.atomic():
+            Conversation.objects.create(keeper=keeper, participant=keeper)
+
+    def test_deleted_user_archives_conversation_and_sender_identity(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+        message = Message.objects.create(conversation=conversation, sender=participant, text="private history")
+
+        participant.delete()
+
+        conversation.refresh_from_db()
+        message.refresh_from_db()
+        assert conversation.participant_id is None
+        assert message.sender_id is None
+        assert message.text == "private history"
+
+    def test_message_retry_key_is_unique_per_sender_across_conversations(self):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        other = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant, other)
+        first = Conversation.objects.create(keeper=keeper, participant=participant)
+        second = Conversation.objects.create(keeper=keeper, participant=other)
+        key = "3fb7a6e2-981e-43b9-b335-0c81ce8c8780"
+        Message.objects.create(conversation=first, sender=keeper, text="Hi", client_message_id=key)
+        with pytest.raises(IntegrityError), transaction.atomic():
+            Message.objects.create(conversation=first, sender=keeper, text="again", client_message_id=key)
+        with pytest.raises(IntegrityError), transaction.atomic():
+            Message.objects.create(conversation=second, sender=keeper, text="Hi", client_message_id=key)
+        Message.objects.create(conversation=second, sender=other, text="Hi", client_message_id=key)
+
+
+@pytest.mark.parametrize("deleted_member_sent_message", [True, False], ids=["sender", "recipient"])
+@pytest.mark.django_db
+def test_account_deletion_archives_message_and_revision(deleted_member_sent_message):
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    SessionFactory(space__author=keeper).attendees.add(participant)
+    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+    sender = participant if deleted_member_sent_message else keeper
+    message, _ = send_message(sender, str(conversation.public_id), "Original", uuid4())
+    edited, _ = edit_message(sender, str(conversation.public_id), str(message.public_id), "Edited")
+
+    participant.delete()
+
+    conversation.refresh_from_db()
+    edited.refresh_from_db()
+    assert conversation.messages.filter(pk=message.pk).exists()
+    assert edited.text == "Edited"
+    assert edited.sender_id == (None if deleted_member_sent_message else keeper.pk)
+    assert list(edited.revisions.values_list("old_text", flat=True)) == ["Original"]
+
+
+@pytest.mark.django_db
+def test_deleting_multiple_participants_preserves_each_conversation_for_shared_keeper():
+    keeper = KeeperProfileFactory().user
+    participants = [UserFactory(), UserFactory()]
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(*participants)
+    conversations = [Conversation.objects.create(keeper=keeper, participant=user) for user in participants]
+    messages = [
+        Message.objects.create(conversation=conversation, sender=keeper, text=f"private-{index}")
+        for index, conversation in enumerate(conversations)
+    ]
+
+    for participant in participants:
+        participant.delete()
+
+    for conversation, message in zip(conversations, messages, strict=True):
+        conversation.refresh_from_db()
+        message.refresh_from_db()
+        assert conversation.messages.filter(pk=message.pk).exists()
+        assert message.text.startswith("private-")
+
+
+@pytest.mark.django_db
+def test_same_email_re_registration_cannot_access_old_conversation_endpoints(settings):
+    settings.MESSAGING_ENABLED = True
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory(email="same@example.com")
+    SessionFactory(space__author=keeper).attendees.add(participant)
+    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+    message = Message.objects.create(conversation=conversation, sender=keeper, text="private history")
+    email = participant.email
+
+    participant.delete()
+    replacement = UserFactory(email=email)
+    SessionFactory(space__author=keeper).attendees.add(replacement)
+    client = Client()
+    client.force_login(replacement)
+    conversation_id = str(conversation.public_id)
+
+    assert replacement.pk != participant.pk
+    assert (
+        client.get(reverse("mobile-api:messages_history", kwargs={"conversation_id": conversation_id})).status_code
+        == 404
+    )
+    assert (
+        client.post(reverse("mobile-api:messages_read", kwargs={"conversation_id": conversation_id})).status_code == 404
+    )
+    assert (
+        client.patch(
+            reverse(
+                "mobile-api:messages_edit",
+                kwargs={"conversation_id": conversation_id, "message_id": str(message.public_id)},
+            ),
+            {"text": "tampered"},
+            content_type="application/json",
+        ).status_code
+        == 404
+    )
+    assert (
+        client.delete(
+            reverse(
+                "mobile-api:messages_delete",
+                kwargs={"conversation_id": conversation_id, "message_id": str(message.public_id)},
+            )
+        ).status_code
+        == 404
+    )
+    assert Message.objects.filter(pk=message.pk, text="private history").exists()
+
+
+@pytest.mark.django_db
+def test_reassigned_keeper_cannot_access_conversation_as_new_session_author(settings):
+    settings.MESSAGING_ENABLED = True
+    former_keeper = KeeperProfileFactory().user
+    new_keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    session = SessionFactory(space__author=former_keeper)
+    session.attendees.add(participant)
+    conversation = Conversation.objects.create(keeper=former_keeper, participant=participant)
+    Message.objects.create(conversation=conversation, sender=former_keeper, text="private history")
+
+    session.space.author = new_keeper
+    session.space.save(update_fields=["author"])
+    client = Client()
+    client.force_login(new_keeper)
+    conversation_id = str(conversation.public_id)
+
+    assert (
+        client.get(
+            reverse("mobile-api:messages_conversation_detail", kwargs={"conversation_id": conversation_id})
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(reverse("mobile-api:messages_history", kwargs={"conversation_id": conversation_id})).status_code
+        == 404
+    )
+    assert (
+        client.post(reverse("mobile-api:messages_read", kwargs={"conversation_id": conversation_id})).status_code == 404
+    )
+
+
+@pytest.mark.django_db
+def test_message_mutation_cannot_cross_conversation_or_member_boundaries():
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    other = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant, other)
+    first = Conversation.objects.create(keeper=keeper, participant=participant)
+    second = Conversation.objects.create(keeper=keeper, participant=other)
+    message = Message.objects.create(conversation=first, sender=keeper, text="private")
+
+    with pytest.raises(MessagingError):
+        edit_message(keeper, str(second.public_id), str(message.public_id), "leaked")
+    with pytest.raises(MessagingError):
+        delete_message(keeper, str(second.public_id), str(message.public_id))
+    with pytest.raises(MessagingError):
+        edit_message(other, str(second.public_id), str(message.public_id), "leaked")
+
+    message.refresh_from_db()
+    assert message.text == "private"
+    assert Message.objects.filter(pk=message.pk).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_message_mutation_rollback_does_not_notify():
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    SessionFactory(space__author=keeper).attendees.add(participant)
+    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+    message = Message.objects.create(conversation=conversation, sender=keeper, text="before")
+
+    with patch("totem.messaging.services.send_message_notifications") as notify:
+        with pytest.raises(RuntimeError, match="rollback"):
+            with transaction.atomic():
+                edit_message(keeper, str(conversation.public_id), str(message.public_id), "after")
+                raise RuntimeError("rollback")
+
+    message.refresh_from_db()
+    assert message.text == "before"
+    notify.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_impersonated_staff_request_cannot_read_conversation(settings):
+    settings.MESSAGING_ENABLED = True
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    staff = UserFactory(is_staff=True)
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant)
+    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+    request = RequestFactory().get("/")
+    request.user = keeper
+    request.impersonator = staff
+
+    with pytest.raises(Http404):
+        get_conversation(request, str(conversation.public_id))
+
+
+@pytest.mark.django_db
+def test_message_lifecycle_does_not_audit_private_content():
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    SessionFactory(space__author=keeper).attendees.add(participant)
+    conversation = Conversation.objects.create(keeper=keeper, participant=participant)
+    private_text = "private-audit-content-9f6b1d"
+    message, _ = send_message(keeper, str(conversation.public_id), private_text, uuid4())
+
+    edited_text = "edited-private-audit-content-9f6b1d"
+    message, _ = edit_message(keeper, str(conversation.public_id), str(message.public_id), edited_text)
+    delete_message(keeper, str(conversation.public_id), str(message.public_id))
+
+    revision = MessageRevision.objects.get(message=message)
+    assert revision.old_text == private_text
+    assert Message.objects.filter(pk=message.pk, text=edited_text, deleted_at__isnull=False).exists()
+
+    audit_changes = LogEntry.objects.values_list("changes", flat=True)
+    assert not any(
+        private_text in json.dumps(changes) or edited_text in json.dumps(changes) for changes in audit_changes
+    )
+
+
+def test_messaging_changed_payload_is_exposed_in_mobile_openapi():
+    from totem.api.api import mobile_api
+
+    openapi = mobile_api.get_openapi_schema()
+    assert {"MessagingChangedPayload", "MessageNotificationPayload", "SessionNotificationPayload"} <= set(
+        openapi["webhooks"]
+    )
+    schema = openapi["components"]["schemas"]["MessagingChangedPayload"]
+    assert schema["properties"]["type"]["const"] == "messaging_changed"
+
+
+@pytest.mark.django_db
+def test_dispatch_targets_only_connected_members_with_reliable_payload(settings):
+    settings.LIVEKIT_API_KEY = "key"
+    settings.LIVEKIT_API_SECRET = "secret"
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    outsider = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    session.attendees.add(participant, outsider)
+    session.joined.add(keeper)
+    Room.objects.create(session=session, keeper=keeper.slug)
+
+    active = MagicMock(identity=participant.slug, state=api.ParticipantInfo.State.ACTIVE)
+    connected_keeper = MagicMock(identity=keeper.slug, state=api.ParticipantInfo.State.ACTIVE)
+    connected_outsider = MagicMock(identity=outsider.slug, state=api.ParticipantInfo.State.ACTIVE)
+    client = MagicMock()
+    client.room.list_rooms = AsyncMock(return_value=MagicMock(rooms=[SimpleNamespace(name=session.slug)]))
+    client.room.list_participants = AsyncMock(
+        return_value=MagicMock(participants=[active, connected_keeper, connected_outsider])
+    )
+    client.room.send_data = AsyncMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+
+    with patch("totem.messaging.livekit._get_api", return_value=client):
+        delivered = dispatch_message_changed({keeper.pk, participant.pk})
+
+    assert delivered == {participant.slug, keeper.slug}
+    request = client.room.send_data.await_args.args[0]
+    assert request.topic == "totem.messaging.changed"
+    assert request.data == b'{"type":"messaging_changed"}'
+    assert set(request.destination_identities) == {participant.slug, keeper.slug}
+    assert request.kind == api.DataPacket.Kind.RELIABLE
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("fail_keeper_room", [False, True])
+def test_dispatch_targets_members_in_different_sessions_and_continues_after_room_failure(settings, fail_keeper_room):
+    settings.LIVEKIT_API_KEY = "key"
+    settings.LIVEKIT_API_SECRET = "secret"
+    keeper = KeeperProfileFactory().user
+    participant = UserFactory()
+    unrelated = UserFactory()
+    keeper_session = SessionFactory(space__author=UserFactory())
+    keeper_session.attendees.add(keeper)
+    participant_session = SessionFactory(space__author=UserFactory())
+    participant_session.attendees.add(participant, unrelated)
+    Room.objects.create(session=keeper_session, keeper=keeper.slug)
+    Room.objects.create(session=participant_session, keeper=participant.slug)
+
+    client = MagicMock()
+    client.room.list_rooms = AsyncMock(
+        return_value=MagicMock(
+            rooms=[SimpleNamespace(name=keeper_session.slug), SimpleNamespace(name=participant_session.slug)]
+        )
+    )
+
+    async def participants_for_room(request):
+        identity = keeper.slug if request.room == keeper_session.slug else participant.slug
+        return MagicMock(participants=[SimpleNamespace(identity=identity, state=api.ParticipantInfo.State.ACTIVE)])
+
+    async def send_to_room(request):
+        if fail_keeper_room and request.room == keeper_session.slug:
+            raise RuntimeError("first room unavailable")
+
+    client.room.list_participants = AsyncMock(side_effect=participants_for_room)
+    client.room.send_data = AsyncMock(side_effect=send_to_room)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+
+    with (
+        patch("totem.messaging.livekit._get_api", return_value=client),
+        patch("totem.messaging.livekit.send_message_notifications", create=True) as send_notification,
+    ):
+        delivered = dispatch_message_changed({keeper.pk, participant.pk})
+
+    send_notification.assert_not_called()
+    assert delivered == ({participant.slug} if fail_keeper_room else {keeper.slug, participant.slug})
+    assert client.room.send_data.await_count == 2
+    successful_request = next(
+        call.args[0] for call in client.room.send_data.await_args_list if call.args[0].room == participant_session.slug
+    )
+    assert successful_request.destination_identities == [participant.slug]
+
+
+@pytest.mark.django_db
+def test_outside_seeker_dispatches_to_connected_session_keeper(settings):
+    settings.LIVEKIT_API_KEY = "key"
+    settings.LIVEKIT_API_SECRET = "secret"
+    keeper = KeeperProfileFactory().user
+    seeker = UserFactory()
+    session = SessionFactory(space__author=keeper)
+    Room.objects.create(session=session, keeper=keeper.slug)
+    client = MagicMock()
+    client.room.list_rooms = AsyncMock(return_value=MagicMock(rooms=[SimpleNamespace(name=session.slug)]))
+    client.room.list_participants = AsyncMock(
+        return_value=MagicMock(
+            participants=[SimpleNamespace(identity=keeper.slug, state=api.ParticipantInfo.State.ACTIVE)]
+        )
+    )
+    client.room.send_data = AsyncMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+
+    with patch("totem.messaging.livekit._get_api", return_value=client):
+        delivered = dispatch_message_changed({keeper.pk, seeker.pk})
+
+    assert delivered == {keeper.slug}
+    assert client.room.send_data.await_args.args[0].destination_identities == [keeper.slug]

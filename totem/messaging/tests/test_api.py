@@ -1,15 +1,19 @@
 from datetime import timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from django.db import connection
-from django.test import Client
+from django.http import Http404
+from django.test import Client, RequestFactory, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
+from totem.messaging.everyone import EveryoneMessageRequest, EveryoneMessageSentPayload, everyone_message
 from totem.messaging.models import Conversation, Message
 from totem.rooms.models import Room
+from totem.rooms.schemas import RoomStatus
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.tests.factories import KeeperProfileFactory, UserFactory
 
@@ -35,6 +39,35 @@ def messaging_thread():
 
 @pytest.mark.django_db
 class TestMessagingAPI:
+    def test_keeper_can_publish_and_unsend_everyone_message(self, messaging_thread):
+        keeper, _, session, _ = messaging_thread
+        room = Room.objects.get_or_create_for_session(session)
+        room.status = RoomStatus.ACTIVE
+        room.save(update_fields=["status"])
+        client = Client()
+        client.force_login(keeper)
+        endpoint = f"/api/mobile/protected/messages/sessions/{session.slug}/everyone"
+        with patch("totem.messaging.everyone.publish_everyone_message") as publish:
+            sent = client.post(
+                endpoint, {"action": "send", "message_id": "m-1", "message": "hello"}, content_type="application/json"
+            )
+            unsent = client.post(endpoint, {"action": "unsend", "message_id": "m-1"}, content_type="application/json")
+        assert sent.status_code == unsent.status_code == 200, (sent.content, unsent.content)
+        assert publish.call_count == 2
+        assert publish.call_args.args[1].action == "unsend"
+
+    def test_keeper_can_send_bulk_messages(self, messaging_thread):
+        keeper, participant, session, _ = messaging_thread
+        client = Client()
+        client.force_login(keeper)
+        response = client.post(
+            f"/api/mobile/protected/messages/sessions/{session.slug}/bulk",
+            {"text": "Hello", "recipients": [{"recipient_slug": participant.slug, "client_message_id": str(uuid4())}]},
+            content_type="application/json",
+        )
+        assert response.status_code == 200
+        assert response.json()["items"][0]["text"] == "Hello"
+
     def test_conversation_workflow_allows_contextual_prejoin_message_and_reply(self):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
@@ -155,6 +188,13 @@ class TestMessagingAPI:
             )
         assert response.status_code == 429
         assert int(response["Retry-After"]) > 0
+        bulk = client.post(
+            f"/api/mobile/protected/messages/sessions/{session.slug}/bulk",
+            {"text": "x", "recipients": [{"recipient_slug": participant.slug, "client_message_id": str(uuid4())}]},
+            content_type="application/json",
+        )
+        assert bulk.status_code == 429
+        assert int(bulk["Retry-After"]) > 0
 
     def test_create_inbox_and_read_preserve_unread_state(self, messaging_thread):
         keeper, participant, _, conversation = messaging_thread
@@ -460,3 +500,69 @@ class TestMessagingAPI:
         assert first["count"] == 3
         assert len(first["items"]) == len(second["items"]) == 1
         assert second["items"][0]["slug"] != first["items"][0]["slug"]
+
+
+@pytest.mark.django_db
+@override_settings(MESSAGING_ENABLED=True)
+def test_keeper_can_send_everyone_message(client_with_user):
+    _, keeper = client_with_user
+    session = SessionFactory(space__author=keeper)
+    room = Room.objects.get_or_create_for_session(session)
+    room.status = RoomStatus.ACTIVE
+    room.save(update_fields=["status"])
+    request = RequestFactory().post("/")
+    request.user = keeper
+    body = EveryoneMessageRequest(action="send", message_id="m-1", message="Hello")
+
+    with patch("totem.messaging.everyone.publish_everyone_message") as publish:
+        response = everyone_message(request, session.slug, body)
+
+    assert response.status_code == 200
+    payload = publish.call_args.args[1]
+    assert isinstance(payload, EveryoneMessageSentPayload)
+    assert payload.model_dump_json(exclude_none=True) == '{"action":"send","message_id":"m-1","message":"Hello"}'
+
+
+@pytest.mark.django_db
+@override_settings(MESSAGING_ENABLED=True)
+def test_non_keeper_and_impersonated_keeper_cannot_send(client_with_user):
+    _, keeper = client_with_user
+    session = SessionFactory(space__author=keeper)
+    room = Room.objects.get_or_create_for_session(session)
+    room.status = RoomStatus.ACTIVE
+    room.save(update_fields=["status"])
+    body = EveryoneMessageRequest(action="send", message_id="m-1", message="Hello")
+    request = RequestFactory().post("/")
+    request.user = UserFactory()
+
+    with patch("totem.messaging.everyone.publish_everyone_message") as publish:
+        response = everyone_message(request, session.slug, body)
+        assert response.status_code == 403
+        request.user = keeper
+        request.impersonator = UserFactory()
+        with pytest.raises(Http404):
+            everyone_message(request, session.slug, body)
+
+    publish.assert_not_called()
+
+
+@pytest.mark.django_db
+@override_settings(MESSAGING_ENABLED=True)
+def test_message_must_be_nonempty(client_with_user):
+    _, keeper = client_with_user
+    session = SessionFactory(space__author=keeper)
+    room = Room.objects.get_or_create_for_session(session)
+    room.status = RoomStatus.ACTIVE
+    room.save(update_fields=["status"])
+    request = RequestFactory().post("/")
+    request.user = keeper
+
+    with patch("totem.messaging.everyone.publish_everyone_message") as publish:
+        response = everyone_message(
+            request,
+            session.slug,
+            EveryoneMessageRequest(action="send", message_id="m-1", message="  "),
+        )
+
+    assert response.status_code == 400
+    publish.assert_not_called()

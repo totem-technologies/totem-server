@@ -72,6 +72,20 @@ class SendMessageSchema(Schema):
     session_slug: str | None = None
 
 
+class BulkMessageRecipientSchema(Schema):
+    recipient_slug: str
+    client_message_id: UUID
+
+
+class BulkSendMessageSchema(Schema):
+    text: str = Field(min_length=1, max_length=4000)
+    recipients: list[BulkMessageRecipientSchema] = Field(min_length=1, max_length=100)
+
+
+class BulkMessageResponseSchema(Schema):
+    items: list[MessageSchema]
+
+
 class RecipientSchema(PeerSchema):
     recent_session_title: str | None
     recent_session_start: datetime | None

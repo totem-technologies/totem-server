@@ -3,7 +3,7 @@ from uuid import UUID
 from django.conf import settings
 from django.core.paginator import Paginator
 from django.db.models import F, Q
-from django.http import Http404, HttpRequest
+from django.http import Http404, HttpRequest, JsonResponse
 from django.shortcuts import get_object_or_404
 from ninja import Query, Router, Status
 from ninja.errors import HttpError
@@ -13,8 +13,12 @@ from totem.notifications.schemas import MessageNotificationPayload
 from totem.spaces.models import Session
 from totem.users.models import User
 
+from .everyone import EveryoneMessageSentPayload, EveryoneMessageUnsentPayload
+from .everyone import router as everyone_router
 from .models import Conversation, Message
 from .schemas import (
+    BulkMessageResponseSchema,
+    BulkSendMessageSchema,
     ConversationCreateSchema,
     ConversationPageSchema,
     ConversationSummarySchema,
@@ -30,6 +34,7 @@ from .schemas import (
 )
 from .services import (
     MessagingError,
+    RateLimitExceeded,
     _recipient_queryset,
     authorized_conversation_queryset,
     authorized_message_session_contexts,
@@ -39,6 +44,7 @@ from .services import (
     edit_message,
     eligible_session_participants,
     mark_read,
+    send_bulk_messages,
     send_message,
 )
 from .services import (
@@ -48,6 +54,9 @@ from .services import (
 router = Router(tags=["messages"])
 router.webhook(MessageNotificationPayload)
 router.webhook(MessagingChangedPayload)
+router.webhook(EveryoneMessageSentPayload)
+router.webhook(EveryoneMessageUnsentPayload)
+router.add_router("", everyone_router)
 
 
 ERROR = {
@@ -57,6 +66,12 @@ ERROR = {
     409: MessagingErrorSchema,
     422: MessagingErrorSchema,
 }
+
+
+def _rate_limit_response(error: RateLimitExceeded) -> JsonResponse:
+    response = JsonResponse({"detail": "rate_limited"}, status=429)
+    response["Retry-After"] = str(error.retry_after)
+    return response
 
 
 def _user(request: HttpRequest) -> User:
@@ -250,6 +265,8 @@ def post_message(request: HttpRequest, conversation_id: str, payload: SendMessag
             payload.client_message_id,
             session_slug=payload.session_slug,
         )
+    except RateLimitExceeded as error:
+        return _rate_limit_response(error)
     except MessagingError as error:
         if str(error) == "idempotency_conflict":
             raise HttpError(409, str(error)) from error
@@ -328,6 +345,40 @@ def list_recipients(request: HttpRequest, search: str | None = None):
         raise HttpError(422, "invalid_request")
     return _recipient_queryset(user, search=(search or "").strip()).order_by(
         F("_session_start").desc(nulls_last=True), "name", "pk"
+    )
+
+
+@router.post(
+    "/sessions/{session_slug}/bulk",
+    response={**ERROR, 200: BulkMessageResponseSchema, 429: MessagingErrorSchema},
+    url_name="messages_bulk",
+    operation_id="messages_bulk",
+)
+def post_bulk_messages(request: HttpRequest, session_slug: str, payload: BulkSendMessageSchema):
+    user = _user(request)
+    try:
+        results = send_bulk_messages(
+            user,
+            session_slug,
+            payload.text,
+            [(recipient.recipient_slug, recipient.client_message_id) for recipient in payload.recipients],
+        )
+    except RateLimitExceeded as error:
+        return _rate_limit_response(error)
+    except MessagingError as error:
+        if str(error) == "idempotency_conflict":
+            raise HttpError(409, str(error)) from error
+        if str(error) in {"invalid_message", "invalid_recipients", "recipient_unavailable"}:
+            raise HttpError(422, str(error)) from error
+        raise Http404 from error
+    messages_by_id = {
+        message.pk: message
+        for message in Message.objects.filter(pk__in=[message.pk for message, _ in results]).select_related(
+            "conversation__keeper", "conversation__participant", "sender", "session"
+        )
+    }
+    return BulkMessageResponseSchema(
+        items=_serialize_messages([messages_by_id[message.pk] for message, _ in results], user)
     )
 
 

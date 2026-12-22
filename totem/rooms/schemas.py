@@ -90,12 +90,6 @@ class RemoveParticipantPayload(Schema):
     reason: RemoveReason
 
 
-class EveryoneMessageRequest(Schema):
-    action: Literal["send", "unsend"]
-    message_id: str = Field(min_length=1, max_length=100)
-    message: str | None = Field(None, max_length=MAX_PROMPT_LENGTH)
-
-
 # ---------------------------------------------------------------------------
 # Status detail (discriminated union)
 # ---------------------------------------------------------------------------

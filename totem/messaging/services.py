@@ -359,6 +359,7 @@ def send_message(
     client_message_id: UUID,
     *,
     session_slug: str | None = None,
+    _dispatch: bool = True,
 ) -> tuple[Message, bool]:
     text = text.strip()
     if not text or len(text) > 4000:
@@ -403,10 +404,102 @@ def send_message(
         raise MessagingError("idempotency_conflict") from None
     Conversation.objects.filter(pk=conversation.pk).update(date_modified=message.date_created)
     recipient_id = conversation.participant_id if sender.pk == conversation.keeper_id else conversation.keeper_id
-    transaction.on_commit(
-        lambda: _dispatch_message_change(conversation, recipient_id, notify_recipient=True), robust=True
-    )
+    if _dispatch:
+        transaction.on_commit(
+            lambda: _dispatch_message_change(conversation, recipient_id, notify_recipient=True), robust=True
+        )
     return message, True
+
+
+BULK_MESSAGE_RECIPIENT_LIMIT = 100
+
+
+@transaction.atomic
+def send_bulk_messages(
+    user: User,
+    session_slug: str,
+    text: str,
+    recipients: list[tuple[str, UUID]],
+) -> list[tuple[Message, bool]]:
+    text = text.strip()
+    if not text or len(text) > 4000:
+        raise MessagingError("invalid_message")
+    if not recipients or len(recipients) > BULK_MESSAGE_RECIPIENT_LIMIT:
+        raise MessagingError("invalid_recipients")
+
+    unique_recipients: dict[str, UUID] = {}
+    ids_to_slugs: dict[UUID, str] = {}
+    for slug, client_message_id in recipients:
+        if slug in unique_recipients:
+            if unique_recipients[slug] != client_message_id:
+                raise MessagingError("invalid_recipients")
+            continue
+        if client_message_id in ids_to_slugs and ids_to_slugs[client_message_id] != slug:
+            raise MessagingError("idempotency_conflict")
+        unique_recipients[slug] = client_message_id
+        ids_to_slugs[client_message_id] = slug
+
+    session = Session.objects.visible_to(user).select_related("space", "room").filter(slug=session_slug).first()
+    if session is None or not can_manage_session_audience(user, session):
+        raise MessagingError("invalid_message_context")
+
+    by_slug = {
+        recipient.slug: recipient
+        for recipient in eligible_session_participants(session).filter(slug__in=unique_recipients).order_by("pk")
+    }
+    if set(by_slug) != set(unique_recipients):
+        raise MessagingError("recipient_unavailable")
+
+    participants = list(by_slug.values())
+    locked = _lock_users({user.pk, *(participant.pk for participant in participants)})
+    keeper = locked[user.pk]
+    if not is_messaging_keeper(keeper) or session.space.author_id != keeper.pk:
+        raise MessagingError("invalid_message_context")
+
+    results_by_slug: dict[str, tuple[Message, bool]] = {}
+    changed: list[tuple[Conversation, int]] = []
+    for slug, client_message_id in sorted(unique_recipients.items(), key=lambda item: by_slug[item[0]].pk):
+        recipient = locked[by_slug[slug].pk]
+        if not valid_session_pair(keeper, recipient, session):
+            raise MessagingError("recipient_unavailable")
+        conversation = resolve_conversation(keeper, recipient)
+        message, created = send_message(
+            keeper,
+            str(conversation.public_id),
+            text,
+            client_message_id,
+            session_slug=session.slug,
+            _dispatch=False,
+        )
+        results_by_slug[slug] = (message, created)
+        if created:
+            changed.append((conversation, recipient.pk))
+
+    if changed:
+        transaction.on_commit(lambda: _dispatch_bulk_message_changes(changed), robust=True)
+    return [results_by_slug[slug] for slug in unique_recipients]
+
+
+def _dispatch_bulk_message_changes(changed: list[tuple[Conversation, int]]) -> None:
+    member_ids = {
+        member_id
+        for conversation, _ in changed
+        for member_id in (conversation.keeper_id, conversation.participant_id)
+        if member_id is not None
+    }
+    try:
+        from .livekit import dispatch_message_changed
+
+        delivered = dispatch_message_changed(member_ids)
+    except Exception as error:
+        logger.warning("Could not dispatch bulk messaging change (%s)", type(error).__name__)
+        delivered = set()
+    for _, recipient_id in changed:
+        if User.objects.filter(pk=recipient_id).exclude(slug__in=delivered).exists():
+            try:
+                send_message_notifications(recipient_id)
+            except Exception as error:
+                logger.warning("Could not deliver messaging notification (%s)", type(error).__name__)
 
 
 def _lock_authorized_conversation(user: User, conversation_id: str) -> tuple[User, Conversation]:
@@ -486,10 +579,14 @@ def _dispatch_message_change(
     notify_recipient: bool = False,
     only_user_id: int | None = None,
 ) -> None:
-    from .livekit import dispatch_message_changed
-
     member_ids = {pk for pk in (conversation.keeper_id, conversation.participant_id) if pk is not None}
-    delivered = dispatch_message_changed(member_ids, only_user_id)
+    try:
+        from .livekit import dispatch_message_changed
+
+        delivered = dispatch_message_changed(member_ids, only_user_id)
+    except Exception as error:
+        logger.warning("Could not dispatch messaging change (%s)", type(error).__name__)
+        delivered = set()
     if notify_recipient and recipient_id is not None:
         recipient_slug = User.objects.filter(pk=recipient_id).values_list("slug", flat=True).first()
         if recipient_slug not in delivered:

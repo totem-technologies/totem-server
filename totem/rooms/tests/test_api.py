@@ -2,14 +2,12 @@ import datetime
 from unittest.mock import patch
 
 import pytest
-from django.test import Client, RequestFactory
+from django.test import Client
 from django.utils import timezone
 
-from totem.api.auth import generate_jwt_token
-from totem.rooms.api import everyone_message
 from totem.rooms.livekit import LiveKitConfigurationError
 from totem.rooms.models import Room, RoomEventLog
-from totem.rooms.schemas import EndReason, EveryoneMessageRequest, RemoveReason, RoomStatus, TurnState
+from totem.rooms.schemas import EndReason, RemoveReason, RoomStatus, TurnState
 from totem.spaces.models import SessionPrompt, SessionRound, SessionRoundState, Space
 from totem.spaces.tests.factories import SessionFactory
 from totem.users.models import User
@@ -30,168 +28,6 @@ def _get_state(client: Client, session_slug: str):
 
 def _post_reconcile(client: Client, session_slug: str):
     return client.post(f"/api/mobile/protected/rooms/{session_slug}/state/reconcile")
-
-
-def _post_everyone_message(client: Client, session_slug: str, data: dict):
-    return client.post(
-        f"/api/mobile/protected/rooms/{session_slug}/everyone-message",
-        data=data,
-        content_type="application/json",
-    )
-
-
-@pytest.mark.django_db
-class TestEveryoneMessage:
-    def test_keeper_sends_to_dedicated_livekit_topic(self, client_with_user: tuple[Client, User]):
-        client, keeper = client_with_user
-        session = SessionFactory(space__author=keeper)
-        session.attendees.add(keeper)
-        room = Room.objects.get_or_create_for_session(session)
-        room.status = RoomStatus.ACTIVE
-        room.save(update_fields=["status"])
-        with patch("totem.rooms.api.publish_everyone_message") as publish:
-            response = _post_everyone_message(
-                client,
-                session.slug,
-                {"action": "send", "message_id": "m-1", "message": "Hello"},
-            )
-        assert response.status_code == 200
-        publish.assert_called_once_with(session.slug, {"action": "send", "message_id": "m-1", "message": "Hello"})
-
-    def test_keeper_can_send_without_being_an_attendee(self, client_with_user: tuple[Client, User]):
-        client, keeper = client_with_user
-        session = SessionFactory(space__author=keeper)
-        room = Room.objects.get_or_create_for_session(session)
-        room.status = RoomStatus.ACTIVE
-        room.save(update_fields=["status"])
-        with patch("totem.rooms.api.publish_everyone_message") as publish:
-            response = _post_everyone_message(
-                client, session.slug, {"action": "send", "message_id": "m-1", "message": "Hello"}
-            )
-        assert response.status_code == 200
-        publish.assert_called_once()
-
-    def test_impersonated_keeper_cannot_send(self, client_with_user: tuple[Client, User]):
-        _client, keeper = client_with_user
-        request = RequestFactory().post("/")
-        request.user = keeper
-        request.impersonator = UserFactory()
-        body = EveryoneMessageRequest(action="send", message_id="m-1", message="Hello")
-        with patch("totem.rooms.api.publish_everyone_message") as publish:
-            response = everyone_message(request, "session-1", body)
-        assert response.status_code == 403
-        publish.assert_not_called()
-
-    def test_non_keeper_cannot_send(self, client_with_user: tuple[Client, User]):
-        client, user = client_with_user
-        keeper = UserFactory()
-        session = SessionFactory(space__author=keeper)
-        session.attendees.add(keeper, user)
-        room = Room.objects.get_or_create_for_session(session)
-        room.status = RoomStatus.ACTIVE
-        room.save(update_fields=["status"])
-        with patch("totem.rooms.api.publish_everyone_message") as publish:
-            response = _post_everyone_message(
-                client, session.slug, {"action": "send", "message_id": "m-1", "message": "Hello"}
-            )
-        assert response.status_code == 403
-        publish.assert_not_called()
-
-    def test_non_attendee_cannot_send(self, client_with_user: tuple[Client, User]):
-        _client, keeper = client_with_user
-        outsider = UserFactory()
-        client = Client(HTTP_AUTHORIZATION=f"Bearer {generate_jwt_token(outsider)}")
-        session = SessionFactory(space__author=keeper)
-        room = Room.objects.get_or_create_for_session(session)
-        room.status = RoomStatus.ACTIVE
-        room.save(update_fields=["status"])
-        with patch("totem.rooms.api.publish_everyone_message") as publish:
-            response = _post_everyone_message(
-                client, session.slug, {"action": "send", "message_id": "m-1", "message": "Hello"}
-            )
-        assert response.status_code == 403
-        publish.assert_not_called()
-
-    def test_room_must_be_active_and_banned_keeper_cannot_send(self, client_with_user: tuple[Client, User]):
-        client, keeper = client_with_user
-        session = SessionFactory(space__author=keeper)
-        room = Room.objects.get_or_create_for_session(session)
-        with patch("totem.rooms.api.publish_everyone_message") as publish:
-            response = _post_everyone_message(
-                client, session.slug, {"action": "send", "message_id": "m-1", "message": "Hello"}
-            )
-        assert response.status_code == 403
-        publish.assert_not_called()
-        room.status = RoomStatus.ACTIVE
-        room.save(update_fields=["status"])
-        session.attendees.add(keeper)
-        room.banned_participants = [keeper.slug]
-        room.save(update_fields=["status", "banned_participants"])
-        with patch("totem.rooms.api.publish_everyone_message") as publish:
-            response = _post_everyone_message(
-                client, session.slug, {"action": "send", "message_id": "m-1", "message": "Hello"}
-            )
-        assert response.status_code == 403
-        publish.assert_not_called()
-
-    def test_whitespace_only_message_is_rejected(self, client_with_user: tuple[Client, User]):
-        client, keeper = client_with_user
-        session = SessionFactory(space__author=keeper)
-        session.attendees.add(keeper)
-        room = Room.objects.get_or_create_for_session(session)
-        room.status = RoomStatus.ACTIVE
-        room.save(update_fields=["status"])
-        with patch("totem.rooms.api.publish_everyone_message") as publish:
-            response = _post_everyone_message(
-                client, session.slug, {"action": "send", "message_id": "m-1", "message": " \t\n "}
-            )
-        assert response.status_code == 400
-        publish.assert_not_called()
-
-    def test_inactive_keeper_cannot_send(self, client_with_user: tuple[Client, User]):
-        _client, keeper = client_with_user
-        keeper.is_active = False
-        keeper.save(update_fields=["is_active"])
-        client = Client(HTTP_AUTHORIZATION=f"Bearer {generate_jwt_token(keeper)}")
-        session = SessionFactory(space__author=keeper)
-        room = Room.objects.get_or_create_for_session(session)
-        room.status = RoomStatus.ACTIVE
-        room.save(update_fields=["status"])
-        with patch("totem.rooms.api.publish_everyone_message") as publish:
-            response = _post_everyone_message(
-                client, session.slug, {"action": "send", "message_id": "m-1", "message": "Hello"}
-            )
-        assert response.status_code == 401
-        publish.assert_not_called()
-
-    def test_publish_error_log_does_not_include_message(self, client_with_user: tuple[Client, User], caplog):
-        client, keeper = client_with_user
-        session = SessionFactory(space__author=keeper)
-        room = Room.objects.get_or_create_for_session(session)
-        room.status = RoomStatus.ACTIVE
-        room.save(update_fields=["status"])
-        private_message = "private content that must not be logged"
-        with patch("totem.rooms.api.publish_everyone_message", side_effect=RuntimeError(private_message)):
-            response = _post_everyone_message(
-                client,
-                session.slug,
-                {"action": "send", "message_id": "m-1", "message": private_message},
-            )
-        assert response.status_code == 500
-        assert private_message not in caplog.text
-        assert "RuntimeError" in caplog.text
-
-    def test_unsend_is_published_without_message_history(self, client_with_user: tuple[Client, User]):
-        client, keeper = client_with_user
-        session = SessionFactory(space__author=keeper)
-        session.attendees.add(keeper)
-        room = Room.objects.get_or_create_for_session(session)
-        room.status = RoomStatus.ACTIVE
-        room.save(update_fields=["status"])
-        with patch("totem.rooms.api.publish_everyone_message") as publish:
-            response = _post_everyone_message(client, session.slug, {"action": "unsend", "message_id": "m-1"})
-        assert response.status_code == 200
-        publish.assert_called_once_with(session.slug, {"action": "unsend", "message_id": "m-1"})
 
 
 @pytest.mark.django_db
