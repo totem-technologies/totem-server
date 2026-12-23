@@ -1,4 +1,3 @@
-import logging
 from datetime import timedelta
 from math import ceil
 from uuid import UUID
@@ -16,8 +15,6 @@ from totem.users.models import User
 
 from .livekit import dispatch_message_changed
 from .models import Conversation, Message, MessageRevision
-
-logger = logging.getLogger(__name__)
 
 
 class MessagingError(Exception):
@@ -410,7 +407,7 @@ def send_message(
     recipient_id = conversation.participant_id if sender.pk == conversation.keeper_id else conversation.keeper_id
     if _dispatch:
         transaction.on_commit(
-            lambda: _dispatch_message_changes([(conversation, recipient_id)], notify_recipient_ids={recipient_id}),
+            lambda: _dispatch_message_changes([(conversation, recipient_id)], notify_recipients=True),
             robust=True,
         )
     return message, True
@@ -481,17 +478,14 @@ def send_bulk_messages(
             changed.append((conversation, recipient.pk))
 
     if changed:
-        recipient_ids = {recipient_id for _, recipient_id in changed}
-        transaction.on_commit(
-            lambda: _dispatch_message_changes(changed, notify_recipient_ids=recipient_ids), robust=True
-        )
+        transaction.on_commit(lambda: _dispatch_message_changes(changed, notify_recipients=True), robust=True)
     return [results_by_slug[slug] for slug in unique_recipients]
 
 
 def _dispatch_message_changes(
     changed: list[tuple[Conversation, int | None]],
     *,
-    notify_recipient_ids: set[int] | frozenset[int] = frozenset(),
+    notify_recipients: bool = False,
     only_user_id: int | None = None,
 ) -> None:
     member_ids = {
@@ -500,21 +494,14 @@ def _dispatch_message_changes(
         for member_id in (conversation.keeper_id, conversation.participant_id)
         if member_id is not None
     }
-    try:
-        delivered = dispatch_message_changed(member_ids, only_user_id)
-    except Exception as error:
-        logger.warning("Could not dispatch messaging change (%s)", type(error).__name__)
-        delivered = set()
-    recipient_ids = {recipient_id for _, recipient_id in changed if recipient_id in notify_recipient_ids}
-    if not recipient_ids:
-        return
-    active_recipients = dict(User.objects.filter(pk__in=recipient_ids).values_list("pk", "slug"))
-    for recipient_id, slug in active_recipients.items():
-        if slug not in delivered:
-            try:
+    delivered = dispatch_message_changed(member_ids, only_user_id)
+    if notify_recipients:
+        recipients = dict(
+            User.objects.filter(pk__in={recipient_id for _, recipient_id in changed}).values_list("pk", "slug")
+        )
+        for recipient_id, slug in recipients.items():
+            if slug not in delivered:
                 send_message_notifications(recipient_id)
-            except Exception as error:
-                logger.warning("Could not deliver messaging notification (%s)", type(error).__name__)
 
 
 def _lock_authorized_conversation(user: User, conversation_id: str) -> tuple[User, Conversation]:

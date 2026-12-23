@@ -123,7 +123,7 @@ class TestSendMessage:
         ):
             _dispatch_message_changes(
                 list(zip(conversations, [participant.pk for participant in participants])),
-                notify_recipient_ids={participant.pk for participant in participants},
+                notify_recipients=True,
             )
 
         dispatch.assert_called_once_with({keeper.pk, *(participant.pk for participant in participants)}, None)
@@ -135,7 +135,7 @@ class TestSendMessage:
         SessionFactory(space__author=keeper).attendees.add(participant)
         conversation = Conversation.objects.create(keeper=keeper, participant=participant)
         with (
-            patch("totem.messaging.services.dispatch_message_changed", side_effect=RuntimeError("offline")),
+            patch("totem.messaging.services.dispatch_message_changed", return_value=set()),
             patch("totem.messaging.services.send_message_notifications") as notify,
             django_capture_on_commit_callbacks(execute=True),
         ):
@@ -258,19 +258,6 @@ class TestSendMessage:
         assert retry[0][1] is False
         dispatch.assert_not_called()
         notify.assert_not_called()
-
-    def test_bulk_dispatch_still_notifies_when_livekit_dispatch_fails(self):
-        keeper = KeeperProfileFactory().user
-        participant = UserFactory()
-        conversation = Conversation.objects.create(keeper=keeper, participant=participant)
-
-        with (
-            patch("totem.messaging.services.dispatch_message_changed", side_effect=RuntimeError("offline")),
-            patch("totem.messaging.services.send_message_notifications") as notify,
-        ):
-            _dispatch_message_changes([(conversation, participant.pk)], notify_recipient_ids={participant.pk})
-
-        notify.assert_called_once_with(participant.pk)
 
     def test_bulk_send_retries_by_recipient_client_uuid(self):
         keeper = KeeperProfileFactory().user
