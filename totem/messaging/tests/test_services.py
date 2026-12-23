@@ -169,6 +169,53 @@ class TestSendMessage:
         assert notify.call_count == 2
         dispatch.assert_called_once()
 
+    def test_bulk_notification_failure_does_not_skip_other_recipients(self, django_capture_on_commit_callbacks):
+        keeper = KeeperProfileFactory().user
+        participants = [UserFactory() for _ in range(3)]
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(*participants)
+        ordered = sorted(participants, key=lambda participant: participant.pk)
+
+        with (
+            patch("totem.messaging.services.dispatch_message_changed", return_value=set()),
+            patch(
+                "totem.messaging.services.send_message_notifications",
+                side_effect=[RuntimeError("offline"), None, None],
+            ) as notify,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            results = send_bulk_messages(
+                keeper,
+                session.slug,
+                "hello",
+                [(participant.slug, uuid4()) for participant in participants],
+            )
+
+        assert all(created for _, created in results)
+        assert notify.call_args_list == [((participant.pk,),) for participant in ordered]
+
+    def test_bulk_notifications_run_after_messages_commit(self, django_capture_on_commit_callbacks):
+        keeper = KeeperProfileFactory().user
+        participant = UserFactory()
+        session = SessionFactory(space__author=keeper)
+        session.attendees.add(participant)
+        observed = []
+
+        def notify(recipient_id):
+            observed.append(Message.objects.filter(sender=keeper, conversation__participant_id=recipient_id).count())
+
+        with (
+            patch("totem.messaging.services.dispatch_message_changed", return_value=set()),
+            patch("totem.messaging.services.send_message_notifications", side_effect=notify),
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            with transaction.atomic():
+                results = send_bulk_messages(keeper, session.slug, "hello", [(participant.slug, uuid4())])
+                assert observed == []
+
+        assert results[0][1]
+        assert observed == [1]
+
     def test_bulk_send_rejects_banned_recipient_without_partial_writes(self):
         keeper = KeeperProfileFactory().user
         participants = [UserFactory() for _ in range(2)]

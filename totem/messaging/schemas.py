@@ -67,6 +67,7 @@ class PeerSchema(Schema):
 
 class ConversationSummarySchema(Schema):
     id: str
+    history_updated_at: datetime
     peer: PeerSchema
     last_message: MessageSchema | None
     latest_activity_at: datetime | None

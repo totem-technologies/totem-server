@@ -21,6 +21,12 @@ class MessagingError(Exception):
     pass
 
 
+def _touch_conversation_history(conversation: Conversation) -> None:
+    updated_at = max(timezone.now(), conversation.date_modified + timedelta(milliseconds=1))
+    Conversation.objects.filter(pk=conversation.pk).update(date_modified=updated_at)
+    conversation.date_modified = updated_at
+
+
 class RateLimitExceeded(Exception):
     def __init__(self, retry_after: int = 60):
         self.retry_after = max(1, retry_after)
@@ -403,7 +409,7 @@ def send_message(
         if existing and _matches_message_retry(existing, conversation, text, session):
             return existing, False
         raise MessagingError("idempotency_conflict") from None
-    Conversation.objects.filter(pk=conversation.pk).update(date_modified=message.date_created)
+    _touch_conversation_history(conversation)
     recipient_id = conversation.participant_id if sender.pk == conversation.keeper_id else conversation.keeper_id
     if _dispatch:
         transaction.on_commit(
@@ -496,12 +502,13 @@ def _dispatch_message_changes(
     }
     delivered = dispatch_message_changed(member_ids, only_user_id)
     if notify_recipients:
-        recipients = dict(
-            User.objects.filter(pk__in={recipient_id for _, recipient_id in changed}).values_list("pk", "slug")
-        )
-        for recipient_id, slug in recipients.items():
+        recipients = User.objects.filter(pk__in={recipient_id for _, recipient_id in changed}).values_list("pk", "slug")
+        for recipient_id, slug in recipients:
             if slug not in delivered:
-                send_message_notifications(recipient_id)
+                try:
+                    send_message_notifications(recipient_id)
+                except Exception:
+                    continue
 
 
 def _lock_authorized_conversation(user: User, conversation_id: str) -> tuple[User, Conversation]:
@@ -550,6 +557,7 @@ def edit_message(user: User, conversation_id: str, message_id: str, text: str) -
     message.text = text
     message.edited_at = timezone.now()
     message.save(update_fields=["text", "edited_at", "date_modified"])
+    _touch_conversation_history(conversation)
     recipient_id = conversation.participant_id if user.pk == conversation.keeper_id else conversation.keeper_id
     transaction.on_commit(lambda: _dispatch_message_changes([(conversation, recipient_id)]), robust=True)
     return message, True
@@ -569,6 +577,7 @@ def delete_message(user: User, conversation_id: str, message_id: str) -> tuple[M
         return message, False
     message.deleted_at = timezone.now()
     message.save(update_fields=["deleted_at", "date_modified"])
+    _touch_conversation_history(conversation)
     recipient_id = conversation.participant_id if user.pk == conversation.keeper_id else conversation.keeper_id
     transaction.on_commit(lambda: _dispatch_message_changes([(conversation, recipient_id)]), robust=True)
     return message, True

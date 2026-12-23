@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -294,6 +294,51 @@ class TestMessagingAPI:
         assert one.status_code == three.status_code == 200
         assert len(three.json()["items"]) == 3
         assert len(three_conversations) == len(one_conversation)
+
+    def test_conversation_history_updated_at_tracks_mutations_but_not_reads(self, messaging_thread):
+        keeper, participant, _, conversation = messaging_thread
+        client = Client()
+        client.force_login(keeper)
+        endpoint = url("messages_conversations")
+        fixed_now = timezone.now()
+        future_timestamp = fixed_now + timedelta(days=1)
+        Conversation.objects.filter(pk=conversation.pk).update(date_modified=future_timestamp)
+
+        with patch("totem.messaging.services.timezone.now", return_value=fixed_now):
+            message = client.post(
+                url("messages_send", conversation_id=str(conversation.public_id)),
+                data={"text": "first", "client_message_id": str(uuid4())},
+                content_type="application/json",
+            )
+            assert message.status_code in (200, 201)
+            after_create = client.get(endpoint).json()["items"][0]["history_updated_at"]
+            assert datetime.fromisoformat(after_create) > future_timestamp
+
+            client.force_login(participant)
+            read = client.post(url("messages_read", conversation_id=str(conversation.public_id)))
+            assert read.status_code == 200
+            after_read = client.get(endpoint).json()["items"][0]["history_updated_at"]
+            assert after_read == after_create
+            conversation.refresh_from_db()
+            assert conversation.participant_last_read_at is not None
+            client.force_login(keeper)
+
+            message_id = message.json()["id"]
+            edited = client.patch(
+                url("messages_edit", conversation_id=str(conversation.public_id), message_id=message_id),
+                data={"text": "edited"},
+                content_type="application/json",
+            )
+            assert edited.status_code == 200
+            after_edit = client.get(endpoint).json()["items"][0]["history_updated_at"]
+            assert datetime.fromisoformat(after_edit) > datetime.fromisoformat(after_create)
+
+            deleted = client.delete(
+                url("messages_delete", conversation_id=str(conversation.public_id), message_id=message_id)
+            )
+            assert deleted.status_code == 200
+            after_delete = client.get(endpoint).json()["items"][0]["history_updated_at"]
+            assert datetime.fromisoformat(after_delete) > datetime.fromisoformat(after_edit)
 
     def test_inbox_returns_latest_message_and_activity_time(self, messaging_thread):
         keeper, participant, _, conversation = messaging_thread

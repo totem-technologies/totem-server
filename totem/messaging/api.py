@@ -1,4 +1,3 @@
-import logging
 from uuid import UUID
 
 from django.core.paginator import Paginator
@@ -58,7 +57,6 @@ from .services import (
     resolve_conversation as get_or_create_conversation,
 )
 
-logger = logging.getLogger(__name__)
 router = Router(tags=["messages"])
 router.webhook(MessageNotificationPayload)
 router.webhook(MessagingChangedPayload)
@@ -118,6 +116,13 @@ def _serialize_messages(messages: list[Message], user: User) -> list[MessageSche
     ]
 
 
+def _serialize_message(message: Message, user: User) -> MessageSchema:
+    message = Message.objects.select_related(
+        "conversation__keeper", "conversation__participant", "sender", "session"
+    ).get(pk=message.pk)
+    return _serialize_messages([message], user)[0]
+
+
 def _attach_latest_messages(conversations: list[Conversation], user: User) -> None:
     if not conversations:
         return
@@ -157,6 +162,7 @@ def _summary(
     latest = getattr(conversation, "_latest", None)
     return ConversationSummarySchema(
         id=str(conversation.public_id),
+        history_updated_at=conversation.date_modified,
         peer=_public_user(peer),
         last_message=getattr(conversation, "_latest_schema", None),
         latest_activity_at=latest.date_created if latest else None,
@@ -276,10 +282,7 @@ def post_message(request: HttpRequest, conversation_id: str, payload: SendMessag
         if str(error) in {"invalid_message", "invalid_message_context"}:
             raise HttpError(422, str(error)) from error
         raise Http404 from error
-    message = Message.objects.select_related(
-        "conversation__keeper", "conversation__participant", "sender", "session"
-    ).get(pk=message.pk)
-    return Status(201 if created else 200, _serialize_messages([message], user)[0])
+    return Status(201 if created else 200, _serialize_message(message, user))
 
 
 @router.patch(
@@ -296,10 +299,7 @@ def patch_message(request: HttpRequest, conversation_id: str, message_id: str, p
         if str(error) in {"invalid_message", "invalid_message_text"}:
             raise HttpError(422, str(error)) from error
         raise Http404 from error
-    message = Message.objects.select_related(
-        "conversation__keeper", "conversation__participant", "sender", "session"
-    ).get(pk=message.pk)
-    return _serialize_messages([message], user)[0]
+    return _serialize_message(message, user)
 
 
 @router.delete(
@@ -314,10 +314,7 @@ def remove_message(request: HttpRequest, conversation_id: str, message_id: str):
         message, _ = delete_message(user, conversation_id, message_id)
     except MessagingError as error:
         raise Http404 from error
-    message = Message.objects.select_related(
-        "conversation__keeper", "conversation__participant", "sender", "session"
-    ).get(pk=message.pk)
-    return _serialize_messages([message], user)[0]
+    return _serialize_message(message, user)
 
 
 @router.post(
@@ -444,10 +441,8 @@ def everyone_message(request: HttpRequest, session_slug: str, body: EveryoneMess
         payload = EveryoneMessageUnsentPayload(action="unsend", message_id=body.message_id)
     try:
         publish_everyone_message(session_slug, payload)
-    except LiveKitConfigurationError as error:
-        logger.warning("Failed to publish Everyone message (%s)", type(error).__name__)
+    except LiveKitConfigurationError:
         return RoomErrorResponse(code=ErrorCode.LIVEKIT_ERROR, message="LiveKit is not configured").as_http_response()
-    except Exception as error:
-        logger.warning("Failed to publish Everyone message (%s)", type(error).__name__)
+    except Exception:
         return RoomErrorResponse(code=ErrorCode.LIVEKIT_ERROR, message="Could not publish message").as_http_response()
     return Status(200, None)

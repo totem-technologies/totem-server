@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 from asgiref.sync import async_to_sync, sync_to_async
@@ -18,7 +17,6 @@ from .schemas import MessagingChangedPayload
 if TYPE_CHECKING:
     from .schemas import EveryoneMessagePayload
 
-logger = logging.getLogger(__name__)
 TOPIC = "totem.messaging.changed"
 EVERYONE_MESSAGE_TOPIC = "totem-everyone-message"
 
@@ -82,18 +80,15 @@ async def _dispatch(member_ids: set[int], only_user_id: int | None = None) -> se
                     )
                 )
                 delivered.update(destinations)
-            except Exception as error:
-                logger.warning(
-                    "Could not deliver messaging LiveKit update in room %s (%s)", room_name, type(error).__name__
-                )
+            except Exception:
+                continue
     return delivered
 
 
 def dispatch_message_changed(member_ids: set[int], only_user_id: int | None = None) -> set[str]:
     try:
         return async_to_sync(_dispatch)(member_ids, only_user_id)
-    except Exception as error:
-        logger.warning("Could not deliver messaging LiveKit update (%s)", type(error).__name__)
+    except Exception:
         return set()
 
 
