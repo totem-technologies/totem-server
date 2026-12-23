@@ -274,6 +274,26 @@ class TestMessagingAPI:
         assert len(first["items"]) == len(second["items"]) == 1
         assert second["items"][0]["id"] != first["items"][0]["id"]
 
+    def test_editing_and_deleting_old_message_does_not_reorder_inbox(self, messaging_thread):
+        keeper, _, session, older = messaging_thread
+        other = UserFactory()
+        session.attendees.add(other)
+        newer = Conversation.objects.create(keeper=keeper, participant=other)
+        message = Message.objects.create(conversation=older, sender=keeper, text="old")
+        Message.objects.create(conversation=newer, sender=keeper, text="new")
+        Message.objects.filter(pk=message.pk).update(date_created=timezone.now() - timedelta(days=1))
+        client = Client()
+        client.force_login(keeper)
+        endpoint = url("messages_conversations")
+        expected = [str(newer.public_id), str(older.public_id)]
+
+        assert [item["id"] for item in client.get(endpoint).json()["items"]] == expected
+        message_url = url("messages_edit", conversation_id=str(older.public_id), message_id=str(message.public_id))
+        assert client.patch(message_url, {"text": "edited"}, content_type="application/json").status_code == 200
+        assert [item["id"] for item in client.get(endpoint).json()["items"]] == expected
+        assert client.delete(message_url).status_code == 200
+        assert [item["id"] for item in client.get(endpoint).json()["items"]] == expected
+
     def test_inbox_context_authorization_query_count_is_bounded_by_page(self):
         keeper = KeeperProfileFactory().user
         participants = [UserFactory() for _ in range(3)]

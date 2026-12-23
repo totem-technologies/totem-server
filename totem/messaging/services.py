@@ -260,6 +260,7 @@ def conversation_inbox_queryset(user: User) -> QuerySet[Conversation]:
         authorized_conversation_queryset(user)
         .annotate(
             _latest_id=Subquery(latest.values("pk")[:1]),
+            _latest_at=Subquery(latest.values("date_created")[:1]),
             _is_unread=Exists(incoming),
             _has_messages=Exists(has_messages),
         )

@@ -191,7 +191,7 @@ def list_conversations(
         conversations = conversations.filter(
             Q(keeper=user, participant__name__icontains=search) | Q(participant=user, keeper__name__icontains=search)
         )
-    paginator = Paginator(conversations.order_by("-date_modified", "-pk"), per_page)
+    paginator = Paginator(conversations.order_by("-_latest_at", "-pk"), per_page)
     rows = list(paginator.get_page(page).object_list)
     _attach_latest_messages(rows, user)
     return ConversationPageSchema(
