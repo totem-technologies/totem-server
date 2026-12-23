@@ -410,7 +410,8 @@ def send_message(
     recipient_id = conversation.participant_id if sender.pk == conversation.keeper_id else conversation.keeper_id
     if _dispatch:
         transaction.on_commit(
-            lambda: _dispatch_message_change(conversation, recipient_id, notify_recipient=True), robust=True
+            lambda: _dispatch_message_changes([(conversation, recipient_id)], notify_recipient_ids={recipient_id}),
+            robust=True,
         )
     return message, True
 
@@ -480,11 +481,19 @@ def send_bulk_messages(
             changed.append((conversation, recipient.pk))
 
     if changed:
-        transaction.on_commit(lambda: _dispatch_bulk_message_changes(changed), robust=True)
+        recipient_ids = {recipient_id for _, recipient_id in changed}
+        transaction.on_commit(
+            lambda: _dispatch_message_changes(changed, notify_recipient_ids=recipient_ids), robust=True
+        )
     return [results_by_slug[slug] for slug in unique_recipients]
 
 
-def _dispatch_bulk_message_changes(changed: list[tuple[Conversation, int]]) -> None:
+def _dispatch_message_changes(
+    changed: list[tuple[Conversation, int | None]],
+    *,
+    notify_recipient_ids: set[int] | frozenset[int] = frozenset(),
+    only_user_id: int | None = None,
+) -> None:
     member_ids = {
         member_id
         for conversation, _ in changed
@@ -492,11 +501,13 @@ def _dispatch_bulk_message_changes(changed: list[tuple[Conversation, int]]) -> N
         if member_id is not None
     }
     try:
-        delivered = dispatch_message_changed(member_ids)
+        delivered = dispatch_message_changed(member_ids, only_user_id)
     except Exception as error:
-        logger.warning("Could not dispatch bulk messaging change (%s)", type(error).__name__)
+        logger.warning("Could not dispatch messaging change (%s)", type(error).__name__)
         delivered = set()
-    recipient_ids = {recipient_id for _, recipient_id in changed}
+    recipient_ids = {recipient_id for _, recipient_id in changed if recipient_id in notify_recipient_ids}
+    if not recipient_ids:
+        return
     active_recipients = dict(User.objects.filter(pk__in=recipient_ids).values_list("pk", "slug"))
     for recipient_id, slug in active_recipients.items():
         if slug not in delivered:
@@ -553,7 +564,7 @@ def edit_message(user: User, conversation_id: str, message_id: str, text: str) -
     message.edited_at = timezone.now()
     message.save(update_fields=["text", "edited_at", "date_modified"])
     recipient_id = conversation.participant_id if user.pk == conversation.keeper_id else conversation.keeper_id
-    transaction.on_commit(lambda: _dispatch_message_change(conversation, recipient_id), robust=True)
+    transaction.on_commit(lambda: _dispatch_message_changes([(conversation, recipient_id)]), robust=True)
     return message, True
 
 
@@ -572,30 +583,8 @@ def delete_message(user: User, conversation_id: str, message_id: str) -> tuple[M
     message.deleted_at = timezone.now()
     message.save(update_fields=["deleted_at", "date_modified"])
     recipient_id = conversation.participant_id if user.pk == conversation.keeper_id else conversation.keeper_id
-    transaction.on_commit(lambda: _dispatch_message_change(conversation, recipient_id), robust=True)
+    transaction.on_commit(lambda: _dispatch_message_changes([(conversation, recipient_id)]), robust=True)
     return message, True
-
-
-def _dispatch_message_change(
-    conversation: Conversation,
-    recipient_id: int | None,
-    *,
-    notify_recipient: bool = False,
-    only_user_id: int | None = None,
-) -> None:
-    member_ids = {pk for pk in (conversation.keeper_id, conversation.participant_id) if pk is not None}
-    try:
-        delivered = dispatch_message_changed(member_ids, only_user_id)
-    except Exception as error:
-        logger.warning("Could not dispatch messaging change (%s)", type(error).__name__)
-        delivered = set()
-    if notify_recipient and recipient_id is not None:
-        recipient_slug = User.objects.filter(pk=recipient_id).values_list("slug", flat=True).first()
-        if recipient_slug not in delivered:
-            try:
-                send_message_notifications(recipient_id)
-            except Exception as error:
-                logger.warning("Could not deliver messaging notification (%s)", type(error).__name__)
 
 
 @transaction.atomic
@@ -610,5 +599,5 @@ def mark_read(user: User, conversation_id: str) -> None:
     conversation.save(update_fields=[field])
     if changed:
         transaction.on_commit(
-            lambda: _dispatch_message_change(conversation, user.pk, only_user_id=user.pk), robust=True
+            lambda: _dispatch_message_changes([(conversation, user.pk)], only_user_id=user.pk), robust=True
         )

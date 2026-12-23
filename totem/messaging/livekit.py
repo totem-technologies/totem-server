@@ -24,9 +24,10 @@ EVERYONE_MESSAGE_TOPIC = "totem-everyone-message"
 
 
 def _resolve_targets(member_ids: set[int], only_user_id: int | None) -> tuple[set[str], set[str]]:
-    member_slugs = set(User.objects.filter(pk__in=member_ids).values_list("slug", flat=True))
+    members = dict(User.objects.filter(pk__in=member_ids).values_list("pk", "slug"))
+    member_slugs = set(members.values())
     if only_user_id is not None:
-        target = User.objects.filter(pk=only_user_id).values_list("slug", flat=True).first()
+        target = members.get(only_user_id)
         member_slugs.intersection_update({target} if target else set())
     if not member_slugs:
         return set(), set()

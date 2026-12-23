@@ -19,7 +19,7 @@ from totem.messaging.models import Conversation, Message, MessageRevision
 from totem.messaging.services import (
     MessagingError,
     RateLimitExceeded,
-    _dispatch_bulk_message_changes,
+    _dispatch_message_changes,
     can_start_conversation,
     can_view_conversation,
     conversation_inbox_queryset,
@@ -111,6 +111,24 @@ class TestSessionRelativeEligibility:
 
 @pytest.mark.django_db
 class TestSendMessage:
+    def test_dispatch_batches_livekit_delivery_and_firebase_fallback(self):
+        keeper = KeeperProfileFactory().user
+        participants = [UserFactory() for _ in range(2)]
+        conversations = [
+            Conversation.objects.create(keeper=keeper, participant=participant) for participant in participants
+        ]
+        with (
+            patch("totem.messaging.services.dispatch_message_changed", return_value={participants[0].slug}) as dispatch,
+            patch("totem.messaging.services.send_message_notifications") as notify,
+        ):
+            _dispatch_message_changes(
+                list(zip(conversations, [participant.pk for participant in participants])),
+                notify_recipient_ids={participant.pk for participant in participants},
+            )
+
+        dispatch.assert_called_once_with({keeper.pk, *(participant.pk for participant in participants)}, None)
+        notify.assert_called_once_with(participants[1].pk)
+
     def test_livekit_failure_still_sends_firebase(self, django_capture_on_commit_callbacks):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
@@ -250,7 +268,7 @@ class TestSendMessage:
             patch("totem.messaging.services.dispatch_message_changed", side_effect=RuntimeError("offline")),
             patch("totem.messaging.services.send_message_notifications") as notify,
         ):
-            _dispatch_bulk_message_changes([(conversation, participant.pk)])
+            _dispatch_message_changes([(conversation, participant.pk)], notify_recipient_ids={participant.pk})
 
         notify.assert_called_once_with(participant.pk)
 
@@ -335,7 +353,7 @@ class TestSendMessage:
 
         with (
             patch(
-                "totem.messaging.services._dispatch_message_change", side_effect=RuntimeError("dispatch failed")
+                "totem.messaging.services._dispatch_message_changes", side_effect=RuntimeError("dispatch failed")
             ) as dispatch,
             django_capture_on_commit_callbacks(execute=True),
         ):
@@ -417,14 +435,14 @@ class TestSendMessage:
         Message.objects.create(conversation=conversation, sender=keeper, text="incoming")
 
         with (
-            patch("totem.messaging.services._dispatch_message_change") as dispatch,
+            patch("totem.messaging.services._dispatch_message_changes") as dispatch,
             django_capture_on_commit_callbacks(execute=True),
         ):
             mark_read(participant, str(conversation.public_id))
             mark_read(participant, str(conversation.public_id))
 
         dispatch.assert_called_once()
-        assert dispatch.call_args.args == (conversation, participant.pk)
+        assert dispatch.call_args.args == ([(conversation, participant.pk)],)
         assert dispatch.call_args.kwargs == {"only_user_id": participant.pk}
 
     def test_mark_read_updates_member_timestamp_and_inbox_unread_state(self):
