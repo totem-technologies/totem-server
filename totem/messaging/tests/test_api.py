@@ -65,11 +65,16 @@ class TestMessagingAPI:
 
     def test_keeper_can_send_bulk_messages(self, messaging_thread):
         keeper, participant, session, _ = messaging_thread
+        session.attendees.add(participant)
+        session.joined.add(keeper)
         client = Client()
         client.force_login(keeper)
         response = client.post(
             f"/api/mobile/protected/messages/sessions/{session.slug}/bulk",
-            {"text": "Hello", "recipients": [{"recipient_slug": participant.slug, "client_message_id": str(uuid4())}]},
+            {
+                "text": "Hello",
+                "recipients": [{"recipient_slug": participant.slug, "client_message_id": str(uuid4())}],
+            },
             content_type="application/json",
         )
         assert response.status_code == 200
@@ -235,6 +240,7 @@ class TestMessagingAPI:
         banned = UserFactory()
         session = SessionFactory(space__author=keeper)
         session.attendees.add(*participants, banned)
+        session.joined.add(keeper)
         room = Room.objects.get_or_create_for_session(session)
         room.banned_participants = [banned.slug]
         room.save(update_fields=["banned_participants"])

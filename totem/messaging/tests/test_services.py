@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from auditlog.models import LogEntry
 from django.db import IntegrityError, close_old_connections, transaction
-from django.test import Client
+from django.test import Client, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from livekit import api
@@ -118,6 +118,7 @@ class TestSendMessage:
             Conversation.objects.create(keeper=keeper, participant=participant) for participant in participants
         ]
         with (
+            patch("totem.messaging.services.global_pool.add_task", side_effect=lambda task, *a, **kw: task(*a, **kw)),
             patch("totem.messaging.services.dispatch_message_changed", return_value={participants[0].slug}) as dispatch,
             patch("totem.messaging.services.send_message_notifications") as notify,
         ):
@@ -135,6 +136,7 @@ class TestSendMessage:
         SessionFactory(space__author=keeper).attendees.add(participant)
         conversation = Conversation.objects.create(keeper=keeper, participant=participant)
         with (
+            patch("totem.messaging.services.global_pool.add_task", side_effect=lambda task, *a, **kw: task(*a, **kw)),
             patch("totem.messaging.services.dispatch_message_changed", return_value=set()),
             patch("totem.messaging.services.send_message_notifications") as notify,
             django_capture_on_commit_callbacks(execute=True),
@@ -149,9 +151,11 @@ class TestSendMessage:
         participants = [UserFactory() for _ in range(2)]
         session = SessionFactory(space__author=keeper)
         session.attendees.add(*participants)
+        session.joined.add(keeper)
         client_ids = [uuid4(), uuid4()]
 
         with (
+            patch("totem.messaging.services.global_pool.add_task", side_effect=lambda task, *a, **kw: task(*a, **kw)),
             patch("totem.messaging.services.send_message_notifications") as notify,
             patch("totem.messaging.services.dispatch_message_changed", return_value=set()) as dispatch,
             django_capture_on_commit_callbacks(execute=True),
@@ -177,6 +181,7 @@ class TestSendMessage:
         ordered = sorted(participants, key=lambda participant: participant.pk)
 
         with (
+            patch("totem.messaging.services.global_pool.add_task", side_effect=lambda task, *a, **kw: task(*a, **kw)),
             patch("totem.messaging.services.dispatch_message_changed", return_value=set()),
             patch(
                 "totem.messaging.services.send_message_notifications",
@@ -194,27 +199,29 @@ class TestSendMessage:
         assert all(created for _, created in results)
         assert notify.call_args_list == [((participant.pk,),) for participant in ordered]
 
-    def test_bulk_notifications_run_after_messages_commit(self, django_capture_on_commit_callbacks):
+    def test_bulk_delivery_is_queued_after_messages_commit(self, django_capture_on_commit_callbacks):
         keeper = KeeperProfileFactory().user
         participant = UserFactory()
         session = SessionFactory(space__author=keeper)
         session.attendees.add(participant)
-        observed = []
-
-        def notify(recipient_id):
-            observed.append(Message.objects.filter(sender=keeper, conversation__participant_id=recipient_id).count())
 
         with (
-            patch("totem.messaging.services.dispatch_message_changed", return_value=set()),
-            patch("totem.messaging.services.send_message_notifications", side_effect=notify),
+            override_settings(TOTEM_ASYNC_WORKER_QUEUE_ENABLED=True),
+            patch("totem.messaging.services.global_pool.add_task") as add_task,
             django_capture_on_commit_callbacks(execute=True),
         ):
             with transaction.atomic():
                 results = send_bulk_messages(keeper, session.slug, "hello", [(participant.slug, uuid4())])
-                assert observed == []
+                add_task.assert_not_called()
 
         assert results[0][1]
-        assert observed == [1]
+        add_task.assert_called_once()
+        task, changed = add_task.call_args.args
+        assert task.__name__ == "_dispatch_message_changes"
+        assert [(conversation.participant_id, recipient_id) for conversation, recipient_id in changed] == [
+            (participant.pk, participant.pk)
+        ]
+        assert add_task.call_args.kwargs == {"notify_recipients": True}
 
     def test_bulk_send_rejects_banned_recipient_without_partial_writes(self):
         keeper = KeeperProfileFactory().user
@@ -329,6 +336,7 @@ class TestSendMessage:
         client_id = uuid4()
 
         with (
+            patch("totem.messaging.services.global_pool.add_task", side_effect=lambda task, *a, **kw: task(*a, **kw)),
             patch("totem.messaging.services.send_message_notifications") as notify,
             patch("totem.messaging.services.dispatch_message_changed", return_value=set()) as dispatch,
             django_capture_on_commit_callbacks(execute=True),
@@ -368,6 +376,7 @@ class TestSendMessage:
         conversation = Conversation.objects.create(keeper=keeper, participant=participant)
 
         with (
+            patch("totem.messaging.services.global_pool.add_task", side_effect=lambda task, *a, **kw: task(*a, **kw)),
             patch("totem.messaging.services.send_message_notifications", side_effect=RuntimeError("offline")) as notify,
             django_capture_on_commit_callbacks(execute=True),
         ):

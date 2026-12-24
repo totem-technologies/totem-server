@@ -2,6 +2,7 @@ from datetime import timedelta
 from math import ceil
 from uuid import UUID
 
+from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.db import IntegrityError, models, transaction
 from django.db.models import Case, Exists, F, Func, OuterRef, Q, QuerySet, Subquery, Value, When
@@ -12,6 +13,7 @@ from totem.notifications.services import send_message_notifications
 from totem.rooms.models import Room
 from totem.spaces.models import Session
 from totem.users.models import User
+from totem.utils.pool import global_pool
 
 from .livekit import dispatch_message_changed
 from .models import Conversation, Message, MessageRevision
@@ -172,6 +174,7 @@ def eligible_session_participants(session: Session, audience: str = "attendees")
         users = User.objects.filter(Q(sessions_attending=session) | Q(sessions_joined=session), is_active=True)
     else:
         users = getattr(session, audience).filter(is_active=True)
+    users = users.exclude(pk=session.space.author_id)
     room = getattr(session, "room", None)
     if room and room.banned_participants:
         users = users.exclude(slug__in=room.banned_participants)
@@ -414,7 +417,7 @@ def send_message(
     recipient_id = conversation.participant_id if sender.pk == conversation.keeper_id else conversation.keeper_id
     if _dispatch:
         transaction.on_commit(
-            lambda: _dispatch_message_changes([(conversation, recipient_id)], notify_recipients=True),
+            lambda: _dispatch_message_changes_after_commit([(conversation, recipient_id)], notify_recipients=True),
             robust=True,
         )
     return message, True
@@ -485,8 +488,21 @@ def send_bulk_messages(
             changed.append((conversation, recipient.pk))
 
     if changed:
-        transaction.on_commit(lambda: _dispatch_message_changes(changed, notify_recipients=True), robust=True)
+        transaction.on_commit(
+            lambda: _dispatch_message_changes_after_commit(changed, notify_recipients=True), robust=True
+        )
     return [results_by_slug[slug] for slug in unique_recipients]
+
+
+def _dispatch_message_changes_after_commit(
+    changed: list[tuple[Conversation, int | None]],
+    *,
+    notify_recipients: bool,
+) -> None:
+    if settings.TOTEM_ASYNC_WORKER_QUEUE_ENABLED:
+        global_pool.add_task(_dispatch_message_changes, changed, notify_recipients=notify_recipients)
+    else:
+        _dispatch_message_changes(changed, notify_recipients=notify_recipients)
 
 
 def _dispatch_message_changes(
