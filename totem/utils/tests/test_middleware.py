@@ -4,14 +4,45 @@ from unittest.mock import Mock
 
 import pytest
 from django.contrib.auth import get_user_model
-from django.http import HttpRequest
+from django.http import HttpRequest, HttpResponseNotFound
+from django.test import RequestFactory
 from django.urls import reverse
 from django.utils import timezone
 
+from totem.messaging.middleware import MessagingPrivacyMiddleware
 from totem.users.tests.factories import UserFactory
 from totem.utils.middleware import TimezoneMiddleware
 
 User = get_user_model()
+
+
+def test_messaging_api_error_response_is_not_cached():
+    middleware = MessagingPrivacyMiddleware(lambda request: HttpResponseNotFound())
+
+    response = middleware(RequestFactory().get("/api/mobile/protected/messages/not-a-route"))
+
+    assert response.status_code == 404
+    assert response["Cache-Control"] == "private, no-store, no-cache, max-age=0, must-revalidate"
+
+
+def test_non_messaging_error_response_cache_headers_are_unchanged():
+    middleware = MessagingPrivacyMiddleware(lambda request: HttpResponseNotFound())
+
+    response = middleware(RequestFactory().get("/not-a-messaging-endpoint"))
+
+    assert response.status_code == 404
+    assert "Cache-Control" not in response
+
+
+def test_impersonated_messaging_request_is_hidden():
+    middleware = MessagingPrivacyMiddleware(lambda request: pytest.fail("view must not run"))
+    request = RequestFactory().get("/api/mobile/protected/messages/conversations")
+    request.impersonator = object()
+
+    response = middleware(request)
+
+    assert response.status_code == 404
+    assert response["Cache-Control"] == "private, no-store, no-cache, max-age=0, must-revalidate"
 
 
 @pytest.mark.django_db

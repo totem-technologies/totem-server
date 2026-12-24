@@ -277,6 +277,7 @@ class RoomErrorResponse(Schema):
                 | ErrorCode.NOT_JOINABLE
                 | ErrorCode.BANNED
                 | ErrorCode.ROOM_ALREADY_ENDED
+                | ErrorCode.ROOM_NOT_ACTIVE
             ):
                 return Status(403, self)
             case ErrorCode.NOT_FOUND:

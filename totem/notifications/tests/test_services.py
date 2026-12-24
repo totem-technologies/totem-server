@@ -7,7 +7,7 @@ from firebase_admin._messaging_encoder import MessageEncoder
 
 from totem.notifications.models import FCMDevice
 from totem.notifications.schemas import NotificationType, SessionNotificationPayload
-from totem.notifications.services import send_notification_to_user
+from totem.notifications.services import send_message_notifications, send_notification_to_user
 from totem.users.tests.factories import UserFactory
 
 
@@ -90,3 +90,55 @@ class TestNotificationServices:
         FCMDevice.objects.create(user=user, fid="inactive", active=False)
         assert not send_notification_to_user(user, "title", "body")
         mock_send.assert_not_called()
+
+
+@pytest.mark.django_db
+class TestMessageNotifications:
+    def test_sends_to_all_active_recipient_installations(self):
+        recipient = UserFactory()
+        active = FCMDevice.objects.create(user=recipient, fid="active-installation")
+        second = FCMDevice.objects.create(user=recipient, fid="second-installation")
+        FCMDevice.objects.create(user=recipient, fid="inactive-installation", active=False)
+        FCMDevice.objects.create(user=UserFactory(), fid="other-installation")
+
+        with (
+            patch("totem.notifications.services.initialize_firebase", return_value=True),
+            patch("totem.notifications.services.messaging.send", return_value="message-id") as send,
+        ):
+            assert send_message_notifications(recipient.pk)
+
+        sent = [call.args[0] for call in send.call_args_list]
+        assert {message.fid for message in sent} == {active.fid, second.fid}
+        assert all(message.notification.title == "Totem" for message in sent)
+        assert all(message.notification.body == "You have new messages." for message in sent)
+        assert all(message.data == {"type": "message_received"} for message in sent)
+
+    def test_unregistered_fid_is_disabled_only_if_still_owned_by_recipient(self):
+        old_owner, new_owner = UserFactory(), UserFactory()
+        device = FCMDevice.objects.create(user=old_owner, fid="reassigned-installation")
+
+        def reassign_and_reject(_message):
+            FCMDevice.objects.filter(pk=device.pk).update(user=new_owner)
+            raise messaging.UnregisteredError("stale delivery result")
+
+        with (
+            patch("totem.notifications.services.initialize_firebase", return_value=True),
+            patch("totem.notifications.services.messaging.send", side_effect=reassign_and_reject),
+        ):
+            assert not send_message_notifications(old_owner.pk)
+
+        device.refresh_from_db()
+        assert device.user.pk == new_owner.pk
+        assert device.active
+
+    def test_inactive_recipient_is_not_notified(self):
+        recipient = UserFactory(is_active=False)
+        FCMDevice.objects.create(user=recipient, fid="inactive-account-installation")
+        with (
+            patch("totem.notifications.services.initialize_firebase") as initialize,
+            patch("totem.notifications.services.messaging.send") as send,
+        ):
+            assert not send_message_notifications(recipient.pk)
+
+        initialize.assert_not_called()
+        send.assert_not_called()

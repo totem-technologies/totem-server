@@ -100,6 +100,7 @@ LOCAL_APPS = [
     "totem.users",
     "totem.utils",
     "totem.notifications",
+    "totem.messaging",
 ]
 
 # https://docs.djangoproject.com/en/dev/ref/settings/#installed-apps
@@ -418,7 +419,12 @@ if STATIC_HOST:
 # ------------------------------------------------------------------------------
 AUDITLOG_INCLUDE_ALL_MODELS = True
 AUDITLOG_DISABLE_ON_RAW_SAVE = True
-AUDITLOG_EXCLUDE_TRACKING_MODELS = ["totem.email.models.EmailLog"]
+AUDITLOG_EXCLUDE_TRACKING_MODELS = [
+    "email.EmailLog",
+    "messaging.Message",
+    "messaging.Conversation",
+    "messaging.MessageRevision",
+]
 
 
 # Proxied site
