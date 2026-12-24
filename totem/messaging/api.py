@@ -425,7 +425,7 @@ def everyone_message(request: HttpRequest, session_slug: str, body: EveryoneMess
         return RoomErrorResponse(
             code=ErrorCode.NOT_KEEPER, message="Only the keeper can perform this action"
         ).as_http_response()
-    if room.status != RoomStatus.ACTIVE:
+    if room.status not in (RoomStatus.WAITING_ROOM, RoomStatus.ACTIVE):
         return RoomErrorResponse(code=ErrorCode.ROOM_NOT_ACTIVE, message="Room is not active").as_http_response()
     if user.slug in room.banned_participants:
         return RoomErrorResponse(code=ErrorCode.BANNED, message="You are banned from this room").as_http_response()

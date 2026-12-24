@@ -32,10 +32,11 @@ def messaging_thread():
 
 @pytest.mark.django_db
 class TestMessagingAPI:
-    def test_keeper_can_publish_and_unsend_everyone_message(self, messaging_thread):
+    @pytest.mark.parametrize("status", [RoomStatus.WAITING_ROOM, RoomStatus.ACTIVE])
+    def test_keeper_can_publish_and_unsend_everyone_message(self, messaging_thread, status):
         keeper, _, session, _ = messaging_thread
         room = Room.objects.get_or_create_for_session(session)
-        room.status = RoomStatus.ACTIVE
+        room.status = status
         room.save(update_fields=["status"])
         client = Client()
         client.force_login(keeper)
@@ -48,6 +49,26 @@ class TestMessagingAPI:
         assert sent.status_code == unsent.status_code == 200, (sent.content, unsent.content)
         assert publish.call_count == 2
         assert publish.call_args.args[1].action == "unsend"
+
+    def test_everyone_message_rejects_non_keeper_and_ended_room(self, messaging_thread):
+        keeper, participant, session, _ = messaging_thread
+        room = Room.objects.get_or_create_for_session(session)
+        endpoint = f"/api/mobile/protected/messages/sessions/{session.slug}/everyone"
+        client = Client()
+        client.force_login(participant)
+        body = {"action": "send", "message_id": "m-1", "message": "hello"}
+        with patch("totem.messaging.api.publish_everyone_message") as publish:
+            forbidden = client.post(endpoint, body, content_type="application/json")
+            room.status = RoomStatus.ENDED
+            room.save(update_fields=["status"])
+            client.force_login(keeper)
+            ended = client.post(endpoint, body, content_type="application/json")
+
+        assert forbidden.status_code == 403
+        assert forbidden.json()["code"] == "not_keeper"
+        assert ended.status_code == 403
+        assert ended.json()["code"] == "room_not_active"
+        publish.assert_not_called()
 
     def test_messaging_openapi_contract(self):
         from totem.api.api import mobile_api
@@ -207,6 +228,19 @@ class TestMessagingAPI:
         )
         assert bulk.status_code == 429
         assert int(bulk["Retry-After"]) > 0
+
+    def test_inbox_serializes_peer_with_profile_image(self, messaging_thread):
+        keeper, participant, _, conversation = messaging_thread
+        participant.profile_image = "profiles/peer.webp"
+        participant.save(update_fields=["profile_image"])
+        Message.objects.create(conversation=conversation, sender=participant, text="hello")
+        client = Client()
+        client.force_login(keeper)
+
+        response = client.get(url("messages_conversations"))
+
+        assert response.status_code == 200
+        assert response.json()["items"][0]["peer"]["profile_image"] == participant.profile_image.url
 
     def test_create_inbox_and_read_preserve_unread_state(self, messaging_thread):
         keeper, participant, _, conversation = messaging_thread

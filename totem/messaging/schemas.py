@@ -62,6 +62,8 @@ class PeerSchema(Schema):
     def resolve_profile_image(obj: Any) -> str | None:
         if isinstance(obj, dict):
             return obj.get("profile_image")
+        if isinstance(obj, PeerSchema):
+            return obj.profile_image
         return obj.profile_image.url if obj.profile_image else None
 
 
