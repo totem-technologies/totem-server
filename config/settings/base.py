@@ -157,6 +157,7 @@ MIDDLEWARE = [
     "totem.utils.middleware.EnsureCsrfCookie",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "impersonate.middleware.ImpersonateMiddleware",
+    "totem.messaging.middleware.MessagingPrivacyMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "totem.utils.middleware.robotnoindex",

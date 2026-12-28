@@ -32,6 +32,15 @@ def messaging_thread():
 
 @pytest.mark.django_db
 class TestMessagingAPI:
+    def test_conversations_response_is_not_cached(self):
+        client = Client()
+        client.force_login(UserFactory())
+
+        response = client.get("/api/mobile/protected/messages/conversations")
+
+        assert response.status_code == 200
+        assert "no-store" in response["Cache-Control"]
+
     @pytest.mark.parametrize("status", [RoomStatus.WAITING_ROOM, RoomStatus.ACTIVE])
     def test_keeper_can_publish_and_unsend_everyone_message(self, messaging_thread, status):
         keeper, _, session, _ = messaging_thread
