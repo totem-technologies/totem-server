@@ -24,6 +24,16 @@ class TestMobileUserAPI:
         assert data["profile_avatar_type"] == user.profile_avatar_type
         assert "circle_count" in data
         assert data["circle_count"] == user.sessions_joined.count()
+        assert data["is_messaging_keeper"] is False
+
+    def test_current_user_reports_messaging_keeper_role(self, client: Client, db):
+        keeper = KeeperProfileFactory().user
+        client.force_login(keeper)
+
+        response = client.get(reverse("mobile-api:user_current"))
+
+        assert response.status_code == 200
+        assert response.json()["is_messaging_keeper"] is True
 
     def test_get_current_user_unauthenticated(self, client: Client):
         url = reverse("mobile-api:user_current")

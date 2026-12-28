@@ -5,7 +5,6 @@ from django.middleware.csrf import get_token
 from ninja import File, NinjaAPI, Router, Schema, Status
 from ninja.files import UploadedFile
 
-from totem.notifications.schemas import SessionNotificationPayload
 from totem.spaces.api import router as spaces_router
 from totem.users.models import User
 from totem.users.schemas import ProfileAvatarTypeEnum, PublicUserSchema
@@ -20,7 +19,6 @@ api.add_router("/spaces/", spaces_router)
 
 
 mobile_api = NinjaAPI(title="Totem Mobile API", version="1", urls_namespace="mobile-api")
-mobile_api.webhook(SessionNotificationPayload)
 mobile_api.add_router("/protected/", mobile_router)
 mobile_api.add_router("/auth/", auth_router)
 

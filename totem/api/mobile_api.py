@@ -6,8 +6,9 @@ from ninja import Router, Status
 from ninja.security import HttpBearer, django_auth
 
 from totem.blog.mobile_api import blog_router
+from totem.messaging.api import router as messaging_router
 from totem.notifications.models import FCMDevice
-from totem.notifications.schemas import FCMFIDRegisterSchema, FCMFIDResponseSchema
+from totem.notifications.schemas import FCMFIDRegisterSchema, FCMFIDResponseSchema, SessionNotificationPayload
 from totem.notifications.validators import validate_fid
 from totem.onboard.mobile_api import onboard_router
 from totem.rooms.api import router as rooms_router
@@ -48,11 +49,13 @@ class JWTAuth(HttpBearer):
 # (session cookie + CSRF) is the fallback used by the Flutter web build hosted
 # at /room/ — same endpoints, same shapes, just a different credential.
 router = Router(auth=[JWTAuth(), django_auth])
+router.webhook(SessionNotificationPayload)
 router.add_router("/users", user_router)
 router.add_router("/onboard", onboard_router)
 router.add_router("/spaces", spaces_router)
 router.add_router("/blog", blog_router)
 router.add_router("/rooms", rooms_router)
+router.add_router("/messages", messaging_router)
 
 
 @router.post("/fcm/register", response={201: FCMFIDResponseSchema}, url_name="register_fcm_fid")
